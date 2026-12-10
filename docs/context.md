@@ -13,7 +13,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
 - Planned architecture: Rust daemon and CLI, local ASR/LLM workers, DMS/Quickshell overlay. See SRS §§2–4, 6 and 8.
 - Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. CUDA ASR and production runtime pins await qualification.
-- On the Void test host, NVML reports a driver/library mismatch while kernel `7.3.7_1` is running. The loaded NVIDIA module is `595.112.07` and the on-disk module and installed libraries are `620.85.02`. Recheck GPU initialization on a matching boot before benchmarking.
+- After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. Accounting is disabled. Exact peak qualification remains open.
 
 ## Decision Log (ADRs)
 
