@@ -1307,6 +1307,8 @@ def _verify_reference_evidence(evidence):
         collection, request, result = lookup(ref)
         if collection['provenance']['runner'] != 'paced' or request.get('cohort') == 'prime':
             raise ValueError('invalid benchmark provenance')
+        if (ref['band'] == 'command') != (request.get('mode') == 'command') or result.get('mode') != request.get('mode'):
+            raise ValueError('benchmark mode and band mismatch')
         if result.get('status') != 'cancelled' and result.get('capture_observed') is not False and (result.get('capture_completed') is not True or result.get('paced_capture_us', -1) < result.get('requested_samples', 0) * 1_000_000 // 16_000):
             raise ValueError('unpaced capture')
         used_collections.add(ref['collection'])

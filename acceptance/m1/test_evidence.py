@@ -117,3 +117,20 @@ class EvidenceSchemaTests(unittest.TestCase):
         bad=copy.deepcopy(package); result=bad['collections'][0]['results'][1]
         result['warm_observation']=copy.deepcopy(result['warm_observation']); result['warm_observation']['workers']['llm']['pid']=99
         seal(bad['collections'][0]); self.assertFalse(schema_only(seal(bad))['reference_pass'])
+
+    def test_dictation_timeouts_cannot_be_relabelled_as_command(self):
+        package=synthetic_package(); collection=package['collections'][0]
+        template_request=next(x for x in collection['requests'] if x.get('cohort')=='controlled_cold')
+        template_result=next(x for x in collection['results'] if x.get('cohort')=='controlled_cold')
+        for _ in range(40):
+            ident=collection['requests'][-1]['id']+1
+            request={**template_request,'id':ident,'band':'command','mode':'dictation'}
+            result={**template_result,'utterance_id':ident,'mode':'dictation','status':'asr_timeout',
+                    'stop_to_stage2_done_us':None,'total_chunks':0,'fallback_chunks':0,'fallback_reason':None}
+            collection['requests'].append(request); collection['results'].append(result)
+            package['benchmark_refs'].append({'collection':0,'utterance_id':ident,'band':'command'})
+        seal(collection)
+        self.assertFalse(schema_only(seal(package))['reference_pass'])
+        reverse=synthetic_package(); ref=reverse['benchmark_refs'][0]; col=reverse['collections'][ref['collection']]
+        col['requests'][ref['utterance_id']-1]['mode']='command'; col['results'][ref['utterance_id']-1]['mode']='command'
+        seal(col); self.assertFalse(schema_only(seal(reverse))['reference_pass'])
