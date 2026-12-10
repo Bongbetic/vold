@@ -139,6 +139,8 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    mod rules;
+    pub use rules::{Entry, Profile, RuleCleaner};
     pub mod validation;
     use crate::supervision::Deadline;
     use vold_contract::FallbackReason;
