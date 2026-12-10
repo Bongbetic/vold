@@ -4,9 +4,9 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Active Focus
 
-- Parent spec: none
-- Active tickets: none
-- Current milestone / goal: Workflow setup verified; implementation has not started.
+- Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
+- Active tickets: #2–#21 open. [#2](https://github.com/Bongbetic/vold/issues/2) is unblocked.
+- Current milestone / goal: M1, core offline pipeline. Plan published; implementation pending.
 
 ## Architecture Snapshot
 
@@ -18,6 +18,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - 2026-12-10: CUDA is the primary GPU backend. Vulkan may be an alternative build backend; SRS runtime failure behavior is preserved.
 - 2026-12-10: Use Herdr with Codex roles and an enabled advisor for architecture consultation and failure escalation.
+- 2026-12-10: Owner approved AS-11: ignore permanently mapped DMS bar/dock namespaces only after OQ-05 measurements, accepting the focused ignored-surface risk. Never ignore password prompts.
+- 2026-12-10: Owner approved AS-12: terminal multiline delivery is paste-only, flattening line breaks if paste is unavailable, and accepted the non-bracketed-paste shell risk.
 
 ## Known Gotchas
 
