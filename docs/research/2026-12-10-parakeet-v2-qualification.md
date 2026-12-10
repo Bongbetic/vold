@@ -38,6 +38,8 @@ Six publicly sourced LibriSpeech clean/test clips (`6930-75918-0000` through `69
 
 The recovered six-clip diagnostic observed 1,594,425,344 bytes (1,594.4 MB) at the highest device-wide CUDA memory sample, against a 124,321,792-byte baseline. This is a sampled lower bound from 301 successful observations, with gaps and sampler-context overhead. It is not an exact peak or the full SRS benchmark. Exact process/accounting and reference pipeline evidence remain pending. The owner will perform a manual reboot when the current work is safely checkpointed.
 
+A separate 120-second repeated public-audio stress fixture completed the same diagnostic inference in 9,149 ms, emitted 330 words, and reached a sampled device-wide maximum of 1,774,518,272 bytes (1,774.5 MB) from 1,760 observations. It exercised the maximum default utterance shape and recorded the same 706 integer/boolean CPU bookkeeping assignments. No known full-length reference transcription was scored for this artificial repeated clip. Model qualification and exact peak measurement remain pending.
+
 ## NVIDIA runtime container and payload digests
 
 | Distribution or extracted DSO | Version | SHA-256 |
