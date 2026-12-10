@@ -174,12 +174,26 @@ pub mod cleanup {
         Dictation(UtteranceResult),
         Command(Result<String, CommandFailure>),
     }
+    pub enum CleanupRequest<'a> {
+        Dictation {
+            utterance_id: u64,
+            transcript: &'a str,
+        },
+        Draft {
+            utterance_id: u64,
+            instruction: &'a str,
+        },
+        FromClipboard {
+            utterance_id: u64,
+            instruction: &'a str,
+            source: &'a str,
+        },
+    }
     pub trait Cleanup {
         type Error;
         fn clean(
             &mut self,
-            utterance_id: u64,
-            text: &str,
+            request: CleanupRequest<'_>,
             deadline: Deadline,
         ) -> Result<CleanupResult, Self::Error>;
     }

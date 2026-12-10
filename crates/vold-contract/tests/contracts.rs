@@ -68,7 +68,7 @@ fn rejects_inconsistent_wire_messages() {
     )
     .is_err());
     assert!(serde_json::from_str::<Event>(r#"{"event":"state_snapshot","state":"LISTENING_PTT","mode":"ptt","utterance_id":42,"profile":"code","app_id":"foot","sensitive":true,"output":"eDP-1"}"#).is_err());
-    assert!(serde_json::from_str::<Event>(r#"{"event":"utterance_completed","utterance_id":42,"outcome":"OK","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#).is_err());
+    assert!(serde_json::from_str::<Event>(r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#).is_err());
 }
 
 #[test]
@@ -135,16 +135,16 @@ fn all_event_shapes_round_trip() {
     ] {
         roundtrip::<Event>(input);
     }
-    for dest in [
-        "window_paste",
-        "window_keys",
-        "clipboard",
-        "none",
-        "discarded",
-        "partial_keys",
+    for (outcome, dest) in [
+        ("PASTE_DISPATCHED", "window_paste"),
+        ("TYPED_DIRECTLY", "window_keys"),
+        ("FOCUS_CHANGED_COPIED", "clipboard"),
+        ("NO_SPEECH", "none"),
+        ("CANCELLED", "discarded"),
+        ("PARTIAL_TYPING_CANCELLED", "partial_keys"),
     ] {
         let input = format!(
-            r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"DONE","destination":"{dest}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}}"#
+            r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{dest}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}}"#
         );
         roundtrip::<Event>(&input);
     }
@@ -177,9 +177,9 @@ fn malformed_and_unknown_messages_fail_closed() {
 
 #[test]
 fn sensitive_event_producer_redacts_before_encoding() {
-    use vold_contract::{EventWire, Mode};
+    use vold_contract::{EventWire, Mode, State};
     let event = Event::redacted(EventWire::StateChanged {
-        state: "FORMATTING".into(),
+        state: State::Formatting,
         mode: Some(Mode::Ptt),
         utterance_id: Some(42),
         profile: Some("code".into()),
@@ -192,4 +192,81 @@ fn sensitive_event_producer_redacts_before_encoding() {
     assert!(json["app_id"].is_null());
     assert_eq!(json["utterance_id"], 42);
     assert_eq!(json["output"], "eDP-1");
+}
+
+#[test]
+fn review_nullable_notice_and_response_codes() {
+    use vold_contract::ControlResponse;
+    let missing =
+        r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"output":"eDP-1"}"#;
+    assert!(serde_json::from_str::<Event>(missing).is_err());
+    roundtrip::<Event>(
+        r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
+    );
+    assert!(serde_json::from_str::<ControlResponse>(
+        r#"{"ok":false,"code":"BUSY","exit_code":8,"message":"busy"}"#
+    )
+    .is_err());
+    roundtrip::<ControlResponse>(r#"{"ok":false,"code":"BUSY","exit_code":4,"message":"busy"}"#);
+}
+#[test]
+fn review_unknown_public_metadata_is_rejected() {
+    for input in [
+        r#"{"event":"state_snapshot","state":"private transcript","mode":null,"utterance_id":null,"profile":null,"app_id":null,"sensitive":false,"output":"eDP-1"}"#,
+        r#"{"event":"transient_notice","code":"private transcript","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"private transcript","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"private transcript","fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+    ] {
+        assert!(serde_json::from_str::<Event>(input).is_err(), "{input}");
+    }
+}
+#[test]
+fn review_literal_negative_boundaries() {
+    for input in [
+        r#"{"cmd":"snippet","action":"remove"}"#,
+        r#"{"cmd":"snippet","action":"disable"}"#,
+    ] {
+        assert!(serde_json::from_str::<ControlRequest>(input).is_err());
+    }
+    for input in [
+        r#"{"event":"state_snapshot","state":"IDLE","mode":null,"utterance_id":null,"profile":null,"sensitive":false,"output":"eDP-1"}"#,
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":0,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"timeout","fallback_chunks":2,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"chunk_progress","utterance_id":42,"current_chunk":4,"total_chunks":3}"#,
+    ] {
+        assert!(serde_json::from_str::<Event>(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn review_all_named_response_codes_match_exit_codes() {
+    use vold_contract::ControlResponse;
+    for (code, expected) in [
+        ("BUSY", 4),
+        ("ALREADY_COMMITTED", 5),
+        ("PARTIAL_TYPING_CANCELLED", 6),
+        ("PRIVACY_BLOCKED", 7),
+        ("MODEL_VERIFY_FAILED", 8),
+    ] {
+        let correct = format!(
+            r#"{{"ok":false,"code":"{code}","exit_code":{expected},"message":"synthetic"}}"#
+        );
+        roundtrip::<ControlResponse>(&correct);
+        let incorrect =
+            format!(r#"{{"ok":false,"code":"{code}","exit_code":1,"message":"synthetic"}}"#);
+        assert!(serde_json::from_str::<ControlResponse>(&incorrect).is_err());
+    }
+}
+
+#[test]
+fn review_nullable_notice_duration_must_be_present() {
+    let input =
+        r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"output":"eDP-1"}"#;
+    assert!(serde_json::from_str::<Event>(input).is_err());
+    roundtrip::<Event>(
+        r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
+    );
 }

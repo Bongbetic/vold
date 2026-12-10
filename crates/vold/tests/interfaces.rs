@@ -93,3 +93,98 @@ fn pcm_lease_retains_correlation_and_post_vad_duration() {
         Duration::from_millis(3500)
     );
 }
+
+#[test]
+fn review_cleanup_adapter_distinguishes_sources_and_failures() {
+    use vold::cleanup::{Cleanup, CleanupRequest, CleanupResult, CommandFailure};
+    use vold::supervision::Deadline;
+    struct Fixture;
+    impl Cleanup for Fixture {
+        type Error = std::convert::Infallible;
+        fn clean(
+            &mut self,
+            request: CleanupRequest<'_>,
+            _: Deadline,
+        ) -> Result<CleanupResult, Self::Error> {
+            Ok(match request {
+                CleanupRequest::Dictation {
+                    utterance_id: 42,
+                    transcript: "raw words",
+                } => CleanupResult::Dictation(UtteranceResult::Whole(ChunkResult {
+                    text: "raw words".into(),
+                    fallback_reason: Some("llm_unavailable".into()),
+                })),
+                CleanupRequest::Draft {
+                    utterance_id: 43,
+                    instruction: "write a note",
+                } => CleanupResult::Command(Err(CommandFailure::Timeout)),
+                CleanupRequest::FromClipboard {
+                    utterance_id: 44,
+                    instruction: "uppercase",
+                    source: "hello",
+                } => CleanupResult::Command(Ok("HELLO".into())),
+                _ => panic!("incorrect request"),
+            })
+        }
+    }
+    let mut fixture = Fixture;
+    let deadline = Deadline(std::time::Instant::now());
+    match fixture
+        .clean(
+            CleanupRequest::Dictation {
+                utterance_id: 42,
+                transcript: "raw words",
+            },
+            deadline,
+        )
+        .unwrap()
+    {
+        CleanupResult::Dictation(result) => {
+            assert_eq!(result.text(), "raw words");
+            assert_eq!(result.first_fallback_reason(), Some("llm_unavailable"));
+        }
+        _ => panic!("expected dictation"),
+    }
+    assert!(matches!(
+        fixture
+            .clean(
+                CleanupRequest::Draft {
+                    utterance_id: 43,
+                    instruction: "write a note"
+                },
+                deadline
+            )
+            .unwrap(),
+        CleanupResult::Command(Err(CommandFailure::Timeout))
+    ));
+    match fixture
+        .clean(
+            CleanupRequest::FromClipboard {
+                utterance_id: 44,
+                instruction: "uppercase",
+                source: "hello",
+            },
+            deadline,
+        )
+        .unwrap()
+    {
+        CleanupResult::Command(Ok(text)) => assert_eq!(text, "HELLO"),
+        _ => panic!("expected command result"),
+    }
+}
+
+#[test]
+fn review_local_model_metadata_preserves_exact_values() {
+    let model = vold::models::ModelArtifact {
+        name: "parakeet-tdt-0.6b-v1".into(),
+        revision: "candidate-revision".into(),
+        path: "asr/encoder.onnx".into(),
+        sha256: [0x5a; 32],
+        runtime_version: "onnxruntime-1.22.2".into(),
+    };
+    assert_eq!(model.name, "parakeet-tdt-0.6b-v1");
+    assert_eq!(model.revision, "candidate-revision");
+    assert_eq!(model.path, std::path::Path::new("asr/encoder.onnx"));
+    assert_eq!(model.sha256, [0x5a; 32]);
+    assert_eq!(model.runtime_version, "onnxruntime-1.22.2");
+}

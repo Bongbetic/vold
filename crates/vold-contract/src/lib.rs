@@ -83,6 +83,68 @@ wire_enum!(Destination {
     PartialKeys
 });
 
+macro_rules! protocol_enum { ($name:ident { $($variant:ident),+ $(,)? }) => {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum $name { $($variant),+ }
+}; }
+protocol_enum!(State {
+    Idle,
+    ListeningPtt,
+    ListeningToggle,
+    ListeningCmdDraft,
+    ListeningCmdClip,
+    Transcribing,
+    Formatting,
+    StagingDispatch,
+    TypingInProgress,
+    CommandCopied
+});
+protocol_enum!(NoticeCode {
+    ColdWarmup,
+    MaxUtteranceWarning,
+    Busy
+});
+protocol_enum!(Outcome {
+    PasteDispatched,
+    TypedDirectly,
+    CommandCopied,
+    Cancelled,
+    NoSpeech,
+    DispatchAbortedClipboardChanged,
+    CommandAbortedClipboardChanged,
+    CommandEmptyClipboard,
+    CommandNonTextClipboard,
+    CommandBlockedSensitiveClipboard,
+    PrivacyAbortedPostStage,
+    TargetLostDiscarded,
+    TargetLostAbortedPostStage,
+    FocusChangedCopied,
+    RecoveryBlockedRichClipboard,
+    FocusChangedDiscarded,
+    PartialTypingAborted,
+    PartialTypingCancelled,
+    CommandTimeout,
+    CommandInvalidOutput,
+    SelectionTooLarge,
+    PrivacyBlocked,
+    PrivacyNoDirectBackend,
+    MicUnavailable,
+    DeviceDisconnected,
+    AsrCrash,
+    AsrTimeout,
+    CudaUnavailable,
+    LlmUnavailable,
+    NoTargetWindow
+});
+wire_enum!(FallbackReason {
+    Timeout,
+    SentinelError,
+    InvalidOutput,
+    Truncated,
+    LlmUnavailable
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ExitCode {
@@ -123,11 +185,16 @@ pub enum AsrResponse {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Unvalidated event input. Only [`Event`] implements serialization.
+/// ```compile_fail
+/// fn serializable<T: serde::Serialize>() {}
+/// serializable::<vold_contract::EventWire>();
+/// ```
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventWire {
     StateSnapshot {
-        state: String,
+        state: State,
         #[serde(deserialize_with = "required_option")]
         mode: Option<Mode>,
         #[serde(deserialize_with = "required_option")]
@@ -140,7 +207,7 @@ pub enum EventWire {
         output: String,
     },
     StateChanged {
-        state: String,
+        state: State,
         #[serde(deserialize_with = "required_option")]
         mode: Option<Mode>,
         #[serde(deserialize_with = "required_option")]
@@ -162,7 +229,7 @@ pub enum EventWire {
         total_chunks: u32,
     },
     TransientNotice {
-        code: String,
+        code: NoticeCode,
         #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
         #[serde(deserialize_with = "required_option")]
@@ -170,17 +237,17 @@ pub enum EventWire {
         output: String,
     },
     TransientCleared {
-        code: String,
+        code: NoticeCode,
         utterance_id: u64,
     },
     UtteranceCompleted {
         #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
-        outcome: String,
+        outcome: Outcome,
         destination: Destination,
         fallback_used: bool,
         #[serde(deserialize_with = "required_option")]
-        fallback_reason: Option<String>,
+        fallback_reason: Option<FallbackReason>,
         fallback_chunks: u32,
         total_chunks: u32,
         output: String,
@@ -241,7 +308,6 @@ macro_rules! validated {
 }
 validated!(ControlRequest, ControlRequestWire);
 validated!(ControlResponse, ControlResponseWire);
-validated!(Event, EventWire);
 
 impl ControlRequestWire {
     fn validate(&self) -> Result<(), &'static str> {
@@ -284,9 +350,24 @@ impl ControlResponseWire {
             Self::Success { ok: true, .. } => Ok(()),
             Self::Error {
                 ok: false,
-                exit_code: 1..=8,
+                code,
+                exit_code,
                 ..
-            } => Ok(()),
+            } if (1..=8).contains(exit_code) => {
+                let expected = match code.as_str() {
+                    "BUSY" => Some(4),
+                    "ALREADY_COMMITTED" => Some(5),
+                    "PARTIAL_TYPING_CANCELLED" => Some(6),
+                    "PRIVACY_BLOCKED" => Some(7),
+                    "MODEL_VERIFY_FAILED" => Some(8),
+                    _ => None,
+                };
+                if expected.is_some_and(|value| value != *exit_code) {
+                    Err("response code and exit code disagree")
+                } else {
+                    Ok(())
+                }
+            }
             _ => Err("inconsistent response status or exit code"),
         }
     }
@@ -315,7 +396,7 @@ impl EventWire {
                 if *sensitive && app_id.is_some() {
                     return Err("sensitive event exposes app_id");
                 }
-                if state == "IDLE"
+                if *state == State::Idle
                     && (mode.is_some()
                         || utterance_id.is_some()
                         || profile.is_some()
@@ -341,8 +422,8 @@ impl EventWire {
                 total_chunks,
                 ..
             } => {
-                if (utterance_id.is_none() && outcome != "NO_TARGET_WINDOW")
-                    || (outcome == "NO_TARGET_WINDOW" && utterance_id.is_some())
+                if (utterance_id.is_none() && *outcome != Outcome::NoTargetWindow)
+                    || (*outcome == Outcome::NoTargetWindow && utterance_id.is_some())
                 {
                     return Err("invalid outcome correlation");
                 }
@@ -385,5 +466,114 @@ impl Event {
             _ => {}
         }
         Self::try_from(event)
+    }
+}
+
+/// The only serializable public event representation. Raw input cannot be encoded.
+#[derive(Clone, PartialEq)]
+pub struct Event(EventWire);
+impl TryFrom<EventWire> for Event {
+    type Error = &'static str;
+    fn try_from(value: EventWire) -> Result<Self, Self::Error> {
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(EventWire::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+impl Event {
+    pub fn as_wire(&self) -> &EventWire {
+        &self.0
+    }
+}
+impl Serialize for Event {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        macro_rules! fields { ($event:expr, $($field:ident),* $(,)?) => {{
+            map.serialize_entry("event", $event)?;
+            $(map.serialize_entry(stringify!($field), $field)?;)*
+        }}; }
+        match &self.0 {
+            EventWire::StateSnapshot {
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                output,
+            } => fields!(
+                "state_snapshot",
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                output
+            ),
+            EventWire::StateChanged {
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                output,
+            } => fields!(
+                "state_changed",
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                output
+            ),
+            EventWire::AudioLevel { utterance_id, rms } => {
+                fields!("audio_level", utterance_id, rms)
+            }
+            EventWire::ChunkProgress {
+                utterance_id,
+                current_chunk,
+                total_chunks,
+            } => fields!("chunk_progress", utterance_id, current_chunk, total_chunks),
+            EventWire::TransientNotice {
+                code,
+                utterance_id,
+                duration_ms,
+                output,
+            } => fields!("transient_notice", code, utterance_id, duration_ms, output),
+            EventWire::TransientCleared { code, utterance_id } => {
+                fields!("transient_cleared", code, utterance_id)
+            }
+            EventWire::UtteranceCompleted {
+                utterance_id,
+                outcome,
+                destination,
+                fallback_used,
+                fallback_reason,
+                fallback_chunks,
+                total_chunks,
+                output,
+                duration_ms,
+            } => fields!(
+                "utterance_completed",
+                utterance_id,
+                outcome,
+                destination,
+                fallback_used,
+                fallback_reason,
+                fallback_chunks,
+                total_chunks,
+                output,
+                duration_ms
+            ),
+        }
+        map.end()
     }
 }
