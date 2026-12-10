@@ -139,6 +139,8 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    mod budget;
+    pub use budget::{BudgetEntry, BudgetError, BudgetMode, BudgetPlan, BudgetPlanner};
     mod transport;
     pub use transport::{ChatCompletion, LlmTransport, TransportError};
     mod rules;

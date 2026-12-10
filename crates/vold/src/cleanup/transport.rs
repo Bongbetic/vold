@@ -27,6 +27,12 @@ pub struct LlmTransport {
     socket: PathBuf,
 }
 impl LlmTransport {
+    pub(super) fn identity(&self) -> Result<(u64, u64), TransportError> {
+        check_socket(&self.socket)?;
+        let metadata =
+            std::fs::symlink_metadata(&self.socket).map_err(|_| TransportError::Unavailable)?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -41,10 +47,22 @@ impl LlmTransport {
         }
     }
     pub fn tokenize(&self, text: &str, deadline: Deadline) -> Result<usize, TransportError> {
+        self.tokenize_with_special(text, false, deadline)
+    }
+    pub fn tokenize_with_special(
+        &self,
+        text: &str,
+        add_special: bool,
+        deadline: Deadline,
+    ) -> Result<usize, TransportError> {
         if text.len() > MAX_BODY {
             return Err(TransportError::TooLarge);
         }
-        let value = self.request("/tokenize", Some(json!({"content": text})), deadline)?;
+        let value = self.request(
+            "/tokenize",
+            Some(json!({"content": text, "add_special":add_special, "parse_special":true})),
+            deadline,
+        )?;
         let tokens = value
             .get("tokens")
             .and_then(Value::as_array)
@@ -53,6 +71,22 @@ impl LlmTransport {
             return Err(TransportError::InvalidResponse);
         }
         Ok(tokens.len())
+    }
+    pub fn apply_template(
+        &self,
+        system: &str,
+        input: &str,
+        deadline: Deadline,
+    ) -> Result<String, TransportError> {
+        if system.len().saturating_add(input.len()) > MAX_BODY {
+            return Err(TransportError::TooLarge);
+        }
+        let value = self.request("/apply-template", Some(json!({"messages": [{"role":"system","content":system},{"role":"user","content":input}]})), deadline)?;
+        value
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or(TransportError::InvalidResponse)
     }
     pub fn chat(
         &self,

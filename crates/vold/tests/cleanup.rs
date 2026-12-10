@@ -345,6 +345,64 @@ fn respond(stream: &mut std::os::unix::net::UnixStream, body: &str) {
 }
 
 #[test]
+fn uds_template_and_tokenizer_count_explicit_special_tokens() {
+    use vold::cleanup::LlmTransport;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream);
+        assert_eq!(path, "POST /apply-template HTTP/1.1");
+        assert_eq!(body["messages"][0]["content"], "system");
+        assert_eq!(body["messages"][1]["content"], "input");
+        respond(&mut stream, r#"{"prompt":"<s>rendered</s>"}"#);
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream);
+        assert_eq!(path, "POST /tokenize HTTP/1.1");
+        assert_eq!(body["content"], "<s>rendered</s>");
+        assert_eq!(body["add_special"], true);
+        assert_eq!(body["parse_special"], true);
+        respond(&mut stream, r#"{"tokens":[1,2,3]}"#);
+    });
+    let client = LlmTransport::new(&fixture.path);
+    let deadline = Deadline(Instant::now() + Duration::from_secs(2));
+    let prompt = client.apply_template("system", "input", deadline).unwrap();
+    assert_eq!(client.tokenize_with_special(&prompt, true, deadline), Ok(3));
+    server.join().unwrap();
+}
+
+#[test]
+fn budget_planner_rejects_301_token_dictation_without_chat() {
+    use vold::cleanup::{BudgetError, BudgetMode, BudgetPlanner, LlmTransport};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream);
+        assert_eq!(path, "POST /tokenize HTTP/1.1");
+        assert_eq!(body["add_special"], false);
+        assert_eq!(body["parse_special"], true);
+        respond(
+            &mut stream,
+            &format!("{{\"tokens\":[{}]}}", vec!["1"; 301].join(",")),
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    });
+    let transport = LlmTransport::new(&fixture.path);
+    let planner = BudgetPlanner::new(&transport);
+    let result = planner.plan(
+        "base",
+        "synthetic",
+        &[],
+        BudgetMode::Dictation(Duration::from_secs(2)),
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    );
+    assert!(matches!(result, Err(BudgetError::NeedsChunking)));
+    server.join().unwrap();
+}
+
+#[test]
 fn uds_tokenizer_and_chat_exchange_json_and_finish_reason() {
     use vold::cleanup::LlmTransport;
     let fixture = SocketFixture::new();
@@ -461,4 +519,179 @@ fn uds_rejects_redirect_unsafe_permissions_and_oversized_response() {
         client.health(Deadline(Instant::now())),
         Err(TransportError::Timeout)
     );
+}
+
+#[test]
+fn budget_numeric_boundaries_use_exact_template_counts() {
+    use vold::cleanup::{BudgetError, BudgetMode, BudgetPlanner, LlmTransport};
+    let cases = [
+        (300, 220, 400, false, 0),
+        (301, 0, 0, false, 1),
+        (300, 221, 400, false, 2),
+        (400, 220, 620, true, 0),
+        (400, 220, 621, true, 2),
+        (401, 0, 0, true, 3),
+    ];
+    for (input_count, system_count, full_count, command, expected) in cases {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let token_counts = if expected == 1 || expected == 3 {
+                vec![input_count]
+            } else {
+                vec![input_count, system_count, full_count]
+            };
+            for (i, count) in token_counts.into_iter().enumerate() {
+                if i > 0 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let (path, body) = read_http_request(&mut stream);
+                    assert_eq!(path, "POST /apply-template HTTP/1.1");
+                    let user = body["messages"][1]["content"].as_str().unwrap();
+                    assert_eq!(user.is_empty(), i == 1);
+                    respond(
+                        &mut stream,
+                        if i == 1 {
+                            r#"{"prompt":"empty-render"}"#
+                        } else {
+                            r#"{"prompt":"full-render"}"#
+                        },
+                    );
+                }
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                assert_eq!(path, "POST /tokenize HTTP/1.1");
+                assert_eq!(body["add_special"], i > 0);
+                assert_eq!(body["parse_special"], true);
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                listener.accept().is_err(),
+                "rejected admission must not issue chat"
+            );
+        });
+        let client = LlmTransport::new(&fixture.path);
+        let mode = if command {
+            BudgetMode::Command
+        } else {
+            BudgetMode::Dictation(Duration::from_secs(4))
+        };
+        let plan = BudgetPlanner::new(&client).plan(
+            "base",
+            "user",
+            &[],
+            mode,
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        );
+        match expected {
+            0 => {
+                let plan = plan.unwrap();
+                assert_eq!(
+                    (plan.input_tokens, plan.system_tokens, plan.full_tokens),
+                    (input_count, system_count, full_count)
+                );
+            }
+            1 => assert!(matches!(plan, Err(BudgetError::NeedsChunking))),
+            2 => assert!(matches!(plan, Err(BudgetError::PromptTooLarge))),
+            _ => assert!(matches!(plan, Err(BudgetError::SelectionTooLarge))),
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn budget_prunes_shortest_match_and_sends_the_measured_messages() {
+    use vold::cleanup::{BudgetEntry, BudgetMode, BudgetPlanner, LlmTransport};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        respond(
+            &mut stream,
+            &format!("{{\"tokens\":[{}]}}", vec!["1"; 300].join(",")),
+        );
+        for pass in 0..2 {
+            for empty in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                assert_eq!(path, "POST /apply-template HTTP/1.1");
+                let system = body["messages"][0]["content"].as_str().unwrap();
+                assert!(system.contains("long entry"));
+                assert_eq!(system.contains("short entry"), pass == 0);
+                assert_eq!(
+                    body["messages"][1]["content"].as_str().unwrap().is_empty(),
+                    empty
+                );
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, _) = read_http_request(&mut stream);
+                assert_eq!(path, "POST /tokenize HTTP/1.1");
+                let count = if !empty {
+                    400
+                } else if pass == 0 {
+                    221
+                } else {
+                    220
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            }
+        }
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream);
+        assert_eq!(path, "POST /v1/chat/completions HTTP/1.1");
+        assert_eq!(body["messages"][0]["content"], "base\nlong entry");
+        assert_eq!(body["messages"][1]["content"], "alpha beta");
+        assert_eq!(body["max_tokens"], 120);
+        respond(
+            &mut stream,
+            r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+        );
+    });
+    let client = LlmTransport::new(&fixture.path);
+    let entries = vec![
+        BudgetEntry::new("alpha", "short entry"),
+        BudgetEntry::new("alpha beta", "long entry"),
+        BudgetEntry::new("absent", "unmatched"),
+    ];
+    let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+    let plan = BudgetPlanner::new(&client)
+        .plan(
+            "base",
+            "alpha beta",
+            &entries,
+            BudgetMode::Dictation(Duration::from_secs(2)),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(plan.retained_entries, 1);
+    assert_eq!(plan.system(), "base\nlong entry");
+    assert_eq!(plan.execute(&client, deadline).unwrap().text, "ok");
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires staged Qwen worker under isolated network namespace"]
+fn real_qwen_rendered_prompt_count_matches_fixture() {
+    use vold::cleanup::{BudgetMode, BudgetPlanner, LlmTransport};
+    let socket = std::env::var_os("VOLD_TEST_LLM_SOCKET").unwrap();
+    let client = LlmTransport::new(socket);
+    let deadline = Deadline(Instant::now() + Duration::from_secs(20));
+    assert_eq!(client.health(deadline), Ok(true));
+    let plan = BudgetPlanner::new(&client)
+        .plan(
+            "Reply briefly.",
+            "Fixture hello",
+            &[],
+            BudgetMode::Dictation(Duration::from_secs(2)),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(plan.full_tokens, 18);
 }
