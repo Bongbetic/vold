@@ -116,9 +116,10 @@ pub mod models {
 }
 pub mod cleanup {
     use crate::supervision::Deadline;
+    use vold_contract::FallbackReason;
     pub struct ChunkResult {
         pub text: String,
-        pub fallback_reason: Option<String>,
+        pub fallback_reason: Option<FallbackReason>,
     }
     /// Whole-utterance fallback avoids a dependency on the LLM tokenizer.
     pub enum UtteranceResult {
@@ -149,10 +150,8 @@ pub mod cleanup {
                 .filter(|c| c.fallback_reason.is_some())
                 .count()
         }
-        pub fn first_fallback_reason(&self) -> Option<&str> {
-            self.parts()
-                .iter()
-                .find_map(|c| c.fallback_reason.as_deref())
+        pub fn first_fallback_reason(&self) -> Option<FallbackReason> {
+            self.parts().iter().find_map(|c| c.fallback_reason)
         }
         pub fn text(&self) -> String {
             self.parts()
@@ -189,13 +188,47 @@ pub mod cleanup {
             source: &'a str,
         },
     }
+    impl CleanupResult {
+        /// Check a result received across an adapter boundary before it is used.
+        pub fn validate_for(
+            request: &CleanupRequest<'_>,
+            result: Self,
+        ) -> Result<Self, &'static str> {
+            match (request, &result) {
+                (CleanupRequest::Dictation { .. }, Self::Dictation(_)) => Ok(result),
+                (
+                    CleanupRequest::Draft { .. } | CleanupRequest::FromClipboard { .. },
+                    Self::Command(_),
+                ) => Ok(result),
+                _ => Err("cleanup request and result mode mismatch"),
+            }
+        }
+    }
+    pub enum CommandRequest<'a> {
+        Draft {
+            utterance_id: u64,
+            instruction: &'a str,
+        },
+        FromClipboard {
+            utterance_id: u64,
+            instruction: &'a str,
+            source: &'a str,
+        },
+    }
+    /// Distinct return types prevent command errors from becoming dictation fallback.
     pub trait Cleanup {
         type Error;
-        fn clean(
+        fn clean_dictation(
             &mut self,
-            request: CleanupRequest<'_>,
+            utterance_id: u64,
+            transcript: &str,
             deadline: Deadline,
-        ) -> Result<CleanupResult, Self::Error>;
+        ) -> Result<UtteranceResult, Self::Error>;
+        fn run_command(
+            &mut self,
+            request: CommandRequest<'_>,
+            deadline: Deadline,
+        ) -> Result<Result<String, CommandFailure>, Self::Error>;
     }
 }
 pub mod pipeline {

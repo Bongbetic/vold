@@ -4,6 +4,7 @@ use vold::{
     pipeline::{FinalDestination, MemoryDestination},
     supervision::transcription_timeout,
 };
+use vold_contract::FallbackReason;
 
 #[test]
 fn deadlines_use_post_vad_duration() {
@@ -26,17 +27,20 @@ fn fallback_counts_and_order_are_preserved() {
         },
         ChunkResult {
             text: "second".into(),
-            fallback_reason: Some("truncated".into()),
+            fallback_reason: Some(FallbackReason::Truncated),
         },
         ChunkResult {
             text: "third".into(),
-            fallback_reason: Some("timeout".into()),
+            fallback_reason: Some(FallbackReason::Timeout),
         },
     ])
     .unwrap();
     assert_eq!(result.text(), "first second third");
     assert_eq!(result.fallback_chunks(), 2);
-    assert_eq!(result.first_fallback_reason(), Some("truncated"));
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::Truncated)
+    );
     let mut output = MemoryDestination::default();
     output.deliver(42, result.text()).unwrap();
     assert_eq!(output.completions, vec![(42, "first second third".into())]);
@@ -47,11 +51,14 @@ fn whole_fallback_and_command_failure_are_distinct() {
     use vold::cleanup::{CleanupResult, CommandFailure};
     let whole = UtteranceResult::Whole(ChunkResult {
         text: "entire utterance".into(),
-        fallback_reason: Some("llm_unavailable".into()),
+        fallback_reason: Some(FallbackReason::LlmUnavailable),
     });
     assert_eq!(whole.total_chunks(), 1);
     assert_eq!(whole.fallback_chunks(), 1);
-    assert_eq!(whole.first_fallback_reason(), Some("llm_unavailable"));
+    assert_eq!(
+        whole.first_fallback_reason(),
+        Some(FallbackReason::LlmUnavailable)
+    );
     assert!(UtteranceResult::chunks(vec![]).is_none());
     assert!(matches!(
         CleanupResult::Command(Err(CommandFailure::Truncated)),
@@ -96,81 +103,76 @@ fn pcm_lease_retains_correlation_and_post_vad_duration() {
 
 #[test]
 fn review_cleanup_adapter_distinguishes_sources_and_failures() {
-    use vold::cleanup::{Cleanup, CleanupRequest, CleanupResult, CommandFailure};
+    use vold::cleanup::{Cleanup, CommandFailure, CommandRequest};
     use vold::supervision::Deadline;
     struct Fixture;
     impl Cleanup for Fixture {
         type Error = std::convert::Infallible;
-        fn clean(
+        fn clean_dictation(
             &mut self,
-            request: CleanupRequest<'_>,
+            id: u64,
+            transcript: &str,
             _: Deadline,
-        ) -> Result<CleanupResult, Self::Error> {
+        ) -> Result<UtteranceResult, Self::Error> {
+            assert_eq!((id, transcript), (42, "raw words"));
+            Ok(UtteranceResult::Whole(ChunkResult {
+                text: "raw words".into(),
+                fallback_reason: Some(FallbackReason::LlmUnavailable),
+            }))
+        }
+        fn run_command(
+            &mut self,
+            request: CommandRequest<'_>,
+            _: Deadline,
+        ) -> Result<Result<String, CommandFailure>, Self::Error> {
             Ok(match request {
-                CleanupRequest::Dictation {
-                    utterance_id: 42,
-                    transcript: "raw words",
-                } => CleanupResult::Dictation(UtteranceResult::Whole(ChunkResult {
-                    text: "raw words".into(),
-                    fallback_reason: Some("llm_unavailable".into()),
-                })),
-                CleanupRequest::Draft {
+                CommandRequest::Draft {
                     utterance_id: 43,
                     instruction: "write a note",
-                } => CleanupResult::Command(Err(CommandFailure::Timeout)),
-                CleanupRequest::FromClipboard {
+                } => Err(CommandFailure::Timeout),
+                CommandRequest::FromClipboard {
                     utterance_id: 44,
                     instruction: "uppercase",
                     source: "hello",
-                } => CleanupResult::Command(Ok("HELLO".into())),
+                } => Ok("HELLO".into()),
                 _ => panic!("incorrect request"),
             })
         }
     }
     let mut fixture = Fixture;
     let deadline = Deadline(std::time::Instant::now());
-    match fixture
-        .clean(
-            CleanupRequest::Dictation {
-                utterance_id: 42,
-                transcript: "raw words",
-            },
-            deadline,
-        )
-        .unwrap()
-    {
-        CleanupResult::Dictation(result) => {
-            assert_eq!(result.text(), "raw words");
-            assert_eq!(result.first_fallback_reason(), Some("llm_unavailable"));
-        }
-        _ => panic!("expected dictation"),
-    }
-    assert!(matches!(
+    let result = fixture.clean_dictation(42, "raw words", deadline).unwrap();
+    assert_eq!(result.text(), "raw words");
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::LlmUnavailable)
+    );
+    assert_eq!(
         fixture
-            .clean(
-                CleanupRequest::Draft {
+            .run_command(
+                CommandRequest::Draft {
                     utterance_id: 43,
                     instruction: "write a note"
                 },
                 deadline
             )
             .unwrap(),
-        CleanupResult::Command(Err(CommandFailure::Timeout))
-    ));
-    match fixture
-        .clean(
-            CleanupRequest::FromClipboard {
-                utterance_id: 44,
-                instruction: "uppercase",
-                source: "hello",
-            },
-            deadline,
-        )
-        .unwrap()
-    {
-        CleanupResult::Command(Ok(text)) => assert_eq!(text, "HELLO"),
-        _ => panic!("expected command result"),
-    }
+        Err(CommandFailure::Timeout)
+    );
+    assert_eq!(
+        fixture
+            .run_command(
+                CommandRequest::FromClipboard {
+                    utterance_id: 44,
+                    instruction: "uppercase",
+                    source: "hello"
+                },
+                deadline
+            )
+            .unwrap()
+            .unwrap(),
+        "HELLO"
+    );
 }
 
 #[test]
@@ -187,4 +189,50 @@ fn review_local_model_metadata_preserves_exact_values() {
     assert_eq!(model.path, std::path::Path::new("asr/encoder.onnx"));
     assert_eq!(model.sha256, [0x5a; 32]);
     assert_eq!(model.runtime_version, "onnxruntime-1.22.2");
+}
+
+#[test]
+fn review_cleanup_shared_boundary_rejects_mode_mismatch() {
+    use vold::cleanup::{CleanupRequest, CleanupResult, CommandFailure};
+    use vold_contract::FallbackReason;
+    let command = CleanupRequest::Draft {
+        utterance_id: 43,
+        instruction: "write a note",
+    };
+    let dictation = CleanupRequest::Dictation {
+        utterance_id: 42,
+        transcript: "raw words",
+    };
+    let fallback = || {
+        CleanupResult::Dictation(UtteranceResult::Whole(ChunkResult {
+            text: "raw words".into(),
+            fallback_reason: Some(FallbackReason::Timeout),
+        }))
+    };
+    assert!(CleanupResult::validate_for(&command, fallback()).is_err());
+    assert!(CleanupResult::validate_for(
+        &dictation,
+        CleanupResult::Command(Err(CommandFailure::Timeout))
+    )
+    .is_err());
+    let accepted = CleanupResult::validate_for(&dictation, fallback())
+        .ok()
+        .unwrap();
+    match accepted {
+        CleanupResult::Dictation(result) => assert_eq!(
+            result.first_fallback_reason(),
+            Some(FallbackReason::Timeout)
+        ),
+        _ => panic!("unexpected result"),
+    }
+    let accepted = CleanupResult::validate_for(
+        &command,
+        CleanupResult::Command(Err(CommandFailure::Timeout)),
+    )
+    .ok()
+    .unwrap();
+    assert!(matches!(
+        accepted,
+        CleanupResult::Command(Err(CommandFailure::Timeout))
+    ));
 }

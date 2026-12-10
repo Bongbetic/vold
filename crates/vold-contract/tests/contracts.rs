@@ -68,7 +68,7 @@ fn rejects_inconsistent_wire_messages() {
     )
     .is_err());
     assert!(serde_json::from_str::<Event>(r#"{"event":"state_snapshot","state":"LISTENING_PTT","mode":"ptt","utterance_id":42,"profile":"code","app_id":"foot","sensitive":true,"output":"eDP-1"}"#).is_err());
-    assert!(serde_json::from_str::<Event>(r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#).is_err());
+    assert!(serde_json::from_str::<Event>(r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#).is_err());
 }
 
 #[test]
@@ -131,20 +131,20 @@ fn all_event_shapes_round_trip() {
         r#"{"event":"chunk_progress","utterance_id":42,"current_chunk":2,"total_chunks":3}"#,
         r#"{"event":"transient_notice","code":"BUSY","utterance_id":42,"duration_ms":1500,"output":"eDP-1"}"#,
         r#"{"event":"transient_cleared","code":"COLD_WARMUP","utterance_id":42}"#,
-        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"HDMI-A-1","duration_ms":0}"#,
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"HDMI-A-1","duration_ms":3000}"#,
     ] {
         roundtrip::<Event>(input);
     }
-    for (outcome, dest) in [
-        ("PASTE_DISPATCHED", "window_paste"),
-        ("TYPED_DIRECTLY", "window_keys"),
-        ("FOCUS_CHANGED_COPIED", "clipboard"),
-        ("NO_SPEECH", "none"),
-        ("CANCELLED", "discarded"),
-        ("PARTIAL_TYPING_CANCELLED", "partial_keys"),
+    for (outcome, dest, duration) in [
+        ("PASTE_DISPATCHED", "window_paste", 1200),
+        ("TYPED_DIRECTLY", "window_keys", 1200),
+        ("FOCUS_CHANGED_COPIED", "clipboard", 3500),
+        ("NO_SPEECH", "none", 1500),
+        ("CANCELLED", "discarded", 1500),
+        ("PARTIAL_TYPING_CANCELLED", "partial_keys", 4500),
     ] {
         let input = format!(
-            r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{dest}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}}"#
+            r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{dest}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":{duration}}}"#
         );
         roundtrip::<Event>(&input);
     }
@@ -215,7 +215,7 @@ fn review_unknown_public_metadata_is_rejected() {
         r#"{"event":"state_snapshot","state":"private transcript","mode":null,"utterance_id":null,"profile":null,"app_id":null,"sensitive":false,"output":"eDP-1"}"#,
         r#"{"event":"transient_notice","code":"private transcript","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
         r#"{"event":"utterance_completed","utterance_id":42,"outcome":"private transcript","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
-        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"private transcript","fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"private transcript","fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
     ] {
         assert!(serde_json::from_str::<Event>(input).is_err(), "{input}");
     }
@@ -230,11 +230,11 @@ fn review_literal_negative_boundaries() {
     }
     for input in [
         r#"{"event":"state_snapshot","state":"IDLE","mode":null,"utterance_id":null,"profile":null,"sensitive":false,"output":"eDP-1"}"#,
-        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
-        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
-        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":0,"output":"eDP-1","duration_ms":1}"#,
-        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"timeout","fallback_chunks":2,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
-        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":3000}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":0,"output":"eDP-1","duration_ms":3500}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"timeout","fallback_chunks":2,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":null,"fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
         r#"{"event":"chunk_progress","utterance_id":42,"current_chunk":4,"total_chunks":3}"#,
     ] {
         assert!(serde_json::from_str::<Event>(input).is_err(), "{input}");
@@ -269,4 +269,81 @@ fn review_nullable_notice_duration_must_be_present() {
     roundtrip::<Event>(
         r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
     );
+}
+
+#[test]
+fn review_response_codes_are_bidirectional_and_require_fields() {
+    use vold_contract::ControlResponse;
+    for input in [
+        r#"{"ok":false,"code":"UNRELATED","exit_code":4,"message":"busy"}"#,
+        r#"{"ok":false,"code":"COMMAND_BLOCKED_SENSITIVE_CLIPBOARD","exit_code":1,"message":"blocked"}"#,
+        r#"{"ok":false,"code":"COMMAND_EMPTY_CLIPBOARD","exit_code":7,"message":"empty"}"#,
+        r#"{"ok":false,"code":"COMMAND_NON_TEXT_CLIPBOARD","exit_code":7,"message":"nontext"}"#,
+        r#"{"ok":false,"code":"SELECTION_TOO_LARGE","exit_code":7,"message":"large"}"#,
+        r#"{"ok":false,"code":"DATA_CONTROL_UNAVAILABLE","exit_code":3,"message":"unavailable"}"#,
+        r#"{"ok":true,"state":"IDLE"}"#,
+        r#"{"ok":true,"state":"UNKNOWN","utterance_id":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ControlResponse>(input).is_err(),
+            "{input}"
+        );
+    }
+    for input in [
+        r#"{"ok":true,"state":"IDLE","utterance_id":null}"#,
+        r#"{"ok":false,"code":"COMMAND_BLOCKED_SENSITIVE_CLIPBOARD","exit_code":7,"message":"blocked"}"#,
+        r#"{"ok":false,"code":"COMMAND_EMPTY_CLIPBOARD","exit_code":1,"message":"empty"}"#,
+        r#"{"ok":false,"code":"DATA_CONTROL_UNAVAILABLE","exit_code":1,"message":"unavailable"}"#,
+    ] {
+        roundtrip::<ControlResponse>(input);
+    }
+}
+#[test]
+fn review_outcome_routing_and_duration_are_srs_bound() {
+    for input in [
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"window_paste","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":3000}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"PRIVACY_BLOCKED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"TARGET_LOST_DISCARDED","destination":"window_keys","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4000}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"PASTE_DISPATCHED","destination":"window_paste","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":1}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"COMMAND_TIMEOUT","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":8000}"#,
+    ] {
+        assert!(serde_json::from_str::<Event>(input).is_err(), "{input}");
+    }
+    roundtrip::<Event>(
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"COMMAND_TIMEOUT","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4500}"#,
+    );
+}
+
+#[test]
+fn review_display_mapping_and_reserved_exit_aliases() {
+    use vold_contract::{ControlResponse, Destination, Outcome};
+    assert_eq!(
+        Outcome::PasteDispatched.presentation(),
+        (Destination::WindowPaste, 1200)
+    );
+    assert_eq!(
+        Outcome::NoTargetWindow.presentation(),
+        (Destination::None, 3000)
+    );
+    assert_eq!(
+        Outcome::CommandTimeout.presentation(),
+        (Destination::None, 4500)
+    );
+    assert_eq!(
+        Outcome::PrivacyBlocked.presentation(),
+        (Destination::None, 3500)
+    );
+    assert_eq!(
+        Outcome::TargetLostDiscarded.presentation(),
+        (Destination::Discarded, 4000)
+    );
+    for (code, exit_code) in [
+        ("COMMAND_NON_TEXT_CLIPBOARD", 1),
+        ("SELECTION_TOO_LARGE", 1),
+        ("COMMAND_BLOCKED_SENSITIVE_CLIPBOARD", 7),
+    ] {
+        roundtrip::<ControlResponse>(&format!(
+            r#"{{"ok":false,"code":"{code}","exit_code":{exit_code},"message":"synthetic"}}"#
+        ));
+    }
 }

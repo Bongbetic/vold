@@ -256,12 +256,16 @@ pub enum EventWire {
 }
 
 /// The common response envelope; command-specific fields remain owned by their adapters.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged, deny_unknown_fields)]
+/// Raw response data cannot be serialized or deserialized without validation.
+/// ```compile_fail
+/// fn serializable<T: serde::Serialize>() {}
+/// serializable::<vold_contract::ControlResponseWire>();
+/// ```
+#[derive(Clone, PartialEq, Eq)]
 pub enum ControlResponseWire {
     Success {
         ok: bool,
-        state: String,
+        state: State,
         utterance_id: Option<u64>,
     },
     Error {
@@ -307,7 +311,6 @@ macro_rules! validated {
     };
 }
 validated!(ControlRequest, ControlRequestWire);
-validated!(ControlResponse, ControlResponseWire);
 
 impl ControlRequestWire {
     fn validate(&self) -> Result<(), &'static str> {
@@ -358,11 +361,17 @@ impl ControlResponseWire {
                     "BUSY" => Some(4),
                     "ALREADY_COMMITTED" => Some(5),
                     "PARTIAL_TYPING_CANCELLED" => Some(6),
-                    "PRIVACY_BLOCKED" => Some(7),
+                    "PRIVACY_BLOCKED" | "COMMAND_BLOCKED_SENSITIVE_CLIPBOARD" => Some(7),
                     "MODEL_VERIFY_FAILED" => Some(8),
+                    "COMMAND_EMPTY_CLIPBOARD"
+                    | "COMMAND_NON_TEXT_CLIPBOARD"
+                    | "SELECTION_TOO_LARGE"
+                    | "DATA_CONTROL_UNAVAILABLE" => Some(1),
                     _ => None,
                 };
-                if expected.is_some_and(|value| value != *exit_code) {
+                if expected.is_some_and(|value| value != *exit_code)
+                    || (expected.is_none() && (4..=8).contains(exit_code))
+                {
                     Err("response code and exit code disagree")
                 } else {
                     Ok(())
@@ -416,6 +425,8 @@ impl EventWire {
             Self::UtteranceCompleted {
                 utterance_id,
                 outcome,
+                destination,
+                duration_ms,
                 fallback_used,
                 fallback_reason,
                 fallback_chunks,
@@ -426,6 +437,10 @@ impl EventWire {
                     || (*outcome == Outcome::NoTargetWindow && utterance_id.is_some())
                 {
                     return Err("invalid outcome correlation");
+                }
+                let (expected_destination, expected_duration) = outcome.presentation();
+                if *destination != expected_destination || *duration_ms != expected_duration {
+                    return Err("outcome destination or duration mismatch");
                 }
                 if *total_chunks == 0
                     || *fallback_chunks > *total_chunks
@@ -575,5 +590,137 @@ impl Serialize for Event {
             ),
         }
         map.end()
+    }
+}
+
+/// Validated response codec; the optional ID must be explicitly present on the wire.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlResponse(ControlResponseWire);
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ResponseCodec {
+    Success {
+        ok: bool,
+        state: State,
+        #[serde(deserialize_with = "required_option")]
+        utterance_id: Option<u64>,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        exit_code: u8,
+        message: String,
+    },
+}
+impl From<ControlResponseWire> for ResponseCodec {
+    fn from(wire: ControlResponseWire) -> Self {
+        match wire {
+            ControlResponseWire::Success {
+                ok,
+                state,
+                utterance_id,
+            } => Self::Success {
+                ok,
+                state,
+                utterance_id,
+            },
+            ControlResponseWire::Error {
+                ok,
+                code,
+                exit_code,
+                message,
+            } => Self::Error {
+                ok,
+                code,
+                exit_code,
+                message,
+            },
+        }
+    }
+}
+impl From<ResponseCodec> for ControlResponseWire {
+    fn from(wire: ResponseCodec) -> Self {
+        match wire {
+            ResponseCodec::Success {
+                ok,
+                state,
+                utterance_id,
+            } => Self::Success {
+                ok,
+                state,
+                utterance_id,
+            },
+            ResponseCodec::Error {
+                ok,
+                code,
+                exit_code,
+                message,
+            } => Self::Error {
+                ok,
+                code,
+                exit_code,
+                message,
+            },
+        }
+    }
+}
+impl TryFrom<ControlResponseWire> for ControlResponse {
+    type Error = &'static str;
+    fn try_from(value: ControlResponseWire) -> Result<Self, Self::Error> {
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+impl ControlResponse {
+    pub fn as_wire(&self) -> &ControlResponseWire {
+        &self.0
+    }
+}
+impl Serialize for ControlResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ResponseCodec::from(self.0.clone()).serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for ControlResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(ControlResponseWire::from(ResponseCodec::deserialize(
+            deserializer,
+        )?))
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Outcome {
+    /// Section 5 destination and display duration, not utterance elapsed time.
+    pub fn presentation(self) -> (Destination, u64) {
+        use Destination::*;
+        use Outcome::*;
+        match self {
+            PasteDispatched => (WindowPaste, 1200),
+            TypedDirectly => (WindowKeys, 1200),
+            CommandCopied => (Clipboard, 2500),
+            FocusChangedCopied => (Clipboard, 3500),
+            Cancelled => (Discarded, 1500),
+            NoSpeech => (None, 1500),
+            DispatchAbortedClipboardChanged => (Discarded, 3500),
+            CommandAbortedClipboardChanged => (Discarded, 4000),
+            CommandEmptyClipboard | CommandNonTextClipboard => (None, 3000),
+            CommandBlockedSensitiveClipboard | PrivacyBlocked => (None, 3500),
+            PrivacyAbortedPostStage
+            | TargetLostDiscarded
+            | TargetLostAbortedPostStage
+            | RecoveryBlockedRichClipboard
+            | FocusChangedDiscarded
+            | PrivacyNoDirectBackend
+            | AsrCrash
+            | AsrTimeout => (Discarded, 4000),
+            PartialTypingAborted | PartialTypingCancelled => (PartialKeys, 4500),
+            CommandTimeout | CommandInvalidOutput | LlmUnavailable => (None, 4500),
+            SelectionTooLarge => (None, 4000),
+            MicUnavailable => (None, 3500),
+            DeviceDisconnected => (Discarded, 3500),
+            CudaUnavailable => (Discarded, 4500),
+            NoTargetWindow => (None, 3000),
+        }
     }
 }
