@@ -236,3 +236,232 @@ fn stale_registered_lease_is_recovered_after_process_exit() {
     assert_eq!(bytes, [0; 4]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn controller_submits_only_post_vad_speech_and_recovers_from_source_failure() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use vold::capture::{
+        Capture, CaptureController, CaptureError, CaptureSource, PcmStore, SourceError,
+        SpeechDetector,
+    };
+    struct Source {
+        calls: usize,
+    }
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Err(SourceError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![7; 3000])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Detector;
+    impl SpeechDetector for Detector {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples[..2400].to_vec())
+        }
+    }
+    let root = std::env::temp_dir().join(format!("vold-controller-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut controller = CaptureController::new(Source { calls: 0 }, Detector, store);
+    assert!(matches!(
+        controller.start(1),
+        Err(CaptureError::Source(SourceError::Unavailable))
+    ));
+    controller.start(2).unwrap();
+    let lease = controller.finish(2).unwrap();
+    assert_eq!(lease.post_vad_duration(), Duration::from_millis(150));
+    assert_eq!(std::fs::read(lease.worker_path()).unwrap().len(), 4800);
+    let path = lease.worker_path().to_owned();
+    lease.cleanup().unwrap();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn store_rejects_symlink_in_runtime_ancestry() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("vold-ancestor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::fs::set_permissions(root.join("real"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(root.join("real"), root.join("link")).unwrap();
+    std::fs::create_dir(root.join("real/runtime")).unwrap();
+    std::fs::set_permissions(
+        root.join("real/runtime"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(vold::capture::PcmStore::open(&root.join("link/runtime")).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn silero_detects_locally_synthesized_speech() {
+    use std::process::Command;
+    use vold::capture::silero::SileroVad;
+    let root = std::env::temp_dir().join(format!("vold-speech-fixture-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let wav = root.join("speech.wav");
+    let raw = root.join("speech.raw");
+    assert!(Command::new("flite")
+        .args([
+            "-t",
+            "The quick brown fox jumps over the lazy dog. This is a test of voice capture.",
+            "-o"
+        ])
+        .arg(&wav)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-ar", "16000", "-ac", "1", "-f", "s16le"])
+        .arg(&raw)
+        .status()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(&raw).unwrap();
+    let samples: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|x| i16::from_le_bytes(*x))
+        .collect();
+    let mut vad = SileroVad::open(
+        &std::env::var("VOLD_TEST_ORT_LIBRARY").unwrap(),
+        &std::env::var("VOLD_TEST_SILERO_MODEL").unwrap(),
+    )
+    .unwrap();
+    let speech = vad.speech_samples(&samples).unwrap();
+    assert!(
+        speech.len() >= 2400,
+        "synthetic speech retained {} samples",
+        speech.len()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn controller_discards_short_speech_cancel_and_disconnect_without_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use vold::capture::{
+        Capture, CaptureController, CaptureError, CaptureSource, PcmStore, SourceError,
+        SpeechDetector,
+    };
+    struct Source {
+        cancelled: bool,
+        disconnect: bool,
+    }
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            if self.disconnect {
+                Err(SourceError::Disconnected)
+            } else {
+                Ok(vec![9; 2399])
+            }
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            self.cancelled = true;
+            Ok(())
+        }
+        fn is_finished(&self) -> bool {
+            self.disconnect
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = std::env::temp_dir().join(format!("vold-controller-errors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut capture = CaptureController::new(
+        Source {
+            cancelled: false,
+            disconnect: false,
+        },
+        Vad,
+        store,
+    );
+    capture.start(1).unwrap();
+    assert!(matches!(capture.finish(1), Err(CaptureError::NoSpeech)));
+    capture.start(2).unwrap();
+    capture.cancel(2).unwrap();
+    assert!(capture.source_mut().cancelled);
+    capture.source_mut().disconnect = true;
+    capture.start(3).unwrap();
+    assert!(matches!(
+        capture.poll(),
+        Some(Err(CaptureError::Source(SourceError::Disconnected)))
+    ));
+    assert_eq!(std::fs::read_dir(root.join("vold/tmp")).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn isolated_pipewire_missing_source_times_out() {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    use vold::capture::pipewire_input::{record, CaptureFailure};
+    if std::env::var_os("VOLD_TEST_ISOLATED_PIPEWIRE").is_some() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (notice, _rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        assert_eq!(record(5, rx, notice), Err(CaptureFailure::Unavailable));
+        assert!(now.elapsed() < Duration::from_secs(2));
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("vold-pw-isolated-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut server = Command::new("pipewire")
+        .env("XDG_RUNTIME_DIR", &root)
+        .env("PIPEWIRE_RUNTIME_DIR", &root)
+        .env_remove("PIPEWIRE_REMOTE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !root.join("pipewire-0").exists() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "isolated_pipewire_missing_source_times_out"])
+        .env("XDG_RUNTIME_DIR", &root)
+        .env("PIPEWIRE_RUNTIME_DIR", &root)
+        .env("PIPEWIRE_REMOTE", "pipewire-0")
+        .env("VOLD_TEST_ISOLATED_PIPEWIRE", "1")
+        .status();
+    let _ = server.kill();
+    let _ = server.wait();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(status.unwrap().success());
+}

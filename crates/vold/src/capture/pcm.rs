@@ -137,10 +137,22 @@ pub struct PcmStore {
 }
 impl PcmStore {
     pub fn open(runtime: &Path) -> io::Result<Self> {
-        let root = OpenOptions::new()
+        if !runtime.is_absolute() {
+            return Err(invalid("runtime directory must be absolute"));
+        }
+        let mut root = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(runtime)?;
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open("/")?;
+        for component in runtime.components() {
+            match component {
+                std::path::Component::RootDir => (),
+                std::path::Component::Normal(name) => {
+                    root = openat(&root, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?
+                }
+                _ => return Err(invalid("unsafe runtime path")),
+            }
+        }
         check(&root, true, 0o700)?;
         let vold = dir(&root, "vold")?;
         let lock = openat(
@@ -237,72 +249,76 @@ impl PcmStore {
         {
             return Err(invalid("sweep is startup only"));
         }
-        let path = format!("/proc/self/fd/{}", self.inner.records.as_raw_fd());
-        let mut first_error = None;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name_ = entry.file_name();
-            let Some(text) = name_.to_str() else { continue };
-            let Some(id) = text
-                .strip_suffix(".rec")
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if format!("{id}.rec") != text {
-                continue;
-            }
-            let result = (|| -> io::Result<()> {
-                let mut rec = openat(
-                    &self.inner.records,
-                    &name_,
-                    libc::O_RDONLY | libc::O_NONBLOCK,
-                    0,
-                )?;
-                check(&rec, false, 0o600)?;
-                let mut expected = [0; 32];
-                rec.read_exact(&mut expected)?;
-                let mut extra = [0; 1];
-                if rec.read(&mut extra)? != 0 {
-                    return Err(invalid("invalid recovery record"));
+        let result = (|| -> io::Result<()> {
+            let path = format!("/proc/self/fd/{}", self.inner.records.as_raw_fd());
+            let mut first_error = None;
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let name_ = entry.file_name();
+                let Some(text) = name_.to_str() else { continue };
+                let Some(id) = text
+                    .strip_suffix(".rec")
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if format!("{id}.rec") != text {
+                    continue;
                 }
-                let filename = format!("{id}.pcm");
-                let file = match openat(
-                    &self.inner.tmp,
-                    OsStr::new(&filename),
-                    libc::O_RDWR | libc::O_NONBLOCK,
-                    0,
-                ) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        unlinkat(&self.inner.records, &name_)?;
-                        self.inner.records.sync_all()?;
-                        return Ok(());
+                let result = (|| -> io::Result<()> {
+                    let mut rec = openat(
+                        &self.inner.records,
+                        &name_,
+                        libc::O_RDONLY | libc::O_NONBLOCK,
+                        0,
+                    )?;
+                    check(&rec, false, 0o600)?;
+                    let mut expected = [0; 32];
+                    rec.read_exact(&mut expected)?;
+                    let mut extra = [0; 1];
+                    if rec.read(&mut extra)? != 0 {
+                        return Err(invalid("invalid recovery record"));
                     }
-                    Err(e) => return Err(e),
-                };
-                let mut guard = Guard {
-                    inner: self.inner.clone(),
-                    filename,
-                    recordname: text.to_owned(),
-                    expected,
-                    file: Some(file),
-                };
-                guard.cleanup()
-            })();
-            if let Err(e) = result {
-                if first_error.is_none() {
-                    first_error = Some(e);
+                    let filename = format!("{id}.pcm");
+                    let file = match openat(
+                        &self.inner.tmp,
+                        OsStr::new(&filename),
+                        libc::O_RDWR | libc::O_NONBLOCK,
+                        0,
+                    ) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            unlinkat(&self.inner.records, &name_)?;
+                            self.inner.records.sync_all()?;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let mut guard = Guard {
+                        inner: self.inner.clone(),
+                        filename,
+                        recordname: text.to_owned(),
+                        expected,
+                        file: Some(file),
+                    };
+                    guard.cleanup()
+                })();
+                if let Err(e) = result {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
             }
-        }
-        if let Some(e) = first_error {
-            self.inner.started.store(0, Ordering::SeqCst);
-            Err(e)
-        } else {
-            self.inner.started.store(2, Ordering::SeqCst);
-            Ok(())
-        }
+            if let Some(e) = first_error {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        })();
+        self.inner
+            .started
+            .store(if result.is_ok() { 2 } else { 0 }, Ordering::SeqCst);
+        result
     }
 }
 pub(super) struct Guard {

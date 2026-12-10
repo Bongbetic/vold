@@ -1,6 +1,10 @@
 //! Shared M1 interfaces. Runtime adapters and PCM destruction belong to downstream tickets.
 pub mod capture {
     pub mod accounting;
+    mod controller;
+    pub use controller::{
+        CaptureController, CaptureError, CaptureSource, SourceError, SpeechDetector,
+    };
     mod pcm;
     #[cfg(feature = "native-capture")]
     pub mod pipewire_input;

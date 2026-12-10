@@ -59,8 +59,18 @@ impl SileroVad {
             "state" => Tensor::from_array(([2usize, 1, 128], self.state.clone()))?,
             "sr" => Tensor::from_array(((), vec![16000i64]))?,
         ])?;
-        let probability = outputs["output"].try_extract_tensor::<f32>()?.1[0];
-        let state = outputs["stateN"].try_extract_tensor::<f32>()?.1;
+        let probability = *outputs
+            .get("output")
+            .ok_or("missing Silero output")?
+            .try_extract_tensor::<f32>()?
+            .1
+            .first()
+            .ok_or("empty Silero output")?;
+        let state = outputs
+            .get("stateN")
+            .ok_or("missing Silero state")?
+            .try_extract_tensor::<f32>()?
+            .1;
         if state.len() != 256 || !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
             return Err("invalid Silero output".into());
         }
