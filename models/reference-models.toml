@@ -1,0 +1,244 @@
+[[artifacts]]
+name = "parakeet-encoder.fp16.onnx"
+filename = "encoder.fp16.onnx"
+revision = "a6cc4e24ed264a93a17575dad416dacc4238497a"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38"
+
+[[artifacts]]
+name = "parakeet-decoder.fp16.onnx"
+filename = "decoder.fp16.onnx"
+revision = "a6cc4e24ed264a93a17575dad416dacc4238497a"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538"
+
+[[artifacts]]
+name = "parakeet-joiner.fp16.onnx"
+filename = "joiner.fp16.onnx"
+revision = "a6cc4e24ed264a93a17575dad416dacc4238497a"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1"
+
+[[artifacts]]
+name = "parakeet-tokens.txt"
+filename = "tokens.txt"
+revision = "a6cc4e24ed264a93a17575dad416dacc4238497a"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
+
+[[artifacts]]
+name = "libonnxruntime.so.1.22.0"
+filename = "libonnxruntime.so.1.22.0"
+revision = "f217402897f40ebba457e2421bc0a4702771968e"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "5ede9537894434c221de73323aa1f644967afeed6569fd570ea356a366e98ecd"
+
+[[artifacts]]
+name = "libonnxruntime_providers_cuda.so"
+filename = "libonnxruntime_providers_cuda.so"
+revision = "f217402897f40ebba457e2421bc0a4702771968e"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "937e28f8d3fca43c77be9afa6795b6b600fe5bc6c97ba4e513fe05f0ee22a546"
+
+[[artifacts]]
+name = "libonnxruntime_providers_shared.so"
+filename = "libonnxruntime_providers_shared.so"
+revision = "f217402897f40ebba457e2421bc0a4702771968e"
+runtime_version = "onnxruntime-1.22.0-cuda12.8-cudnn9.8.0.87"
+sha256 = "ebbfc73b7da61d56eba58cb3eb76caa6dcba8b3026f1d75626bb580ffe3cb69b"
+
+[[artifacts]]
+name = "libcudart.so.12"
+filename = "libcudart.so.12"
+revision = "nvidia-cuda-runtime-cu12==12.8.90"
+runtime_version = "12.8.90"
+sha256 = "c3a75b33af334a3486d197dbd1584a2985183ba4688d237a2be5f2f679329920"
+
+[[artifacts]]
+name = "libcublas.so.12"
+filename = "libcublas.so.12"
+revision = "nvidia-cublas-cu12==12.8.4.1"
+runtime_version = "12.8.4.1"
+sha256 = "031ce6c2cbfbb9468f040527cab5c599069ce5609e73e28f87503881063eac21"
+
+[[artifacts]]
+name = "libcublasLt.so.12"
+filename = "libcublasLt.so.12"
+revision = "nvidia-cublas-cu12==12.8.4.1"
+runtime_version = "12.8.4.1"
+sha256 = "10b5e6631cf8115c661eb895ed1533826308b58f7956466f53d236a40c9b622c"
+
+[[artifacts]]
+name = "libcufft.so.11"
+filename = "libcufft.so.11"
+revision = "nvidia-cufft-cu12==11.3.3.83"
+runtime_version = "11.3.3.83"
+sha256 = "5c912146449614f9d73ebd1a5cb604242da6b819d94ba5b4a99272a0649f3761"
+
+[[artifacts]]
+name = "libcudnn.so.9"
+filename = "libcudnn.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "72f74476dcdc074b9d56f8c5cf576ceff6a595989832b9b0798478dc48a4ffcd"
+
+[[artifacts]]
+name = "libcudnn_adv.so.9"
+filename = "libcudnn_adv.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "c7f2859225c2fc2992235d3a2504f641fa8ec83a1996a354b07609db8208a746"
+
+[[artifacts]]
+name = "libcudnn_cnn.so.9"
+filename = "libcudnn_cnn.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "3d1643d323d9dba75236d5b9a7741a5b6606ea6ffbcf0a6268c0c6e6d4cb3dd4"
+
+[[artifacts]]
+name = "libcudnn_engines_precompiled.so.9"
+filename = "libcudnn_engines_precompiled.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "4ab4bb62c6291d0a3650feb583e62693bdc6a5023352dbc64231187b2ec9cfdc"
+
+[[artifacts]]
+name = "libcudnn_engines_runtime_compiled.so.9"
+filename = "libcudnn_engines_runtime_compiled.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "20aab41f9c36e846ba4ccc6e59b67251becfbf992e87d281ffaadbf4f24f32c5"
+
+[[artifacts]]
+name = "libcudnn_graph.so.9"
+filename = "libcudnn_graph.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "7b2abeb742ad5b737aeb50185481168b325ab443c87b66de3ceece6431e0e771"
+
+[[artifacts]]
+name = "libcudnn_heuristic.so.9"
+filename = "libcudnn_heuristic.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "6ad33b511a6f9b880c9c13018a669a6d818cddf6842700f5403906fa97eb5279"
+
+[[artifacts]]
+name = "libcudnn_ops.so.9"
+filename = "libcudnn_ops.so.9"
+revision = "nvidia-cudnn-cu12==9.8.0.87"
+runtime_version = "9.8.0.87"
+sha256 = "e822b34d447d2c83f275d2e1e6373a88c19dcadd7a7d289ed27d8ec52a210323"
+
+[[artifacts]]
+name = "libnvJitLink.so.12"
+filename = "libnvJitLink.so.12"
+revision = "nvidia-nvjitlink-cu12==12.8.93"
+runtime_version = "12.8.93"
+sha256 = "0369e6867d44b800437de4e146d72c65afc6c75adf677a15c2ecd8e6a7ac135f"
+
+[[artifacts]]
+name = "libcurand.so.10"
+filename = "libcurand.so.10"
+revision = "nvidia-curand-cu12==10.3.9.90"
+runtime_version = "10.3.9.90"
+sha256 = "f9bea038a2703b721571fd45a299a898141fd8cb264a5912635c95116f5960fe"
+
+[[artifacts]]
+name = "libnvrtc-builtins.alt.so.12.8"
+filename = "libnvrtc-builtins.alt.so.12.8"
+revision = "nvidia-cuda-nvrtc-cu12==12.8.93"
+runtime_version = "12.8.93"
+sha256 = "9e971f2dcced2628f327ddb037d02c41b834f2c3dbfbff03c9d2c3177f1b9b6d"
+
+[[artifacts]]
+name = "libnvrtc-builtins.so.12.8"
+filename = "libnvrtc-builtins.so.12.8"
+revision = "nvidia-cuda-nvrtc-cu12==12.8.93"
+runtime_version = "12.8.93"
+sha256 = "eccaa824230ee7858a94a3055cb01f1cb634df05d313880d0bdcf195161fcb4e"
+
+[[artifacts]]
+name = "libnvrtc.alt.so.12"
+filename = "libnvrtc.alt.so.12"
+revision = "nvidia-cuda-nvrtc-cu12==12.8.93"
+runtime_version = "12.8.93"
+sha256 = "d8260dbfdba5820d0e710dd00f4370285d5ebe18c7d98ba2a6737deedf48d3eb"
+
+[[artifacts]]
+name = "libnvrtc.so.12"
+filename = "libnvrtc.so.12"
+revision = "nvidia-cuda-nvrtc-cu12==12.8.93"
+runtime_version = "12.8.93"
+sha256 = "43731e24cd89e3749826304f304e8aa11fbecf1188715271b1f5018d6212b5e6"
+
+[[artifacts]]
+name = "silero-vad"
+filename = "silero_vad-v5.1.2.onnx"
+revision = "6478567951ae5c9979ad7b234185b5515f4be7a1"
+runtime_version = "onnxruntime-1.22.0-cpu-ep"
+sha256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
+
+[[artifacts]]
+name = "qwen-cleanup"
+filename = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+revision = "9217f5db79a29953eb74d5343926648285ec7e67"
+runtime_version = "llama.cpp-e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+sha256 = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+
+[[artifacts]]
+name = "libggml-base.so.0"
+filename = "libggml-base.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "3b20fdd1c70762744bbdaad5c3b1bc2023d423846c22e5e86a27a61efdf96089"
+
+[[artifacts]]
+name = "libggml-cpu.so.0"
+filename = "libggml-cpu.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "754175822950c1667fd48278d8428eb5feccc842a1eb47930ed8d0d3ae276378"
+
+[[artifacts]]
+name = "libggml.so.0"
+filename = "libggml.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "0ee9ead6ad2c29a8f05e3bf22c2e0f33d20ed62fbc267b33136258ecad255b1b"
+
+[[artifacts]]
+name = "libllama-common.so.0"
+filename = "libllama-common.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "8ab2f9f7ae7515712f092eeaf6f511768a178d56c8e5854646a713fd1a1c745e"
+
+[[artifacts]]
+name = "libllama-server-impl.so"
+filename = "libllama-server-impl.so"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "65d828e673711bab83b10bcfd14006a276aec164c3ac78c39bd22701b0b5108e"
+
+[[artifacts]]
+name = "libllama.so.0"
+filename = "libllama.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "fc7961ce7be9ebd192f57149e63768a4063e2bafa27e718653c9e6450b01e67c"
+
+[[artifacts]]
+name = "libmtmd.so.0"
+filename = "libmtmd.so.0"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "5df76c0f2177d05d03306d8315fd1bfda05f0d383e74de6557594ce0656c611c"
+
+[[artifacts]]
+name = "llama-server"
+filename = "llama-server"
+revision = "e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d"
+runtime_version = "llama.cpp-avx2-patchelf-0.19.1"
+sha256 = "e307a96ff4d51728b0073424827a720c9c4955e48a3abac727051b850b4bd3ea"

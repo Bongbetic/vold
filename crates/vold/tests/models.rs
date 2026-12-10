@@ -282,3 +282,154 @@ fn abandoned_stage_collision_survives_process_boundary() {
     assert!(result.success());
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn production_profile_is_exact_and_private_initialization_is_explicit() {
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = include_str!("../../../models/reference-models.toml").to_owned();
+    let manifest = Manifest::production(&candidate).unwrap();
+    assert_eq!(manifest.artifacts().len(), 35);
+    let missing_first = format!(
+        "[[artifacts]]{}",
+        candidate
+            .split("[[artifacts]]")
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join("[[artifacts]]")
+    );
+    assert!(Manifest::production(&missing_first).is_err());
+    assert!(Manifest::production(
+        &candidate.replace("a6cc4e24ed264a93a17575dad416dacc4238497a", "changed")
+    )
+    .is_err());
+    assert!(Manifest::production(&candidate.replace("bb1cc16e", "ab1cc16e")).is_err());
+    assert!(Manifest::production(&candidate.replacen("[[artifacts]]", "[[other]]", 1)).is_err());
+    let base = std::env::temp_dir().join(format!("vold-production-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ModelStore::production(&base).is_err());
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    ModelStore::initialize(&base).unwrap();
+    let store = ModelStore::production(&base).unwrap();
+    assert_eq!(store.list().unwrap().len(), 35);
+    assert!(store.list().unwrap().iter().all(|s| !s.verified));
+    assert!(store.verify().is_err());
+    assert_eq!(
+        fs::metadata(base.join(".config/vold/models.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(base.join(".local/share/vold"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    fs::write(
+        base.join(".config/vold/models.toml"),
+        candidate.replace("bb1cc16e", "ab1cc16e"),
+    )
+    .unwrap();
+    assert!(ModelStore::initialize(&base).is_err());
+    assert!(ModelStore::production(&base).is_err());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn initialization_rejects_symlinked_parents_and_preserves_external_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("vold-init-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(base.join("outside")).unwrap();
+    fs::write(base.join("outside/sentinel"), b"unchanged").unwrap();
+    symlink(base.join("outside"), base.join(".config")).unwrap();
+    assert!(ModelStore::initialize(&base).is_err());
+    assert_eq!(
+        fs::read(base.join("outside/sentinel")).unwrap(),
+        b"unchanged"
+    );
+    assert_eq!(fs::read_dir(base.join("outside")).unwrap().count(), 1);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn installed_server_is_private_and_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    use vold::models::ModelProvisioner;
+    let base = std::env::temp_dir().join(format!("vold-server-mode-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(base.join("source")).unwrap();
+    fs::write(base.join("source/llama-server"), b"abc").unwrap();
+    let input = FIXTURE
+        .split("[[artifacts]]")
+        .nth(1)
+        .unwrap()
+        .replace("first.bin", "llama-server");
+    let pins = Manifest::parse(&format!("[[artifacts]]{input}")).unwrap();
+    let mut store = ModelStore::new(
+        base.join("models"),
+        Manifest::parse(&format!("[[artifacts]]{input}")).unwrap(),
+    );
+    store
+        .install_from_dir(&base.join("source"), pins.artifacts())
+        .unwrap();
+    assert_eq!(
+        fs::metadata(base.join("models/llama-server"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    store.verify().unwrap();
+    fs::set_permissions(
+        base.join("models/llama-server"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(store.verify().is_err());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn staged_release_artifacts_install_offline_when_requested() {
+    use std::os::unix::fs::PermissionsExt;
+    use vold::models::ModelProvisioner;
+    let Some(source) = std::env::var_os("VOLD_RELEASE_TEST_SOURCE") else {
+        return;
+    };
+    let Some(home) = std::env::var_os("VOLD_RELEASE_TEST_HOME") else {
+        panic!("missing test home")
+    };
+    let home = std::path::PathBuf::from(home);
+    assert!(!home.exists());
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    ModelStore::initialize(&home).unwrap();
+    let mut store = ModelStore::production(&home).unwrap();
+    let pins = Manifest::production(include_str!("../../../models/reference-models.toml")).unwrap();
+    store
+        .install_from_dir(std::path::Path::new(&source), pins.artifacts())
+        .unwrap();
+    store.verify().unwrap();
+    assert!(store.list().unwrap().iter().all(|status| status.verified));
+    assert_eq!(
+        fs::metadata(home.join(".local/share/vold/models/llama-server"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    fs::remove_dir_all(home).unwrap();
+}

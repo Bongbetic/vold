@@ -103,10 +103,15 @@ impl Manifest {
         let input = std::str::from_utf8(&bytes).map_err(|_| ModelError::Verification)?;
         Self::production(input)
     }
-    /// The release reference inventory is incomplete; no production manifest can yet be accepted.
+    /// Accept only the complete independent release profile, regardless of row order.
     pub fn production(input: &str) -> Result<Self, ModelError> {
-        let _ = Self::parse(input)?;
-        Err(ModelError::Verification)
+        let candidate = Self::parse(input)?;
+        let reference = Self::parse(include_str!("../../../../models/reference-models.toml"))?;
+        if super::transaction::same(&reference.artifacts, &candidate.artifacts) {
+            Ok(candidate)
+        } else {
+            Err(ModelError::Verification)
+        }
     }
     pub fn artifacts(&self) -> &[ModelArtifact] {
         &self.artifacts
@@ -136,6 +141,14 @@ impl ModelStore {
             root: root.into(),
             manifest,
         }
+    }
+    /// Explicitly create private per-user paths and the independent release manifest.
+    pub fn initialize(home: &Path) -> Result<(), ModelError> {
+        super::transaction::initialize(home)
+    }
+    /// Open an initialized per-user store without creating or changing any files.
+    pub fn production(home: &Path) -> Result<Self, ModelError> {
+        super::transaction::production(home)
     }
     /// Lists every expected pin, including missing files; this does not validate inventory.
     pub fn list(&self) -> Result<Vec<ModelStatus<'_>>, ModelError> {

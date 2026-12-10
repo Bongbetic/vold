@@ -66,16 +66,26 @@ fn private_dir(dir: &File) -> Result<(), ModelError> {
     }
     Ok(())
 }
-fn private_file(file: &File) -> Result<(), ModelError> {
+fn private_file_mode(file: &File, mode: u32) -> Result<(), ModelError> {
     let m = file.metadata().map_err(|_| ModelError::Io)?;
     if !m.is_file()
         || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o7777 != 0o600
+        || m.mode() & 0o7777 != mode
         || m.nlink() != 1
     {
         return Err(ModelError::Verification);
     }
     Ok(())
+}
+fn private_file(file: &File) -> Result<(), ModelError> {
+    private_file_mode(file, 0o600)
+}
+fn artifact_mode(pin: &ModelArtifact) -> u32 {
+    if pin.path == Path::new("llama-server") {
+        0o700
+    } else {
+        0o600
+    }
 }
 fn parent(store: &ModelStore) -> Result<(File, &OsStr), ModelError> {
     let name = store.root.file_name().ok_or(ModelError::Verification)?;
@@ -88,6 +98,129 @@ fn parent(store: &ModelStore) -> Result<(File, &OsStr), ModelError> {
     private_dir(&dir)?;
     Ok((dir, name))
 }
+
+// Only application-owned directories are private; pre-existing XDG parents may be 0755,
+// but must be user-owned and not writable by other users.
+fn owned_dir(dir: &File) -> Result<(), ModelError> {
+    let m = dir.metadata().map_err(|_| ModelError::Io)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        return Err(ModelError::Verification);
+    }
+    Ok(())
+}
+fn child_dir(parent: &File, name: &str, create: bool, private: bool) -> Result<File, ModelError> {
+    let name = OsStr::new(name);
+    if create {
+        let n = c(name)?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), n.as_ptr(), 0o700) } != 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(ModelError::Io);
+        }
+    }
+    let dir = openat(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+        .map_err(|_| ModelError::Verification)?;
+    if private {
+        private_dir(&dir)?;
+    } else {
+        owned_dir(&dir)?;
+    }
+    Ok(dir)
+}
+fn roots(home: &Path, create: bool) -> Result<(File, File), ModelError> {
+    if !home.is_absolute() {
+        return Err(ModelError::Verification);
+    }
+    let home = directory(home)?;
+    owned_dir(&home)?;
+    let config = child_dir(&home, ".config", create, false)?;
+    let config = child_dir(&config, "vold", create, true)?;
+    let local = child_dir(&home, ".local", create, false)?;
+    let share = child_dir(&local, "share", create, false)?;
+    let data = child_dir(&share, "vold", create, true)?;
+    Ok((config, data))
+}
+pub(super) fn initialize(home: &Path) -> Result<(), ModelError> {
+    let (config, _) = roots(home, true)?;
+    let name = OsStr::new("models.toml");
+    match openat(&config, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+        Ok(_) => return production(home).map(|_| ()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err(ModelError::Verification),
+    }
+    let mut reserved = None;
+    for _ in 0..128 {
+        let stage = format!(
+            ".models-tmp-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        );
+        match openat(
+            &config,
+            OsStr::new(&stage),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        ) {
+            Ok(file) => {
+                reserved = Some((stage, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(ModelError::Io),
+        }
+    }
+    let (stage, mut file) = reserved.ok_or(ModelError::Io)?;
+    let stage_name = c(OsStr::new(&stage))?;
+    let result = (|| {
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|_| ModelError::Io)?;
+        file.write_all(include_bytes!("../../../../models/reference-models.toml"))
+            .map_err(|_| ModelError::Io)?;
+        file.sync_all().map_err(|_| ModelError::Io)?;
+        let target = c(name)?;
+        if unsafe {
+            libc::renameat2(
+                config.as_raw_fd(),
+                stage_name.as_ptr(),
+                config.as_raw_fd(),
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(ModelError::Io);
+        }
+        config.sync_all().map_err(|_| ModelError::Io)?;
+        production(home).map(|_| ())
+    })();
+    unsafe {
+        libc::unlinkat(config.as_raw_fd(), stage_name.as_ptr(), 0);
+    }
+    result
+}
+pub(super) fn production(home: &Path) -> Result<ModelStore, ModelError> {
+    let (config, _) = roots(home, false)?;
+    let file = openat(
+        &config,
+        OsStr::new("models.toml"),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )
+    .map_err(|_| ModelError::Verification)?;
+    private_file(&file)?;
+    let mut input = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut input)
+        .map_err(|_| ModelError::Io)?;
+    let input = std::str::from_utf8(&input).map_err(|_| ModelError::Verification)?;
+    let manifest = super::Manifest::production(input)?;
+    Ok(ModelStore::new(
+        home.join(".local/share/vold/models"),
+        manifest,
+    ))
+}
+
 struct Lock(File);
 impl Lock {
     fn take(parent: &File, exclusive: bool) -> Result<Self, ModelError> {
@@ -116,7 +249,7 @@ impl Drop for Lock {
         }
     }
 }
-fn same(a: &[ModelArtifact], b: &[ModelArtifact]) -> bool {
+pub(super) fn same(a: &[ModelArtifact], b: &[ModelArtifact]) -> bool {
     super::validation::validate_artifacts(b).is_ok()
         && a.len() == b.len()
         && a.iter().all(|x| {
@@ -156,7 +289,7 @@ fn exact(dir: &File, pins: &[ModelArtifact]) -> Result<bool, ModelError> {
             Ok(f) => f,
             Err(_) => return Ok(false),
         };
-        if private_file(&file).is_err() || !hash_file(file, pin)? {
+        if private_file_mode(&file, artifact_mode(pin)).is_err() || !hash_file(file, pin)? {
             return Ok(false);
         }
     }
@@ -186,7 +319,9 @@ pub(super) fn list(store: &ModelStore) -> Result<Vec<ModelStatus<'_>>, ModelErro
                     0,
                 )
             }) {
-                Some(Ok(file)) if private_file(&file).is_ok() => hash_file(file, artifact)?,
+                Some(Ok(file)) if private_file_mode(&file, artifact_mode(artifact)).is_ok() => {
+                    hash_file(file, artifact)?
+                }
                 _ => false,
             };
             Ok(ModelStatus { artifact, verified })
@@ -218,7 +353,9 @@ fn copy_file(
     .map_err(|_| ModelError::Io)?;
     files.push(c(pin.path.as_os_str())?);
     output
-        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(artifact_mode(
+            pin,
+        )))
         .map_err(|_| ModelError::Io)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
