@@ -62,8 +62,8 @@ fn durations_advance_frames_blank_does_not_change_target() {
     let result = decode(&mut g, &frames(4), &AtomicBool::new(false)).unwrap();
     assert_eq!(result, vec![3, 4]);
     assert_eq!(g.frames, vec![0, 0, 1, 3]);
-    assert_eq!(g.targets, vec![BLANK, 3, 3, 4]);
-    assert_eq!(g.states, vec![0., 1., 1., 2.]);
+    assert_eq!(g.targets, vec![BLANK, 3, 4]);
+    assert_eq!(g.states, vec![0., 1., 2.]);
 }
 #[test]
 fn ten_zero_duration_labels_force_progress_without_extra_skip() {

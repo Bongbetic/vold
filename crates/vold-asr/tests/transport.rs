@@ -114,8 +114,15 @@ fn executable_socket_is_private_and_provider_fails_closed() {
         pcm.display()
     )
     .unwrap();
+    let mut reader = BufReader::new(&stream);
     let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"op\":\"warmup\",\"status\":\"error\",\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n");
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"op\":\"unload\",\"status\":\"ok\"}\n");
+    line.clear();
+    reader.read_line(&mut line).unwrap();
     assert_eq!(line, "{\"status\":\"error\",\"utterance_id\":3,\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n");
     child.kill().unwrap();
     child.wait().unwrap();
@@ -137,7 +144,7 @@ impl Adapter for Lifecycle {
     }
 }
 #[test]
-fn lifecycle_operations_reach_adapter_without_wire_replies() {
+fn lifecycle_operations_return_ordered_control_replies() {
     let root = std::env::temp_dir().join(format!("vold-asr-lifecycle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for p in [root.clone(), root.join("vold"), root.join("vold/tmp")] {
@@ -159,11 +166,14 @@ fn lifecycle_operations_reach_adapter_without_wire_replies() {
     writeln!(client, "{{\"op\":\"unload\"}}").unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "warmup");
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "unload");
-    client
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    let mut byte = [0];
-    assert!(std::io::Read::read(&mut client, &mut byte).is_err());
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"op\":\"warmup\",\"status\":\"ready\"}\n");
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"op\":\"unload\",\"status\":\"ok\"}\n");
+    drop(reader);
     drop(client);
     worker.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -220,6 +230,58 @@ fn transport_rejects_forged_or_tampered_capture_proof() {
         .unwrap();
     assert_eq!(bytes, [1, 0, 2, 0]);
     std::fs::write(&record, &proof).unwrap();
+    lease.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn controls_queued_during_inference_are_acknowledged_in_order() {
+    let root = std::env::temp_dir().join(format!("vold-asr-ordered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(9, &[1, 2], Duration::from_millis(1)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(Synthetic(tx))),
+        )
+        .unwrap()
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":9,\"pcm_path\":\"{}\"}}",
+        lease.worker_path().display()
+    )
+    .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    writeln!(client, "{{\"op\":\"warmup\"}}").unwrap();
+    writeln!(client, "{{\"op\":\"unload\"}}").unwrap();
+    writeln!(client, "{{\"op\":\"warmup\"}}").unwrap();
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":9}}").unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    for expected in [
+        "{\"status\":\"cancelled\",\"utterance_id\":9}\n",
+        "{\"op\":\"warmup\",\"status\":\"ready\"}\n",
+        "{\"op\":\"unload\",\"status\":\"ok\"}\n",
+        "{\"op\":\"warmup\",\"status\":\"ready\"}\n",
+    ] {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, expected);
+    }
+    drop(reader);
+    drop(client);
+    worker.join().unwrap();
     lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

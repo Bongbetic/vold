@@ -1,5 +1,7 @@
 //! Private ASR transport. Provider implementations must cooperate with cancellation.
+pub mod cuda;
 pub mod tdt;
+use std::collections::VecDeque;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -27,18 +29,79 @@ pub enum ProviderError {
     Failed,
 }
 impl ProviderError {
-    fn response(self, utterance_id: u64) -> AsrResponse {
-        let (code, message) = match self {
+    fn details(self) -> (&'static str, &'static str) {
+        match self {
             Self::CudaInitFailed => ("CUDA_INIT_FAILED", "CUDA provider unavailable"),
             Self::CudaOom => ("CUDA_OOM", "CUDA provider out of memory"),
             Self::Failed => ("ASR_FAILED", "ASR provider failed"),
-        };
+        }
+    }
+    fn response(self, utterance_id: u64) -> AsrResponse {
+        let (code, message) = self.details();
         AsrResponse::Error {
             utterance_id,
             code: code.into(),
             message: message.into(),
         }
     }
+}
+/// Additive worker-local lifecycle response. Shared contract adoption belongs to #7.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Warmup {
+        #[serde(flatten)]
+        result: WarmupResult,
+    },
+    Unload {
+        status: UnloadStatus,
+    },
+}
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WarmupResult {
+    Ready,
+    Error { code: String, message: String },
+}
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnloadStatus {
+    Ok,
+}
+#[derive(Clone, Copy)]
+enum Control {
+    Warmup,
+    Unload,
+}
+fn control<A: Adapter>(
+    stream: &mut UnixStream,
+    adapter: &Arc<Mutex<A>>,
+    op: Control,
+) -> io::Result<()> {
+    let mut provider = adapter
+        .lock()
+        .map_err(|_| io::Error::other("provider lock failed"))?;
+    let response = match op {
+        Control::Warmup => ControlResponse::Warmup {
+            result: match provider.warmup() {
+                Ok(()) => WarmupResult::Ready,
+                Err(error) => {
+                    let (code, message) = error.details();
+                    WarmupResult::Error {
+                        code: code.into(),
+                        message: message.into(),
+                    }
+                }
+            },
+        },
+        Control::Unload => {
+            provider.unload();
+            ControlResponse::Unload {
+                status: UnloadStatus::Ok,
+            }
+        }
+    };
+    send(stream, &response)
 }
 pub trait Adapter: Send + 'static {
     fn warmup(&mut self) -> Result<(), ProviderError>;
@@ -245,7 +308,7 @@ enum Event {
     Closed,
     Done(u64, Result<String, ProviderError>, u64),
 }
-fn send(stream: &mut UnixStream, response: &AsrResponse) -> io::Result<()> {
+fn send(stream: &mut UnixStream, response: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *stream, response).map_err(io::Error::other)?;
     stream.write_all(b"\n")
 }
@@ -276,7 +339,7 @@ pub fn serve_connection<A: Adapter>(
         }
     });
     let mut active: Option<(u64, Arc<AtomicBool>, bool)> = None;
-    let mut deferred = None;
+    let mut deferred = VecDeque::new();
     let root = root.to_owned();
     while let Ok(event) = rx.recv() {
         match event {
@@ -350,18 +413,21 @@ pub fn serve_connection<A: Adapter>(
                     }
                 }
             }
-            Event::Request(AsrRequest::Warmup {}) => {
+            Event::Request(AsrRequest::Warmup {}) | Event::Request(AsrRequest::Unload {}) => {
+                let op = match event {
+                    Event::Request(AsrRequest::Warmup {}) => Control::Warmup,
+                    _ => Control::Unload,
+                };
                 if active.is_some() {
-                    deferred = Some(true);
-                } else if let Ok(mut a) = adapter.lock() {
-                    let _ = a.warmup();
-                }
-            }
-            Event::Request(AsrRequest::Unload {}) => {
-                if active.is_some() {
-                    deferred = Some(false);
-                } else if let Ok(mut a) = adapter.lock() {
-                    a.unload();
+                    if deferred.len() >= 16 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many controls",
+                        ));
+                    }
+                    deferred.push_back(op);
+                } else {
+                    control(&mut stream, &adapter, op)?;
                 }
             }
             Event::Done(id, result, latency_ms) => {
@@ -385,14 +451,8 @@ pub fn serve_connection<A: Adapter>(
                         };
                         send(&mut stream, &response)?;
                     }
-                    if let Some(warmup) = deferred.take() {
-                        if let Ok(mut a) = adapter.lock() {
-                            if warmup {
-                                let _ = a.warmup();
-                            } else {
-                                a.unload();
-                            }
-                        }
+                    while let Some(op) = deferred.pop_front() {
+                        control(&mut stream, &adapter, op)?;
                     }
                 }
             }

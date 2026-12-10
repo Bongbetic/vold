@@ -87,9 +87,13 @@ pub fn decode(
     let mut result = Vec::new();
     let mut time = 0usize;
     let mut symbols = 0usize;
+    let mut prediction: Option<([f32; PREDICTOR_WIDTH], PredictorState)> = None;
     while time < frames.len() {
         cancelled(flag)?;
-        let (emission, candidate) = graph.predict(target, &state, flag)?;
+        if prediction.is_none() {
+            prediction = Some(graph.predict(target, &state, flag)?);
+        }
+        let (emission, candidate) = prediction.as_ref().ok_or(DecoderError::GraphFailed)?;
         cancelled(flag)?;
         if emission
             .iter()
@@ -99,7 +103,7 @@ pub fn decode(
         {
             return Err(DecoderError::InvalidGraphOutput);
         }
-        let logits = graph.join(&frames[time], &emission, flag)?;
+        let logits = graph.join(&frames[time], emission, flag)?;
         cancelled(flag)?;
         if logits.len() != 1030 {
             return Err(DecoderError::InvalidGraphOutput);
@@ -109,7 +113,8 @@ pub fn decode(
         if token != BLANK {
             result.push(token);
             target = token;
-            state = candidate;
+            state = candidate.clone();
+            prediction = None;
         }
         symbols += 1;
         let advance = if duration != 0 {
