@@ -24,6 +24,7 @@ pub enum PipelineNotice {
 pub enum StartOutcome {
     Recording,
     Busy,
+    MicUnavailable,
     CudaUnavailable,
     AsrTimeout,
     AsrCrashed,
@@ -318,15 +319,14 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         self.llama_desired = true;
         self.schedule_llama(deadline);
         self.schedule_asr(id, deadline)?;
-        if self
-            .capture
-            .as_mut()
-            .expect("capture owner")
-            .start(id)
-            .is_err()
-        {
+        if let Err(error) = self.capture.as_mut().expect("capture owner").start(id) {
             self.clear_notice(id);
-            return Err(io::Error::other("capture start failed"));
+            return match error {
+                crate::capture::CaptureError::Source(crate::capture::SourceError::Unavailable) => {
+                    Ok(StartOutcome::MicUnavailable)
+                }
+                _ => Err(io::Error::other("capture start failed")),
+            };
         }
         self.active = Some(id);
         Ok(StartOutcome::Recording)
@@ -409,6 +409,12 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             Err(crate::capture::CaptureError::NoSpeech) => {
                 self.clear_notice(id);
                 return Ok(StageOutcome::NoSpeech);
+            }
+            Err(crate::capture::CaptureError::Source(
+                crate::capture::SourceError::Disconnected,
+            )) => {
+                self.clear_notice(id);
+                return Ok(StageOutcome::DeviceDisconnected);
             }
             Err(_) => {
                 self.clear_notice(id);

@@ -54,6 +54,7 @@ pub enum StageOutcome {
     },
     Cancelled,
     NoSpeech,
+    DeviceDisconnected,
     AsrTimeout,
     CudaUnavailable,
     AsrCrashed,
@@ -144,6 +145,8 @@ pub struct StageTiming {
     pub post_vad: Duration,
     pub asr: Duration,
     pub cleanup: Duration,
+    pub total_chunks: usize,
+    pub fallback_chunks: usize,
 }
 impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn new(
@@ -268,6 +271,8 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             Ok(value) => value,
             Err(_) => return Ok(StageOutcome::CleanupFailed),
         };
+        self.timing.total_chunks = result.total_chunks();
+        self.timing.fallback_chunks = result.fallback_chunks();
         let fallback_reason = result.first_fallback_reason();
         let mut gate = cancel
             .gate

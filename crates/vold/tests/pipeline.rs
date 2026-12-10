@@ -1806,6 +1806,8 @@ f.readline()
         assert_eq!(result.status, "delivered");
         assert_eq!(result.post_vad_ms, 150);
         assert!(result.fallback_reason.is_some());
+        assert_eq!(result.total_chunks, 1);
+        assert_eq!(result.fallback_chunks, 1);
     }
     runner.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -2109,5 +2111,143 @@ fn private_result_stream_accepts_only_private_file_or_pipe() {
         let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
         assert!(private_result_stream(duplicate.into()).is_err());
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_reports_capture_device_unavailable_and_disconnect() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StageOutcome, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source(Arc<AtomicBool>);
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            if self.0.swap(false, Ordering::SeqCst) {
+                Err(SourceError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Err(SourceError::Disconnected)
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, s: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(s.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    std::fs::write(&script,r##"#!/usr/sbin/python3
+import os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0);f.readline();f.write(b'{"op":"warmup","status":"ready"}\n');f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source(Arc::new(AtomicBool::new(true))),
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    assert!(matches!(
+        daemon.start(920, deadline()).unwrap(),
+        StartOutcome::MicUnavailable
+    ));
+    assert!(matches!(
+        daemon.start(921, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    assert!(matches!(
+        daemon
+            .finish_dictation(921, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::DeviceDisconnected
+    ));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancellation_remains_responsive_while_stage_two_readiness_is_pending() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(930, &[1], Duration::from_secs(1)).unwrap();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child=Command::new("/bin/sh").arg("-c").arg("IFS= read -r x; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":930,\"text\":\"test\",\"latency_ms\":1}'; IFS= read -r x").stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let stage = StagePipeline::new(
+        AsrSession::new(child, parent),
+        MemoryDestination::default(),
+        Profile::Default,
+        vec![],
+        root.join("llm.sock"),
+    );
+    let cancel = Arc::new(StageCancellation::default());
+    let thread_cancel = cancel.clone();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut stage = stage;
+        let result = stage
+            .dictate_with(
+                lease,
+                Deadline(Instant::now() + Duration::from_secs(2)),
+                &thread_cancel,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    LlmAvailability::Unavailable
+                },
+            )
+            .unwrap();
+        stage.terminate().unwrap();
+        (result, stage.destination().completions.len())
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let before = Instant::now();
+    cancel.cancel().unwrap();
+    assert!(before.elapsed() < Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    let (outcome, count) = worker.join().unwrap();
+    assert!(matches!(outcome, StageOutcome::Cancelled));
+    assert_eq!(count, 0);
     std::fs::remove_dir_all(root).unwrap();
 }
