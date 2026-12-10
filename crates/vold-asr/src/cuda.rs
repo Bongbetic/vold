@@ -1,9 +1,13 @@
 //! Strict CUDA graph execution. Construction is gated on a verified generation.
+use crate::placement::{PlacementGuard, SessionKind};
 use crate::tdt::{DecoderError, Graph, PredictorState, ENCODER_WIDTH, PREDICTOR_WIDTH};
 use crate::ProviderError;
 use libloading::Library;
 use ort::{
-    execution_providers::CUDAExecutionProvider,
+    execution_providers::{
+        cuda::CuDNNConvAlgorithmSearch, ArenaExtendStrategy, CUDAExecutionProvider,
+    },
+    logging::LogLevel,
     session::{builder::GraphOptimizationLevel, Session},
     tensor::TensorElementType as Ty,
     value::{Tensor, ValueType},
@@ -12,8 +16,8 @@ use std::{
     ffi::CStr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -50,20 +54,63 @@ fn preflight(path: &Path) -> Result<Library, ProviderError> {
     }
     Ok(library)
 }
-fn session(path: &Path) -> Result<Session, ProviderError> {
-    Session::builder()
+fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = format!("vold-asr-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let collector = Arc::new(Mutex::new(Some(PlacementGuard::new(kind))));
+    let capture = collector.clone();
+    let expected = id.clone();
+    let logger = Box::new(
+        move |level: LogLevel, _: &str, log_id: &str, location: &str, message: &str| {
+            if log_id != expected || !location.contains("VerifyEachNodeIsAssignedToAnEp") {
+                return;
+            }
+            if let Ok(mut slot) = capture.lock() {
+                if let Some(guard) = slot.as_mut() {
+                    if level != LogLevel::Verbose || !location.contains("session_state.cc:") {
+                        guard.record("INVALID PLACEMENT RECORD");
+                    } else {
+                        guard.record(message);
+                    }
+                }
+            }
+        },
+    );
+    let builder = Session::builder()
         .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Disable))
-        .and_then(|b| b.with_config_entry("session.disable_cpu_ep_fallback", "1"))
+        .and_then(|b| b.with_log_id(&id))
+        .and_then(|b| b.with_log_level(LogLevel::Verbose))
+        .and_then(|b| b.with_log_verbosity(1))
+        .and_then(|b| b.with_logger(logger))
+        .and_then(|b| {
+            if matches!(kind, SessionKind::Encoder) {
+                Ok(b)
+            } else {
+                b.with_config_entry("session.disable_cpu_ep_fallback", "1")
+            }
+        })
         .and_then(|b| {
             b.with_execution_providers([CUDAExecutionProvider::default()
+                .with_device_id(0)
+                .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+                .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
+                .with_conv_max_workspace(false)
                 .build()
                 .error_on_failure()])
-        })
+        });
+    let candidate = builder
         .and_then(|b| b.commit_from_file(path))
         .map_err(|error| match classify_ort(&error, false) {
             DecoderError::CudaOom => ProviderError::CudaOom,
             _ => ProviderError::CudaInitFailed,
-        })
+        })?;
+    let guard = collector
+        .lock()
+        .map_err(|_| ProviderError::CudaInitFailed)?
+        .take()
+        .ok_or(ProviderError::CudaInitFailed)?;
+    guard.finish().map_err(|_| ProviderError::CudaInitFailed)?;
+    Ok(candidate)
 }
 // Backend diagnostics are never logged or exposed; recognize only CUDA's explicit allocation error.
 fn classify_ort(error: &ort::Error, cancelled: bool) -> DecoderError {
@@ -120,7 +167,7 @@ fn signature(
     }
     Ok(())
 }
-/// All three sessions use only CUDA, with CPU EP fallback explicitly disabled.
+/// Sessions are released only after their pinned placement policies pass.
 pub struct CudaGraphs {
     encoder: Session,
     decoder: Session,
@@ -155,6 +202,7 @@ impl CudaGraphs {
                     .to_str()
                     .ok_or(ProviderError::CudaInitFailed)?;
                 if !ort::init_from(path)
+                    .with_logger(Box::new(|_, _, _, _, _| {}))
                     .commit()
                     .map_err(|_| ProviderError::CudaInitFailed)?
                 {
@@ -163,9 +211,9 @@ impl CudaGraphs {
                 *initialized = Some(generation.core.clone());
             }
         }
-        let encoder = session(&generation.encoder)?;
-        let decoder = session(&generation.decoder)?;
-        let joiner = session(&generation.joiner)?;
+        let encoder = session(&generation.encoder, SessionKind::Encoder)?;
+        let decoder = session(&generation.decoder, SessionKind::Decoder)?;
+        let joiner = session(&generation.joiner, SessionKind::Joiner)?;
         signature(
             &encoder,
             &[
@@ -400,6 +448,136 @@ mod tests {
                 false
             ),
             DecoderError::GraphFailed
+        );
+    }
+    /// Explicit opt-in only: reads pinned local assets and initializes CUDA.
+    #[test]
+    #[ignore = "requires pinned offline assets and isolated CUDA qualification environment"]
+    fn local_cuda_qualification() {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        fn checked(path: &Path, expected: &str) {
+            let mut file = std::fs::File::open(path).expect("qualification asset unavailable");
+            let mut h = Sha256::new();
+            let mut block = [0u8; 65536];
+            loop {
+                let n = file
+                    .read(&mut block)
+                    .expect("qualification asset unreadable");
+                if n == 0 {
+                    break;
+                }
+                h.update(&block[..n]);
+            }
+            assert!(
+                format!("{:x}", h.finalize()) == expected,
+                "qualification asset digest mismatch"
+            );
+        }
+        fn pcm_wave(path: &Path) -> Vec<u8> {
+            let bytes = std::fs::read(path).expect("fixture unavailable");
+            assert!(
+                bytes.len() >= 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+                "invalid fixture"
+            );
+            let mut index = 12usize;
+            let mut format_ok = false;
+            let mut data = None;
+            while index + 8 <= bytes.len() {
+                let size = u32::from_le_bytes(bytes[index + 4..index + 8].try_into().expect("size"))
+                    as usize;
+                let start = index + 8;
+                let end = start.checked_add(size).expect("invalid fixture");
+                assert!(end <= bytes.len(), "invalid fixture");
+                if &bytes[index..index + 4] == b"fmt " && size >= 16 {
+                    let f = &bytes[start..end];
+                    format_ok = u16::from_le_bytes([f[0], f[1]]) == 1
+                        && u16::from_le_bytes([f[2], f[3]]) == 1
+                        && u32::from_le_bytes(f[4..8].try_into().expect("rate")) == 16000
+                        && u16::from_le_bytes([f[14], f[15]]) == 16;
+                }
+                if &bytes[index..index + 4] == b"data" {
+                    data = Some(bytes[start..end].to_vec());
+                }
+                index = end + (size % 2);
+            }
+            assert!(format_ok, "fixture format mismatch");
+            data.expect("fixture audio absent")
+        }
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VOLD_QUAL_ROOT").expect("VOLD_QUAL_ROOT required"),
+        );
+        assert!(root.is_absolute(), "qualification root must be absolute");
+        let core = root.join("ort-1.22.0-gpu/libonnxruntime.so.1.22.0");
+        let graphs = root.join("sherpa-a6cc4e2");
+        let encoder = graphs.join("encoder.fp16.onnx");
+        let decoder = graphs.join("decoder.fp16.onnx");
+        let joiner = graphs.join("joiner.fp16.onnx");
+        let tokens = graphs.join("tokens.txt");
+        let wav = root.join("librispeech-clean-smoke/6930-75918-0000.wav");
+        for (path, hash) in [
+            (
+                &core,
+                "5ede9537894434c221de73323aa1f644967afeed6569fd570ea356a366e98ecd",
+            ),
+            (
+                &encoder,
+                "bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38",
+            ),
+            (
+                &decoder,
+                "45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538",
+            ),
+            (
+                &joiner,
+                "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1",
+            ),
+            (
+                &tokens,
+                "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+            ),
+            (
+                &wav,
+                "7c28d5a3bea3240509f8e5f4510d53e04fa30589eb5852b099fdbf4b98e4f567",
+            ),
+        ] {
+            checked(path, hash);
+        }
+        let vocabulary = crate::pipeline::Vocabulary::from_reader(
+            std::fs::File::open(tokens).expect("tokens unavailable"),
+        )
+        .expect("invalid tokens");
+        let pcm = pcm_wave(&wav);
+        let flag = AtomicBool::new(false);
+        let features = crate::frontend::features(&pcm, &flag).expect("frontend failed");
+        let generation = VerifiedGeneration {
+            core,
+            encoder,
+            decoder,
+            joiner,
+        };
+        let mut graphs = CudaGraphs::open(generation)
+            .unwrap_or_else(|_| panic!("CUDA placement or initialization failed"));
+        let ids = graphs
+            .decode_features(&features.values, features.frames, &flag)
+            .expect("CUDA graph execution failed");
+        let result = vocabulary.render(&ids).expect("token rendering failed");
+        let normalized = result
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() || c == '\'' {
+                    c.to_ascii_uppercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            normalized == "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+            "public fixture transcription mismatch"
         );
     }
 }

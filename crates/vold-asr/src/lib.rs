@@ -2,6 +2,7 @@
 pub mod cuda;
 pub mod frontend;
 pub mod pipeline;
+pub mod placement;
 pub mod tdt;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr};
