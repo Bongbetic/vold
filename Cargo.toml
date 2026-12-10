@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/vold-contract", "crates/vold", "crates/vold-asr"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+vold-contract = { path = "crates/vold-contract" }
