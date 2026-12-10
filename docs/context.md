@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #4–#21 open. #2 and #3 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts and capture landed. Cleanup is next; ASR awaits an original-generation checkpoint with verified provenance.
+- Active tickets: #4 and #6–#21 open. #2, #3 and #5 closed after checks and independent review.
+- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed. Offline model provisioning is next. ASR awaits an original-generation checkpoint with verified provenance.
 
 ## Architecture Snapshot
 
