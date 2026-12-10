@@ -455,8 +455,10 @@ impl EventWire {
                 if *destination != expected_destination || *duration_ms != expected_duration {
                     return Err("outcome destination or duration mismatch");
                 }
-                if *fallback_used && outcome.command_only() {
-                    return Err("command outcome cannot report fallback");
+                if (*outcome == Outcome::NoTargetWindow || outcome.command_only())
+                    && (*fallback_used || *total_chunks != 1)
+                {
+                    return Err("outcome requires an unchunked summary without fallback");
                 }
                 if *total_chunks == 0
                     || *fallback_chunks > *total_chunks

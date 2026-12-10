@@ -430,15 +430,60 @@ fn review_command_outcomes_never_report_fallback() {
         ("LLM_UNAVAILABLE", "none", 4500),
         ("PRIVACY_BLOCKED", "none", 3500),
     ] {
-        let make = |used: bool, reason: &str, count: u8| {
+        let make = |used: bool, reason: &str, count: u8, total: u8| {
             format!(
-                r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{destination}","fallback_used":{used},"fallback_reason":{reason},"fallback_chunks":{count},"total_chunks":1,"output":"eDP-1","duration_ms":{duration}}}"#
+                r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{destination}","fallback_used":{used},"fallback_reason":{reason},"fallback_chunks":{count},"total_chunks":{total},"output":"eDP-1","duration_ms":{duration}}}"#
             )
         };
-        roundtrip::<Event>(&make(false, "null", 0));
+        roundtrip::<Event>(&make(false, "null", 0, 1));
         assert!(
-            serde_json::from_str::<Event>(&make(true, "\"timeout\"", 1)).is_err(),
+            serde_json::from_str::<Event>(&make(true, "\"timeout\"", 1, 1)).is_err(),
+            "{outcome}"
+        );
+        assert!(
+            serde_json::from_str::<Event>(&make(false, "null", 0, 2)).is_err(),
             "{outcome}"
         );
     }
+}
+
+#[test]
+fn advisor_completion_accounting_regression() {
+    let invalid = [
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":true,"fallback_reason":"timeout","fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":3000}"#,
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":2,"output":"eDP-1","duration_ms":3000}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"COMMAND_TIMEOUT","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":2,"output":"eDP-1","duration_ms":4500}"#,
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"COMMAND_COPIED","destination":"clipboard","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":2,"output":"eDP-1","duration_ms":2500}"#,
+    ];
+    let unexpectedly_accepted: Vec<_> = invalid
+        .into_iter()
+        .filter(|input| serde_json::from_str::<Event>(input).is_ok())
+        .collect();
+    assert!(
+        unexpectedly_accepted.is_empty(),
+        "unexpectedly accepted: {unexpectedly_accepted:?}"
+    );
+    roundtrip::<Event>(
+        r#"{"event":"utterance_completed","utterance_id":42,"outcome":"PASTE_DISPATCHED","destination":"window_paste","fallback_used":true,"fallback_reason":"truncated","fallback_chunks":1,"total_chunks":3,"output":"eDP-1","duration_ms":1200}"#,
+    );
+    roundtrip::<Event>(
+        r#"{"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":3000}"#,
+    );
+}
+
+#[test]
+fn advisor_producer_rejects_unchunked_outcome_with_multiple_chunks() {
+    use vold_contract::{Destination, EventWire, Outcome};
+    let raw = EventWire::UtteranceCompleted {
+        utterance_id: Some(42),
+        outcome: Outcome::CommandTimeout,
+        destination: Destination::None,
+        fallback_used: false,
+        fallback_reason: None,
+        fallback_chunks: 0,
+        total_chunks: 2,
+        output: "eDP-1".into(),
+        duration_ms: 4500,
+    };
+    assert!(Event::try_from(raw).is_err());
 }
