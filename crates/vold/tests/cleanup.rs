@@ -2409,3 +2409,20 @@ fn audit_at50_records_one_final_result_after_middle_truncation() {
     stop.store(true, Ordering::SeqCst);
     assert_eq!(server.join().unwrap(), 3);
 }
+
+#[test]
+#[ignore = "requires staged Qwen worker under isolated network namespace"]
+fn real_qwen_effective_command_prompts_fit_budget() {
+    use vold::cleanup::{BudgetMode, BudgetPlanner, LlmTransport};
+    let transport = LlmTransport::new(std::env::var_os("VOLD_TEST_LLM_SOCKET").unwrap());
+    let deadline = Deadline(Instant::now() + Duration::from_secs(20));
+    for (system, input) in [
+        ("Execute the drafting instruction. Return only the requested text. Preserve snippet sentinels exactly. Keep original casing and final punctuation.", "draft"),
+        ("Execute the drafting instruction. Return only the requested text. Preserve snippet sentinels exactly. Capitalize sentences and add final punctuation.", "draft"),
+        ("Transform the supplied source text according to the final instruction. Return only the transformed text. Preserve snippet sentinels exactly. Capitalize sentences and add final punctuation.", "“source”\nsecond\nfix"),
+    ] {
+        let plan = BudgetPlanner::new(&transport).plan(system, input, &[], BudgetMode::Command, deadline).unwrap();
+        assert!(plan.system_tokens <= 220);
+        assert!(plan.full_tokens + 340 + 64 <= 1024);
+    }
+}
