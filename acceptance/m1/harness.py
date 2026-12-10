@@ -23,6 +23,27 @@ CATEGORIES = ('negation', 'number', 'identifier', 'literal_like', 'self_correcti
 PROFILES = ('code', 'prompt', 'document')
 HEX = re.compile(r'^[0-9a-f]{64}$')
 TOKEN = re.compile(r"--[\w-]+|[\w]+(?:[-_\'’][\w]+)*", re.UNICODE)
+AT34_TRANSCRIPT = ' '.join(['word'] * 450)
+AT34_FIXTURE_SHA256 = '7a9d524556ddf66fb0a5f4ce03f6198c2a852cb95188b3c37f9c0fc4a8cc0acd'
+AT34_TOKEN_PROOF_SHA256 = '9a3e6a62c3ea971d9cc6346dc5159ecc242bc50ec3966479f8e0abec40bfb216'
+
+
+def at34_token_count(transcript, artifacts, proof):
+    """Use the owner's independent pinned-tokenizer observation for this exact fixture."""
+    if not isinstance(transcript, str) or hashlib.sha256(transcript.encode()).hexdigest() != AT34_FIXTURE_SHA256:
+        raise ValueError('AT-34c fixture mismatch')
+    if not isinstance(proof, bytes) or hashlib.sha256(proof).hexdigest() != AT34_TOKEN_PROOF_SHA256:
+        raise ValueError('AT-34c tokenizer observation mismatch')
+    model = [item for item in artifacts if item.get('name') == 'qwen-cleanup']
+    server = [item for item in artifacts if item.get('name') == 'llama-server']
+    revision = 'e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d'
+    if (len(model) != 1 or model[0].get('sha256') != '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db' or
+        model[0].get('runtime_version') != 'llama.cpp-' + revision or len(server) != 1 or
+        server[0].get('revision') != revision or server[0].get('sha256') != 'e307a96ff4d51728b0073424827a720c9c4955e48a3abac727051b850b4bd3ea'):
+        raise ValueError('AT-34c tokenizer pins changed')
+    if not re.fullmatch(rb'production_llama_launch=pass socket=0600 tokens=450 ready_ms=[0-9]+ child_reaped=true\nat34c_fixture_sha256=' + AT34_FIXTURE_SHA256.encode() + rb'\n', proof):
+        raise ValueError('invalid AT-34c tokenizer observation')
+    return 450
 
 
 def words(text):
@@ -726,12 +747,13 @@ def collect_fault_runs(*, with_identity=False):
     with tempfile.TemporaryDirectory(prefix='vold-m1-fault-') as temp:
         root = pathlib.Path(temp); path = root / 'llm.sock'
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-            server.bind(str(path)); server.listen(16); server.setblocking(False)
-            text = ' '.join(['word'] * 450)
-            unavailable_results, driver_sha256 = run_driver([{'id': 34, 'mode': 'stage_unavailable', 'profile': 'default',
-                                        'text': text, 'duration_ms': 70000,
-                                        'runtime': str(root), 'socket': str(path)}], with_identity=True)
-            unavailable, = unavailable_results
+            server.bind(str(path)); os.chmod(path, 0o600); server.listen(16); server.setblocking(False)
+            text = AT34_TRANSCRIPT
+            base = {'profile': 'default', 'text': text, 'duration_ms': 70000,
+                    'runtime': str(root), 'socket': str(path)}
+            unavailable_results, driver_sha256 = run_driver([{**base, 'id': 33, 'mode': 'stage_disabled'},
+                                                              {**base, 'id': 34, 'mode': 'stage_unavailable'}], with_identity=True)
+            rule, unavailable = unavailable_results
             try:
                 peer, _ = server.accept()
             except BlockingIOError:
@@ -782,7 +804,8 @@ def collect_fault_runs(*, with_identity=False):
                 raise ValueError('controlled server incomplete: ' + ','.join(errors) + ' / ' + str(calls) + ' / ' + str(actual.get('fallback_reason')))
             if second_hash != driver_sha256:
                 raise ValueError('stage driver changed between checks')
-    evidence = {'at34c': {'input': text, 'output': unavailable['text'], 'requests': count,
+    evidence = {'at34c': {'input': text, 'output': unavailable['text'], 'rule_output': rule['text'], 'profile': 'default', 'requests': count,
+                      'rule_fallback_chunks': rule['fallback_chunks'], 'rule_total_chunks': rule['total_chunks'], 'rule_asr_adapter': rule['asr_adapter'],
                       'fallback_reason': unavailable['fallback_reason'], 'fallback_chunks': unavailable['fallback_chunks'],
                       'total_chunks': unavailable['total_chunks'], 'duration_ms': 70000, 'asr_adapter': unavailable['asr_adapter']},
             'at43a': {'output': actual['text'], 'rule_output': expected['text'],
@@ -1280,7 +1303,9 @@ def _verify_reference_evidence(evidence):
     if faults.get('kind') != 'stage_faults' or faults.get('binary_sha256') != executables['stage_driver'] or faults.get('source_sha256') != file_digest(root / 'acceptance/m1/driver/src/main.rs'):
         raise ValueError('fault runner identity mismatch')
     a, b = faults['results']['at34c'], faults['results']['at43a']
-    if (a['asr_adapter'] != 'injected' or a['duration_ms'] < 60000 or len(words(a['input'])) <= 300 or a['input'] != a['output'] or a['requests'] != 0 or a['fallback_reason'] != 'llm_unavailable' or a['fallback_chunks'] != 1 or a['total_chunks'] != 1 or
+    at34_count = at34_token_count(a['input'], artifacts, (root / 'acceptance/m1/at34c-token-count.txt').read_bytes())
+    if (a['asr_adapter'] != 'injected' or a['rule_asr_adapter'] != 'injected' or a['rule_fallback_chunks'] != 0 or a['rule_total_chunks'] != 1 or a['duration_ms'] < 60000 or a['profile'] != 'default' or a['input'] != AT34_TRANSCRIPT or a['rule_output'] != a['output'] or a['output'].strip() != AT34_TRANSCRIPT or not rule_safety(a['input'], a['output']) or a['requests'] != 0 or a['fallback_reason'] != 'llm_unavailable' or a['fallback_chunks'] != 1 or a['total_chunks'] != 1 or
+        at34_count <= 300 or
         b['asr_adapter'] != 'injected' or b['output'] != b['rule_output'] or 'REJECTED_CANARY' in b['output'] or b['fallback_reason'] != 'truncated' or b['fallback_chunks'] < 1 or b['completion_requests'] != 1):
         raise ValueError('controlled stage fault failed')
     models = evidence['offline_models']; _digest_checked(models)
@@ -1349,7 +1374,8 @@ def _verify_reference_evidence(evidence):
             raise ValueError('optimized measurement lacks revision evidence')
         if decision['disposition'] == 'optimize': pending.append(name)
     return {'reference_pass': not pending, 'status': 'optimization pending' if pending else 'verified',
-            'golden': golden, 'completion': overall_completion, 'timings': timings, 'memory': memory, 'pending_optimization': pending}
+            'golden': golden, 'completion': overall_completion, 'timings': timings, 'memory': memory, 'pending_optimization': pending,
+            'at34c_token_count': at34_count}
 
 
 def verify_evidence(evidence):

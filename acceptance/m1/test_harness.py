@@ -3,6 +3,7 @@ import json
 import pathlib
 import os
 import tempfile
+import tomllib
 import unittest
 
 import harness
@@ -404,6 +405,27 @@ class CorpusTests(unittest.TestCase):
                 with self.assertRaises(BlockingIOError): server.accept()
             finally:
                 server.close()
+
+    def test_at34c_collector_compares_independent_rule_output(self):
+        faults = harness.collect_fault_runs()
+        case = faults['at34c']
+        self.assertEqual((len(case['input']), len(case['rule_output'])), (2249, 2250))
+        self.assertTrue(case['rule_output'] == case['input'] + ' ', 'unexpected Rule-Cleaner result')
+        self.assertTrue(case['output'] == case['rule_output'], 'unavailable result differs from Rule-Cleaner')
+        self.assertTrue(harness.rule_safety(case['input'], case['output']))
+        self.assertEqual((case['requests'], case['fallback_reason'], case['total_chunks'], case['fallback_chunks']), (0, 'llm_unavailable', 1, 1))
+        self.assertEqual((case['rule_total_chunks'], case['rule_fallback_chunks'], case['rule_asr_adapter']), (1, 0, 'injected'))
+
+    def test_at34c_token_count_is_bound_to_exact_fixture_and_pins(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        artifacts = tomllib.loads((root / 'models/reference-models.toml').read_text())['artifacts']
+        proof = (root / 'acceptance/m1/at34c-token-count.txt').read_bytes()
+        self.assertEqual(harness.at34_token_count(harness.AT34_TRANSCRIPT, artifacts, proof), 450)
+        with self.assertRaises(ValueError): harness.at34_token_count(harness.AT34_TRANSCRIPT + ' ', artifacts, proof)
+        with self.assertRaises(ValueError): harness.at34_token_count(harness.AT34_TRANSCRIPT, artifacts, proof + b' ')
+        changed = copy.deepcopy(artifacts)
+        next(item for item in changed if item['name'] == 'qwen-cleanup')['sha256'] = 'f' * 64
+        with self.assertRaises(ValueError): harness.at34_token_count(harness.AT34_TRANSCRIPT, changed, proof)
 
     def test_at43a_stage_discards_truncated_reply(self):
         import socket, threading

@@ -52,7 +52,7 @@ def synthetic_package():
         collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000,'finished_ns':1150000000,'process_samples':samples,'gpu_samples':gpu,'requests':requests,'results':results}))
     rows=[{'case_id':c['id'],'input':c['asr_reference'],'first':c['asr_reference'],'second':c['asr_reference'],'fallback_chunks':0,'asr_adapter':'injected','requests':0} for c in corpus['clips']]
     source=harness.file_digest(ROOT/'acceptance/m1/driver/src/main.rs'); rule=seal({'kind':'at33_stage','rows':rows,'corpus_sha256':build['corpus_sha256'],'source_sha256':source,'binary_sha256':h})
-    text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text,'requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
+    text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text+' ','rule_output':text+' ','profile':'default','rule_fallback_chunks':0,'rule_total_chunks':1,'rule_asr_adapter':'injected','requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
     models=seal({'kind':'offline_models','install_exit':0,'verify_exit':0,'binary_sha256':h,'pins_sha256':build['manifest_sha256'],'packet_before':packets,'packet_after':packets,**ns,**hardware})
     at49=seal({'kind':'native_at49','binary_sha256':h,'worker_sha256':h,'pcm_sha256':corpus['clips'][0]['pcm_sha256'],'source_sha256':harness.file_digest(ROOT/'acceptance/m1/driver/src/bin/at49.rs'),'switch_template_sha256':harness.file_digest(ROOT/'acceptance/m1/at49_switch.py.in'),'packet_before':packets,'packet_after':packets,'first_status':'asr_timeout','next_start':'recording','second_status':'delivered','first_pcm_removed':True,'second_pcm_removed':True,'real_worker_exec':True,'sockets_removed':True,'request_to_terminal_us':3950000,'asr_stage_us':3950000,**ns,**hardware})
     figs={x:100000 for x in ('warm_short_p50','warm_short_p95','warm_medium_p50','warm_medium_p95','warm_long_p50','warm_long_p95','warm_command_p50','warm_command_p95','cold_p50','cold_p95')}
@@ -104,6 +104,10 @@ class EvidenceSchemaTests(unittest.TestCase):
         bad=copy.deepcopy(package); bad['collections'][0]['results'][1]['text']='tampered'; self.assertFalse(schema_only(seal(bad))['reference_pass'])
         bad=copy.deepcopy(package); bad['decisions']['oq03']['warm_short_p95']['disposition']='optimize'; result=schema_only(seal(bad)); self.assertFalse(result['reference_pass']); self.assertEqual(result['status'],'optimization pending')
         bad=copy.deepcopy(package); del bad['decisions']['oq03']['warm_short_p95']; self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        bad=copy.deepcopy(package); bad['stage_faults']['results']['at34c']['rule_output'] += ' '
+        seal(bad['stage_faults']); self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        bad=copy.deepcopy(package); bad['stage_faults']['results']['at34c']['input'] += ' '
+        seal(bad['stage_faults']); self.assertFalse(schema_only(seal(bad))['reference_pass'])
         for change in ('drop', 'duplicate', 'unclassified'):
             bad=copy.deepcopy(package)
             if change=='drop': bad['benchmark_refs'].pop()
