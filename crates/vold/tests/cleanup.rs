@@ -190,12 +190,13 @@ fn document_newline_phrases_at_edges_and_adjacent() {
 }
 
 #[test]
-fn preparation_rejects_reserved_sentinels_and_protects_contractions() {
-    use vold::cleanup::{PreparationError, PreparedText};
-    assert!(matches!(
-        PreparedText::new("__VOLD_SNIPPET_0__", Profile::Code, &[]),
-        Err(PreparationError::ReservedSentinel)
-    ));
+fn preparation_preserves_literal_sentinels_and_protects_contractions() {
+    use vold::cleanup::PreparedText;
+    let literal = PreparedText::new("__VOLD_SNIPPET_0__", Profile::Code, &[]).unwrap();
+    assert_eq!(
+        literal.finish("__VOLD_SNIPPET_0__", "stop").unwrap(),
+        "__VOLD_SNIPPET_0__"
+    );
     let entries = vec![
         Entry::replacement("can't", "can"),
         Entry::replacement("first", "second"),
@@ -1278,29 +1279,9 @@ fn command_timeout_returns_error_without_text() {
 }
 
 #[test]
-fn command_reserved_selection_and_missing_worker_fail_closed() {
+fn command_missing_worker_fails_closed() {
     use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
     let fixture = SocketFixture::new();
-    fixture.listener.set_nonblocking(true).unwrap();
-    let mut pipeline = CleanupPipeline::new(
-        Profile::Prompt,
-        vec![],
-        &fixture.path,
-        LlmAvailability::Ready,
-        Duration::from_secs(2),
-    );
-    let result = pipeline
-        .run_command(
-            CommandRequest::FromClipboard {
-                utterance_id: 1,
-                instruction: "fix",
-                source: "__VOLD_SNIPPET_0__",
-            },
-            Deadline(Instant::now() + Duration::from_secs(2)),
-        )
-        .unwrap();
-    assert_eq!(result, Err(CommandFailure::InvalidOutput));
-    assert!(fixture.listener.accept().is_err());
     let mut missing = CleanupPipeline::new(
         Profile::Prompt,
         vec![],
@@ -1579,4 +1560,303 @@ fn command_cancel_interrupts_template_and_chat_requests() {
         assert_eq!(worker.join().unwrap(), Err(CommandFailure::Cancelled));
         server.join().unwrap();
     }
+}
+
+#[test]
+fn audit_protected_tokens_survive_disabled_pipeline() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    let entries = vec![
+        Entry::snippet("insert bug", "BODY"),
+        Entry::replacement("trillion", "other"),
+    ];
+    for _ in 0..2 {
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            entries.clone(),
+            &fixture.path,
+            LlmAvailability::Disabled,
+            Duration::from_secs(2),
+        );
+        for (input, expected) in [
+            ("--literally insert bug", "--literally BODY"),
+            ("--the the", "--the the"),
+            (
+                "don’t foo_bar’s 1–3 trillion",
+                "don’t foo_bar’s 1–3 trillion",
+            ),
+            ("um, like you know “ordinary”", "like you know \"ordinary\""),
+        ] {
+            assert_eq!(
+                pipeline
+                    .clean_dictation(1, input, Deadline(Instant::now() + Duration::from_secs(2)))
+                    .unwrap()
+                    .text(),
+                expected
+            );
+        }
+    }
+    assert!(fixture.listener.accept().is_err());
+}
+
+#[test]
+fn audit_literal_markers_coexist_with_generated_snippets_without_socket() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    for (state, why) in [
+        (LlmAvailability::Disabled, None),
+        (
+            LlmAvailability::Unavailable,
+            Some(FallbackReason::LlmUnavailable),
+        ),
+    ] {
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![
+                Entry::snippet("insert bug", "BODY"),
+                Entry::replacement("unused", "__VOLD_SNIPPET_"),
+            ],
+            &fixture.path,
+            state,
+            Duration::from_secs(2),
+        );
+        let result = pipeline
+            .clean_dictation(
+                1,
+                "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ insert bug",
+                Deadline(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(result.text(), "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ BODY");
+        assert_eq!(result.first_fallback_reason(), why);
+        assert_eq!(result.total_chunks(), 1);
+    }
+    assert!(fixture.listener.accept().is_err());
+}
+
+#[test]
+fn audit_ready_marker_origins_and_fallbacks() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    for (output, finish, fallback) in [
+        (
+            "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ __VOLD_SNIPPET_1__",
+            "stop",
+            None,
+        ),
+        (
+            "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_",
+            "stop",
+            Some(FallbackReason::SentinelError),
+        ),
+        (
+            "__VOLD_SNIPPET_1__ __VOLD_SNIPPET_1__",
+            "stop",
+            Some(FallbackReason::SentinelError),
+        ),
+        (
+            "__VOLD_SNIPPET_1__ __VOLD_SNIPPET_2__",
+            "stop",
+            Some(FallbackReason::SentinelError),
+        ),
+        ("truncated", "length", Some(FallbackReason::Truncated)),
+    ] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            for expected in [
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/v1/chat/completions",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                assert!(path.starts_with(&format!("POST {expected} ")));
+                if expected == "/v1/chat/completions" {
+                    assert_eq!(
+                        body["messages"][1]["content"],
+                        "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ __VOLD_SNIPPET_1__"
+                    );
+                }
+                let response = if expected == "/tokenize" {
+                    r#"{"tokens":[1,2,3]}"#.to_owned()
+                } else if expected == "/apply-template" {
+                    r#"{"prompt":"rendered"}"#.to_owned()
+                } else {
+                    serde_json::json!({"choices":[{"message":{"content":output},"finish_reason":finish}]}).to_string()
+                };
+                respond(&mut stream, &response);
+            }
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![
+                Entry::snippet("insert bug", "BODY"),
+                Entry::replacement("unused", "__VOLD_SNIPPET_2__"),
+            ],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let result = pipeline
+            .clean_dictation(
+                1,
+                "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ insert bug",
+                Deadline(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(result.text(), "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ BODY");
+        assert_eq!(result.first_fallback_reason(), fallback);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn audit_literal_escape_is_not_a_document_newline() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Document,
+        vec![Entry::snippet("new paragraph", "BODY")],
+        &fixture.path,
+        LlmAvailability::Disabled,
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        pipeline
+            .clean_dictation(
+                1,
+                "literally new paragraph",
+                Deadline(Instant::now() + Duration::from_secs(2))
+            )
+            .unwrap()
+            .text(),
+        "new paragraph "
+    );
+}
+
+#[test]
+fn audit_command_literal_selection_can_be_quoted_or_omitted() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    for (output, expected) in [
+        (
+            "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_1__",
+            Some("__VOLD_SNIPPET_0__ BODY"),
+        ),
+        ("__VOLD_SNIPPET_1__", Some("BODY")),
+        ("__VOLD_SNIPPET_0__", None),
+        ("__VOLD_SNIPPET_1__ __VOLD_SNIPPET_1__", None),
+        ("__VOLD_SNIPPET_1__ __VOLD_SNIPPET_2__", None),
+    ] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            for expected in [
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/v1/chat/completions",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                assert!(path.starts_with(&format!("POST {expected} ")));
+                if expected == "/v1/chat/completions" {
+                    assert_eq!(
+                        body["messages"][1]["content"],
+                        "__VOLD_SNIPPET_0__\n__VOLD_SNIPPET_1__"
+                    );
+                }
+                let response = if expected == "/tokenize" {
+                    r#"{"tokens":[1,2,3]}"#.to_owned()
+                } else if expected == "/apply-template" {
+                    r#"{"prompt":"rendered"}"#.to_owned()
+                } else {
+                    serde_json::json!({"choices":[{"message":{"content":output},"finish_reason":"stop"}]}).to_string()
+                };
+                respond(&mut stream, &response);
+            }
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![Entry::snippet("insert bug", "BODY")],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let result = pipeline
+            .run_command(
+                CommandRequest::FromClipboard {
+                    utterance_id: 1,
+                    instruction: "insert bug",
+                    source: "__VOLD_SNIPPET_0__",
+                },
+                Deadline(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        match expected {
+            Some(s) => assert_eq!(result, Ok(s.to_owned())),
+            None => assert_eq!(result, Err(CommandFailure::InvalidOutput)),
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn audit_protected_tokens_survive_model_fallback() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/v1/chat/completions",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            respond(
+                &mut stream,
+                match expected {
+                    "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                    "/apply-template" => r#"{"prompt":"rendered"}"#,
+                    _ => {
+                        r#"{"choices":[{"message":{"content":"unsafe partial"},"finish_reason":"length"}]}"#
+                    }
+                },
+            );
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![Entry::replacement("trillion", "other")],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "um, don’t foo_bar’s 1–3 trillion",
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "don’t foo_bar’s 1–3 trillion");
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::Truncated)
+    );
+    server.join().unwrap();
 }

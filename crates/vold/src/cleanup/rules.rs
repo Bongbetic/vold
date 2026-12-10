@@ -127,6 +127,7 @@ fn is_protected(s: &str) -> bool {
             "thousand",
             "million",
             "billion",
+            "trillion",
             "first",
             "second",
             "third",
@@ -158,6 +159,7 @@ fn is_protected(s: &str) -> bool {
             "thousandth",
             "millionth",
             "billionth",
+            "trillionth",
             "neither",
             "nor",
             "nothing",
@@ -188,31 +190,96 @@ pub enum PreparationError {
     Cancelled,
 }
 
+fn next_marker(
+    text: &str,
+    context: &str,
+    entries: &[Entry],
+    bodies: &[(String, String)],
+) -> String {
+    for i in 0usize.. {
+        let candidate = format!("__VOLD_SNIPPET_{i}__");
+        if !text.contains(&candidate)
+            && !context.contains(&candidate)
+            && !entries
+                .iter()
+                .any(|e| e.trigger.contains(&candidate) || e.value.contains(&candidate))
+            && !bodies.iter().any(|(m, _)| m == &candidate)
+        {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn mask_literal_markers(text: &str, issued: &[&str], literals: &[String]) -> String {
+    let mut output = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("__VOLD_SNIPPET_") {
+        output.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        if let Some(marker) = issued.iter().find(|m| rest.starts_with(**m)) {
+            output.push_str(marker);
+            rest = &rest[marker.len()..];
+            continue;
+        }
+        let literal = literals
+            .iter()
+            .filter_map(|word| word.find("__VOLD_SNIPPET_").map(|i| &word[i..]))
+            .filter(|candidate| {
+                rest.starts_with(candidate)
+                    && rest[candidate.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            })
+            .max_by_key(|candidate| candidate.len());
+        if let Some(literal) = literal {
+            output.push('x');
+            rest = &rest[literal.len()..];
+        } else {
+            output.push('_');
+            rest = &rest[1..];
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
 /// The sentinel-bearing text is suitable for Stage 2. Expansion is always checked.
 pub struct PreparedText {
     input: String,
     raw: String,
     profile: Profile,
     entries: Vec<Entry>,
-    bodies: Vec<String>,
+    bodies: Vec<(String, String)>,
+    literals: Vec<String>,
     units: Vec<(String, String)>,
 }
 impl PreparedText {
     pub fn new(text: &str, profile: Profile, entries: &[Entry]) -> Result<Self, PreparationError> {
-        if text.contains("__VOLD_SNIPPET_")
-            || entries
-                .iter()
-                .any(|e| !e.snippet && e.value.contains("__VOLD_SNIPPET_"))
-        {
-            return Err(PreparationError::ReservedSentinel);
-        }
+        Self::with_context(text, profile, entries, "")
+    }
+    pub(super) fn with_context(
+        text: &str,
+        profile: Profile,
+        entries: &[Entry],
+        context: &str,
+    ) -> Result<Self, PreparationError> {
         let words: Vec<&str> = text.split_whitespace().collect();
         let mut output = Vec::new();
         let mut bodies = Vec::new();
         let mut units = Vec::new();
+        let mut literals = text
+            .split_whitespace()
+            .chain(context.split_whitespace())
+            .filter(|word| word.contains("__VOLD_SNIPPET_"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let mut i = 0;
         while i < words.len() {
-            let literal = normalize(core(words[i])) == "literally" && i + 1 < words.len();
+            let literal = !is_protected(words[i])
+                && normalize(core(words[i])) == "literally"
+                && i + 1 < words.len();
             let start = i + usize::from(literal);
             let found = entries
                 .iter()
@@ -256,17 +323,26 @@ impl PreparedText {
             let old = i;
             if let Some((entry, n, _)) = found {
                 if literal {
-                    output.push(words[start..start + n].join(" "));
+                    let marker = next_marker(text, context, entries, &bodies);
+                    bodies.push((marker.clone(), words[start..start + n].join(" ")));
+                    output.push(marker);
                 } else {
                     let first = words[start];
                     let last = words[start + n - 1];
                     let (prefix, _) = core_bounds(first).unwrap();
                     let (_, suffix) = core_bounds(last).unwrap();
                     let value = if entry.snippet {
-                        let marker = format!("__VOLD_SNIPPET_{}__", bodies.len());
-                        bodies.push(entry.value.clone());
+                        let marker = next_marker(text, context, entries, &bodies);
+                        bodies.push((marker.clone(), entry.value.clone()));
                         marker
                     } else {
+                        literals.extend(
+                            entry
+                                .value
+                                .split_whitespace()
+                                .filter(|word| word.contains("__VOLD_SNIPPET_"))
+                                .map(str::to_owned),
+                        );
                         entry.value.clone()
                     };
                     output.push(format!("{}{}{}", &first[..prefix], value, &last[suffix..]));
@@ -284,6 +360,7 @@ impl PreparedText {
             profile,
             entries: entries.to_vec(),
             bodies,
+            literals,
             units,
         })
     }
@@ -292,6 +369,18 @@ impl PreparedText {
     }
     pub(super) fn slice(&self, begin: usize, end: usize) -> Self {
         let units = self.units[begin..end].to_vec();
+        let literals = self
+            .literals
+            .iter()
+            .filter(|literal| {
+                units.iter().any(|(prepared, raw)| {
+                    raw.split_whitespace()
+                        .chain(prepared.split_whitespace())
+                        .any(|word| word == literal.as_str())
+                })
+            })
+            .cloned()
+            .collect();
         Self {
             input: units
                 .iter()
@@ -306,6 +395,7 @@ impl PreparedText {
             profile: self.profile,
             entries: self.entries.clone(),
             bodies: self.bodies.clone(),
+            literals,
             units,
         }
     }
@@ -320,7 +410,15 @@ impl PreparedText {
         output: &str,
         finish_reason: &str,
     ) -> Result<String, super::validation::CompletionError> {
-        super::validation::validate_completion(&self.input, output, finish_reason)?;
+        let issued = self
+            .bodies
+            .iter()
+            .filter(|(marker, _)| self.input.contains(marker))
+            .map(|(marker, _)| marker.as_str())
+            .collect::<Vec<_>>();
+        let input = mask_literal_markers(&self.input, &issued, &self.literals);
+        let checked_output = mask_literal_markers(output, &issued, &self.literals);
+        super::validation::validate_completion(&input, &checked_output, finish_reason)?;
         Ok(self.expand(output))
     }
     pub fn fallback(&self) -> Result<String, PreparationError> {
@@ -329,18 +427,21 @@ impl PreparedText {
     fn expand(&self, text: &str) -> String {
         let mut out = String::new();
         let mut rest = text;
-        while let Some(pos) = rest.find("__VOLD_SNIPPET_") {
+        while let Some((pos, marker, body)) = self
+            .bodies
+            .iter()
+            .filter(|(marker, _)| self.input.contains(marker))
+            .filter_map(|(marker, body)| rest.find(marker).map(|pos| (pos, marker, body)))
+            .min_by_key(|(pos, _, _)| *pos)
+        {
             let (outside, next) = rest.split_at(pos);
             out.push_str(&outside_profile(outside, self.profile));
-            let end = next[15..].find("__").unwrap() + 17;
-            let index: usize = next[15..end - 2].parse().unwrap();
-            let body = &self.bodies[index];
             if matches!(self.profile, Profile::Default | Profile::Prompt) {
                 out.push_str(&flatten(body));
             } else {
                 out.push_str(body);
             }
-            rest = &next[end..];
+            rest = &next[marker.len()..];
         }
         out.push_str(&outside_profile(rest, self.profile));
         if matches!(self.profile, Profile::Default | Profile::Document) {
@@ -350,12 +451,29 @@ impl PreparedText {
     }
 }
 fn outside_profile(text: &str, profile: Profile) -> String {
+    let mut protected = Vec::new();
+    let mut input = String::new();
+    for segment in text.split_inclusive(char::is_whitespace) {
+        let end = segment.trim_end_matches(char::is_whitespace).len();
+        let (word, whitespace) = segment.split_at(end);
+        if is_protected(word) {
+            let mut marker = format!("\u{e000}V{}\u{e001}", protected.len());
+            while text.contains(&marker) {
+                marker.push('\u{e002}');
+            }
+            protected.push((marker.clone(), word.to_owned()));
+            input.push_str(&marker);
+        } else {
+            input.push_str(word);
+        }
+        input.push_str(whitespace);
+    }
     let text = if matches!(profile, Profile::Code | Profile::Prompt) {
-        ascii(text)
+        ascii(&input)
     } else {
-        text.to_owned()
+        input
     };
-    if profile == Profile::Document {
+    let mut result = if profile == Profile::Document {
         let mut out = String::new();
         let mut pos = 0;
         while pos < text.len() {
@@ -393,11 +511,16 @@ fn outside_profile(text: &str, profile: Profile) -> String {
         out
     } else {
         flatten(&text)
+    };
+    for (marker, original) in protected {
+        result = result.replace(&marker, &original);
     }
+    result
 }
 fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String, PreparationError> {
     let mut words: Vec<String> = Vec::new();
     let mut previous = String::new();
+    let mut previous_protected = false;
     for word in text.split_whitespace() {
         let token = normalize(core(word));
         if !is_protected(word) && ["um", "uh", "er", "ah", "mm", "hmm"].contains(&token.as_str()) {
@@ -426,6 +549,7 @@ fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String,
             ]
             .contains(&token.as_str())
             && previous == token
+            && !previous_protected
         {
             if let (Some((a, b)), Some(last)) = (core_bounds(word), words.last_mut()) {
                 last.push_str(&word[..a]);
@@ -434,6 +558,7 @@ fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String,
             continue;
         }
         previous = token;
+        previous_protected = is_protected(word);
         words.push(word.to_owned());
     }
     let prepared = PreparedText::new(&words.join(" "), profile, entries)?;

@@ -327,12 +327,12 @@ impl Cleanup for CleanupPipeline {
                 ..
             } => (instruction, Some(source)),
         };
-        // Reserved marker-like selection text cannot safely be distinguished from
-        // generated sentinels when validating a model response.
-        if source.is_some_and(|text| text.contains("__VOLD_SNIPPET_")) {
-            return Ok(Err(CommandFailure::InvalidOutput));
-        }
-        let prepared = match PreparedText::new(instruction, self.profile, &self.entries) {
+        let prepared = match PreparedText::with_context(
+            instruction,
+            self.profile,
+            &self.entries,
+            source.unwrap_or(""),
+        ) {
             Ok(p) => p,
             Err(_) => return Ok(Err(CommandFailure::InvalidOutput)),
         };
