@@ -5,3 +5,5 @@
 .bong/prototypes/
 __pycache__/
 *.pyc
+
+/target/
