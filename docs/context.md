@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #7–#21 open. #2–#6 closed after checks and independent review.
-- Current milestone / goal: M1 offline pipeline integration in #7. Capture, cleanup, the verified 35-file model store and the CUDA ASR worker landed on `bong/spec-1`. The standalone RTX 2050 worker reached a driver-accounted peak of 1742 MiB and scored 0.53% word error across six public clips. Integrated M1 acceptance remains open.
+- Active tickets: #8–#21 open. #2–#7 closed after checks and independent review.
+- Current milestone / goal: M1 golden and benchmark harness in #8. The native pipeline, verified model store and CUDA ASR landed on `bong/spec-1`. The reference stream delivered two public clips through a shared ASR and cleanup worker without fallback. The controlled AT-49 probe timed out in 3.953 seconds and delivered the next dictation through the real CUDA worker. Full M1 reference acceptance remains open.
 
 ## Architecture Snapshot
 
@@ -33,5 +33,6 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - First-install durability includes new ancestor directory links. [Sync first-install directory entries](learnings/sync-first-install-directory-entries.md)
 - ONNX Runtime must initialize its CUDA provider before the worker verifies its mapping. [Initialize the CUDA provider through ONNX Runtime](learnings/initialize-cuda-provider-through-ort.md)
+- A duplicate descriptor can keep a test listener live after the original closes. [Shut down test listeners before asserting socket reclaim](learnings/shut-down-test-listener-before-reclaim.md)
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
