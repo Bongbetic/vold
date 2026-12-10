@@ -472,6 +472,8 @@ fn stage_pipeline_uses_real_asr_and_whole_transcript_fallback() {
         pipeline.destination().completions,
         [(50, "hello there".into())]
     );
+    assert_eq!(pipeline.take_raw_asr(), Some((50, "hello there".into())));
+    assert!(pipeline.take_raw_asr().is_none());
     assert!(!pcm.exists());
     pipeline.terminate().unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -1325,8 +1327,9 @@ fn daemon_timeout_automatically_restarts_for_the_next_utterance() {
         r##"#!/usr/sbin/python3
 import json,os,socket,time
 p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
-q=json.loads(f.readline());assert q['op']=='warmup';f.write(b'{{"op":"warmup","status":"ready"}}\n')
-q=json.loads(f.readline());assert q['op']=='transcribe';marker={:?}
+marker={:?};q=json.loads(f.readline());assert q['op']=='warmup';f.write(b'{{"op":"warmup","status":"ready"}}\n');
+if os.path.exists(marker): open(marker+'-restart','w').close()
+q=json.loads(f.readline());assert q['op']=='transcribe'
 if not os.path.exists(marker): open(marker,'w').close();time.sleep(30)
 else: f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'next','latency_ms':1}}).encode()+b'\n');f.readline()
 "##,
@@ -1358,6 +1361,18 @@ else: f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text'
     assert!(matches!(outcome, StageOutcome::AsrTimeout));
     assert!(start.elapsed() < Duration::from_millis(4300));
     assert!(!runtime.join("vold/tmp/201.pcm").exists());
+    let restarted = root.join("first-restart");
+    let until = Instant::now() + Duration::from_secs(3);
+    while !restarted.exists() && Instant::now() < until {
+        daemon
+            .tick(
+                Instant::now(),
+                Deadline(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(restarted.exists(), "ASR did not restart while idle");
     assert!(matches!(
         daemon
             .start(202, Deadline(Instant::now() + Duration::from_secs(3)))
@@ -1676,4 +1691,117 @@ fn reference_cli_rejects_incomplete_arguments_without_echoing_them() {
     assert!(!output.status.success());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-test-canary"));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn worker_recovery_is_independent_and_caps_backoff_until_reset() {
+    use std::time::{Duration, Instant};
+    use vold::supervision::WorkerRecovery;
+    let now = Instant::now();
+    let mut asr = WorkerRecovery::default();
+    let mut llama = WorkerRecovery::default();
+    for (n, secs) in [1, 2, 4, 8].into_iter().enumerate() {
+        llama.record_crash(now + Duration::from_millis(n as u64));
+        assert!(!llama.may_start(now + Duration::from_millis(n as u64)));
+        assert!(llama.may_start(now + Duration::from_millis(n as u64) + Duration::from_secs(secs)));
+        assert!(asr.may_start(now));
+    }
+    llama.record_crash(now + Duration::from_secs(1));
+    assert!(llama.is_open());
+    assert!(!llama.may_start(now + Duration::from_secs(3600)));
+    asr.record_crash(now);
+    llama.reset();
+    assert!(llama.may_start(now));
+    assert!(!asr.may_start(now));
+}
+
+#[test]
+fn private_result_stream_is_not_inherited_by_child() {
+    use std::os::fd::AsRawFd;
+    use vold::pipeline::private_result_stream;
+    let root = home();
+    let path = root.join("result");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let fd = file.as_raw_fd();
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+    let _result = private_result_stream(file).unwrap();
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("test ! -e /proc/self/fd/{fd}"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reference_profile_selector_accepts_only_srs_profiles() {
+    use vold::{cleanup::Profile, pipeline::reference_profile};
+    assert_eq!(reference_profile("default"), Some(Profile::Default));
+    assert_eq!(reference_profile("code"), Some(Profile::Code));
+    assert_eq!(reference_profile("prompt"), Some(Profile::Prompt));
+    assert_eq!(reference_profile("document"), Some(Profile::Document));
+    assert_eq!(reference_profile("Code"), None);
+    assert_eq!(reference_profile("default\n"), None);
+}
+
+#[test]
+fn reference_runner_keeps_one_worker_for_two_scored_utterances() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::SpeechDetector,
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, FixtureCapture, ReferenceRunner},
+        supervision::Deadline,
+    };
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    std::fs::write(&script, r##"#!/usr/sbin/python3
+import json,os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+q=json.loads(f.readline());assert q['op']=='warmup';f.write(b'{"op":"warmup","status":"ready"}\n')
+for _ in range(2):
+ q=json.loads(f.readline());assert q['op']=='transcribe';f.write(json.dumps({'status':'ok','utterance_id':q['utterance_id'],'text':'raw words','latency_ms':1}).encode()+b'\n')
+f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(3));
+    let pipeline = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        FixtureCapture::default(),
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    let mut runner = ReferenceRunner::new(pipeline);
+    for id in [1, 2] {
+        let result = runner.process(id, vec![1; 2400], deadline()).unwrap();
+        assert_eq!(result.utterance_id, id);
+        assert_eq!(result.raw_asr.as_deref(), Some("raw words"));
+        assert!(result.text.is_some());
+        assert_eq!(result.status, "delivered");
+        assert!(result.fallback_reason.is_some());
+    }
+    runner.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

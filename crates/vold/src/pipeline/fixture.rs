@@ -48,3 +48,15 @@ impl Drop for FixtureCapture {
         }
     }
 }
+
+/// Exact, bounded SRS profile names accepted by the reference runner.
+pub fn reference_profile(value: &str) -> Option<crate::cleanup::Profile> {
+    use crate::cleanup::Profile;
+    match value {
+        "default" => Some(Profile::Default),
+        "code" => Some(Profile::Code),
+        "prompt" => Some(Profile::Prompt),
+        "document" => Some(Profile::Document),
+        _ => None,
+    }
+}

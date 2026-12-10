@@ -125,6 +125,14 @@ pub struct StagePipeline<D, A> {
     profile: Profile,
     entries: Vec<Entry>,
     llm_socket: PathBuf,
+    raw_asr: Option<(u64, String)>,
+    timing: StageTiming,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct StageTiming {
+    pub asr: Duration,
+    pub cleanup: Duration,
 }
 impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn new(
@@ -140,10 +148,25 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             profile,
             entries,
             llm_socket,
+            raw_asr: None,
+            timing: StageTiming::default(),
         }
     }
     pub fn destination(&self) -> &D {
         &self.destination
+    }
+    pub fn destination_mut(&mut self) -> &mut D {
+        &mut self.destination
+    }
+    pub fn reset_scorer(&mut self) {
+        self.raw_asr = None;
+        self.timing = StageTiming::default();
+    }
+    pub fn take_raw_asr(&mut self) -> Option<(u64, String)> {
+        self.raw_asr.take()
+    }
+    pub fn timing(&self) -> StageTiming {
+        self.timing
     }
     pub fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
         self.asr.warmup(deadline, utterance_id)
@@ -176,8 +199,13 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         cancel: &StageCancellation,
         availability: impl FnOnce() -> LlmAvailability,
     ) -> io::Result<StageOutcome> {
+        self.raw_asr = None;
+        self.timing = StageTiming::default();
         let duration = lease.post_vad_duration();
-        let result = self.asr.transcribe(lease, deadline, &cancel.cancelled)?;
+        let started = Instant::now();
+        let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
+        self.timing.asr = started.elapsed();
+        let result = result?;
         let (id, text) = match result {
             AsrOutcome::Text { utterance_id, text } => (utterance_id, text),
             AsrOutcome::Cancelled => return Ok(StageOutcome::Cancelled),
@@ -189,6 +217,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        let cleanup_started = Instant::now();
         let mut cleanup = CleanupPipeline::new(
             self.profile,
             self.entries.clone(),
@@ -216,6 +245,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             done.store(true, Ordering::Release);
             result
         });
+        self.timing.cleanup = cleanup_started.elapsed();
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
@@ -235,6 +265,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             .deliver(id, result.text())
             .map_err(|_| io::Error::other("destination failed"))?;
         *gate = true;
+        self.raw_asr = Some((id, text));
         Ok(StageOutcome::Delivered {
             utterance_id: id,
             fallback_reason,
@@ -258,8 +289,13 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         cancel: &StageCancellation,
         availability: impl FnOnce() -> LlmAvailability,
     ) -> io::Result<StageOutcome> {
+        self.raw_asr = None;
+        self.timing = StageTiming::default();
         let duration = lease.post_vad_duration();
-        let result = self.asr.transcribe(lease, deadline, &cancel.cancelled)?;
+        let started = Instant::now();
+        let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
+        self.timing.asr = started.elapsed();
+        let result = result?;
         let (id, instruction) = match result {
             AsrOutcome::Text { utterance_id, text } => (utterance_id, text),
             AsrOutcome::Cancelled => return Ok(StageOutcome::Cancelled),
@@ -271,6 +307,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        let cleanup_started = Instant::now();
         let mut cleanup = CleanupPipeline::new(
             self.profile,
             self.entries.clone(),
@@ -306,6 +343,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             done.store(true, Ordering::Release);
             result
         });
+        self.timing.cleanup = cleanup_started.elapsed();
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
@@ -325,6 +363,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             .deliver(id, text)
             .map_err(|_| io::Error::other("destination failed"))?;
         *gate = true;
+        self.raw_asr = Some((id, instruction));
         Ok(StageOutcome::Delivered {
             utterance_id: id,
             fallback_reason: None,

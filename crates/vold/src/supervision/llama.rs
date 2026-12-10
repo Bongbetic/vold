@@ -431,7 +431,10 @@ impl ManagedLlama {
         let ready = (|| -> io::Result<(u64, u64)> {
             loop {
                 if child.try_wait()?.is_some() {
-                    return Err(io::Error::other("llama exited"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "llama exited",
+                    ));
                 }
                 if Instant::now() >= deadline.0 {
                     return Err(io::Error::new(
@@ -498,7 +501,10 @@ impl ManagedLlama {
                     }
                     verify_maps(child.id(), &fds)?;
                     if child.try_wait()?.is_some() {
-                        return Err(io::Error::other("llama exited"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "llama exited",
+                        ));
                     }
                     return Ok(before);
                 }
@@ -539,6 +545,12 @@ impl ManagedLlama {
     }
     pub fn socket(&self) -> &Path {
         &self.endpoint
+    }
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        match self.child.as_mut() {
+            Some(child) => Ok(child.try_wait()?.is_some()),
+            None => Ok(true),
+        }
     }
     pub fn healthy(&mut self, deadline: Deadline) -> bool {
         let Some(child) = self.child.as_mut() else {
@@ -793,6 +805,23 @@ int main(int argc,char**argv) {
         worker.terminate().unwrap();
         assert!(!runtime.join("vold/llm.sock").exists());
         drop(worker);
+        let generation = model_store.verified_generation().unwrap();
+        let mut crashed = ManagedLlama::spawn_verified(
+            generation,
+            &runtime,
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(!crashed.exited().unwrap());
+        crashed.child.as_mut().unwrap().kill().unwrap();
+        let cutoff = Instant::now() + Duration::from_secs(2);
+        while !crashed.exited().unwrap() && Instant::now() < cutoff {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(crashed.exited().unwrap());
+        crashed.terminate().unwrap();
+        assert!(!runtime.join("vold/llm.sock").exists());
+        drop(crashed);
         assert_eq!(
             unsafe { libc::flock(model_parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
