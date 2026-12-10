@@ -430,6 +430,7 @@ fn production_worker_qualification() {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
     let mut lease = store
         .create(42, &samples, Duration::from_secs(120))
         .unwrap();
