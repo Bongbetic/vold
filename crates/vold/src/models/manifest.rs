@@ -96,6 +96,9 @@ impl Manifest {
         if !file.metadata().map_err(|_| ModelError::Io)?.is_file() {
             return Err(ModelError::Verification);
         }
+        Self::read_production(&file)
+    }
+    pub(super) fn read_production(file: &File) -> Result<Self, ModelError> {
         let mut bytes = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
@@ -154,11 +157,15 @@ impl ModelStore {
     pub fn list(&self) -> Result<Vec<ModelStatus<'_>>, ModelError> {
         super::transaction::list(self)
     }
+    /// Check all of this store's pins and retain the checked files and shared lock.
+    pub fn verified_generation(&self) -> Result<super::VerifiedGeneration, ModelError> {
+        super::transaction::verified_generation(self)
+    }
     pub fn verify(&self) -> Result<(), ModelError> {
         super::ModelProvisioner::verify(self, &self.manifest.artifacts)
     }
 }
-pub(super) fn hash_file(mut file: File, artifact: &ModelArtifact) -> Result<bool, ModelError> {
+pub(super) fn hash_file(mut file: &File, artifact: &ModelArtifact) -> Result<bool, ModelError> {
     if !file.metadata().map_err(|_| ModelError::Io)?.is_file() {
         return Ok(false);
     }

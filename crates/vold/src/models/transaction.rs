@@ -6,11 +6,11 @@ use super::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    ffi::{CString, OsStr},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -108,9 +108,16 @@ fn owned_dir(dir: &File) -> Result<(), ModelError> {
     }
     Ok(())
 }
-fn child_dir(parent: &File, name: &str, create: bool, private: bool) -> Result<File, ModelError> {
+type DirectorySync<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
+
+fn child_dir(
+    parent: &File,
+    name: &str,
+    sync_dir: Option<DirectorySync<'_>>,
+    private: bool,
+) -> Result<File, ModelError> {
     let name = OsStr::new(name);
-    if create {
+    if sync_dir.is_some() {
         let n = c(name)?;
         if unsafe { libc::mkdirat(parent.as_raw_fd(), n.as_ptr(), 0o700) } != 0
             && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
@@ -125,26 +132,42 @@ fn child_dir(parent: &File, name: &str, create: bool, private: bool) -> Result<F
     } else {
         owned_dir(&dir)?;
     }
+    // An existing entry may be from an earlier attempt whose sync failed.
+    if let Some(sync) = sync_dir {
+        sync(parent).map_err(|_| ModelError::Io)?;
+    }
     Ok(dir)
 }
-fn roots(home: &Path, create: bool) -> Result<(File, File), ModelError> {
+fn roots(home: &Path, sync_dir: Option<DirectorySync<'_>>) -> Result<(File, File), ModelError> {
     if !home.is_absolute() {
         return Err(ModelError::Verification);
     }
     let home = directory(home)?;
     owned_dir(&home)?;
-    let config = child_dir(&home, ".config", create, false)?;
-    let config = child_dir(&config, "vold", create, true)?;
-    let local = child_dir(&home, ".local", create, false)?;
-    let share = child_dir(&local, "share", create, false)?;
-    let data = child_dir(&share, "vold", create, true)?;
+    let config = child_dir(&home, ".config", sync_dir, false)?;
+    let config = child_dir(&config, "vold", sync_dir, true)?;
+    let local = child_dir(&home, ".local", sync_dir, false)?;
+    let share = child_dir(&local, "share", sync_dir, false)?;
+    let data = child_dir(&share, "vold", sync_dir, true)?;
     Ok((config, data))
 }
 pub(super) fn initialize(home: &Path) -> Result<(), ModelError> {
-    let (config, _) = roots(home, true)?;
+    initialize_with_sync(home, File::sync_all)
+}
+
+fn initialize_with_sync(
+    home: &Path,
+    sync_dir: impl Fn(&File) -> std::io::Result<()>,
+) -> Result<(), ModelError> {
+    let (config, _) = roots(home, Some(&sync_dir))?;
     let name = OsStr::new("models.toml");
+    let sync_published_manifest = |file: File| {
+        read_manifest(&file)?;
+        file.sync_all().map_err(|_| ModelError::PublishedSync)?;
+        sync_dir(&config).map_err(|_| ModelError::PublishedSync)
+    };
     match openat(&config, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
-        Ok(_) => return production(home).map(|_| ()),
+        Ok(file) => return sync_published_manifest(file),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Err(ModelError::Verification),
     }
@@ -191,8 +214,9 @@ pub(super) fn initialize(home: &Path) -> Result<(), ModelError> {
         {
             return Err(ModelError::Io);
         }
-        config.sync_all().map_err(|_| ModelError::Io)?;
-        production(home).map(|_| ())
+        let published = openat(&config, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|_| ModelError::Verification)?;
+        sync_published_manifest(published)
     })();
     unsafe {
         libc::unlinkat(config.as_raw_fd(), stage_name.as_ptr(), 0);
@@ -200,7 +224,7 @@ pub(super) fn initialize(home: &Path) -> Result<(), ModelError> {
     result
 }
 pub(super) fn production(home: &Path) -> Result<ModelStore, ModelError> {
-    let (config, _) = roots(home, false)?;
+    let (config, _) = roots(home, None)?;
     let file = openat(
         &config,
         OsStr::new("models.toml"),
@@ -208,17 +232,15 @@ pub(super) fn production(home: &Path) -> Result<ModelStore, ModelError> {
         0,
     )
     .map_err(|_| ModelError::Verification)?;
-    private_file(&file)?;
-    let mut input = Vec::new();
-    file.take(1024 * 1024 + 1)
-        .read_to_end(&mut input)
-        .map_err(|_| ModelError::Io)?;
-    let input = std::str::from_utf8(&input).map_err(|_| ModelError::Verification)?;
-    let manifest = super::Manifest::production(input)?;
     Ok(ModelStore::new(
         home.join(".local/share/vold/models"),
-        manifest,
+        read_manifest(&file)?,
     ))
+}
+
+fn read_manifest(file: &File) -> Result<super::Manifest, ModelError> {
+    private_file(file)?;
+    super::Manifest::read_production(file)
 }
 
 struct Lock(File);
@@ -268,7 +290,40 @@ fn generation(parent: &File, name: &OsStr) -> Result<File, ModelError> {
     private_dir(&dir)?;
     Ok(dir)
 }
-fn exact(dir: &File, pins: &[ModelArtifact]) -> Result<bool, ModelError> {
+/// Pins the checked descriptors and keeps cooperating installers locked out.
+pub struct VerifiedGeneration {
+    files: Vec<(OsString, File)>,
+    _directory: File,
+    _lock: Lock,
+}
+
+impl VerifiedGeneration {
+    /// Borrow the read-only descriptor that was checked for this exact filename.
+    /// The guard does not prevent in-place writes by nonparticipating processes.
+    pub fn artifact_fd(&self, filename: &OsStr) -> Option<BorrowedFd<'_>> {
+        self.files
+            .iter()
+            .find(|(name, _)| name == filename)
+            .map(|(_, file)| file.as_fd())
+    }
+}
+
+pub(super) fn verified_generation(store: &ModelStore) -> Result<VerifiedGeneration, ModelError> {
+    let (parent, name) = parent(store)?;
+    let lock = Lock::take(&parent, false)?;
+    let dir = generation(&parent, name)?;
+    let files = open_exact_files(&dir, &store.manifest.artifacts)?;
+    Ok(VerifiedGeneration {
+        files,
+        _directory: dir,
+        _lock: lock,
+    })
+}
+
+fn open_exact_files(
+    dir: &File,
+    pins: &[ModelArtifact],
+) -> Result<Vec<(OsString, File)>, ModelError> {
     // procfs exposes this already-open descriptor, not a user-supplied pathname.
     let mut names = HashSet::new();
     for entry in
@@ -277,23 +332,25 @@ fn exact(dir: &File, pins: &[ModelArtifact]) -> Result<bool, ModelError> {
         names.insert(entry.map_err(|_| ModelError::Io)?.file_name());
     }
     if names.len() != pins.len() || !pins.iter().all(|p| names.contains(p.path.as_os_str())) {
-        return Ok(false);
+        return Err(ModelError::Verification);
     }
+    let mut files = Vec::with_capacity(pins.len());
     for pin in pins {
-        let file = match openat(
+        let mut file = openat(
             dir,
             pin.path.as_os_str(),
             libc::O_RDONLY | libc::O_NONBLOCK,
             0,
-        ) {
-            Ok(f) => f,
-            Err(_) => return Ok(false),
-        };
-        if private_file_mode(&file, artifact_mode(pin)).is_err() || !hash_file(file, pin)? {
-            return Ok(false);
+        )
+        .map_err(|_| ModelError::Verification)?;
+        private_file_mode(&file, artifact_mode(pin))?;
+        if !hash_file(&file, pin)? {
+            return Err(ModelError::Verification);
         }
+        file.rewind().map_err(|_| ModelError::Io)?;
+        files.push((pin.path.as_os_str().to_owned(), file));
     }
-    Ok(true)
+    Ok(files)
 }
 pub(super) fn list(store: &ModelStore) -> Result<Vec<ModelStatus<'_>>, ModelError> {
     let (parent, name) = parent(store)?;
@@ -320,7 +377,7 @@ pub(super) fn list(store: &ModelStore) -> Result<Vec<ModelStatus<'_>>, ModelErro
                 )
             }) {
                 Some(Ok(file)) if private_file_mode(&file, artifact_mode(artifact)).is_ok() => {
-                    hash_file(file, artifact)?
+                    hash_file(&file, artifact)?
                 }
                 _ => false,
             };
@@ -412,14 +469,7 @@ impl ModelProvisioner for ModelStore {
         if !same(&self.manifest.artifacts, artifacts) {
             return Err(ModelError::Verification);
         }
-        let (parent, name) = parent(self)?;
-        let _lock = Lock::take(&parent, false)?;
-        let dir = generation(&parent, name)?;
-        if exact(&dir, &self.manifest.artifacts)? {
-            Ok(())
-        } else {
-            Err(ModelError::Verification)
-        }
+        self.verified_generation().map(drop)
     }
 }
 
@@ -446,11 +496,8 @@ fn install_inner(
             if (source_meta.dev(), source_meta.ino()) == (m.dev(), m.ino()) {
                 return Err(ModelError::Verification);
             }
-            return if exact(&dir, &store.manifest.artifacts)? {
-                parent.sync_all().map_err(|_| ModelError::Io)
-            } else {
-                Err(ModelError::Verification)
-            };
+            open_exact_files(&dir, &store.manifest.artifacts)?;
+            return parent.sync_all().map_err(|_| ModelError::Io);
         }
         Err(_) => {
             let n = c(name)?;
@@ -516,9 +563,7 @@ fn install_inner(
     for artifact in &store.manifest.artifacts {
         copy_file(&source, &stage.dir, artifact, &mut stage.files)?;
     }
-    if !exact(&stage.dir, &store.manifest.artifacts)? {
-        return Err(ModelError::Verification);
-    }
+    open_exact_files(&stage.dir, &store.manifest.artifacts)?;
     stage.dir.sync_all().map_err(|_| ModelError::Io)?;
     hook(false);
     let target = c(name)?;
@@ -551,6 +596,59 @@ filename = "one"
 runtime_version = "1"
 sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 "#;
+    #[test]
+    fn initialization_retries_failed_ancestor_and_manifest_syncs() {
+        for (fail_at, expected, published) in [
+            (".local/share", ModelError::Io, false),
+            (".config/vold", ModelError::PublishedSync, true),
+        ] {
+            let home = std::env::temp_dir()
+                .join(format!("vold-init-sync-{}-{published}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            let manifest = home.join(".config/vold/models.toml");
+            let sync_path =
+                |file: &File| fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+            assert_eq!(
+                initialize_with_sync(&home, |file| {
+                    if sync_path(file) == home.join(fail_at) {
+                        Err(std::io::Error::from_raw_os_error(libc::EIO))
+                    } else {
+                        file.sync_all()
+                    }
+                }),
+                Err(expected),
+            );
+            assert_eq!(manifest.exists(), published);
+            let inode = fs::metadata(&manifest).ok().map(|m| m.ino());
+
+            let synced = std::cell::RefCell::new(Vec::new());
+            initialize_with_sync(&home, |file| {
+                synced.borrow_mut().push(sync_path(file));
+                file.sync_all()
+            })
+            .unwrap();
+
+            let synced = synced.into_inner();
+            assert_eq!(
+                synced,
+                [
+                    home.clone(),
+                    home.join(".config"),
+                    home.clone(),
+                    home.join(".local"),
+                    home.join(".local/share"),
+                    home.join(".config/vold"),
+                ],
+            );
+            if let Some(inode) = inode {
+                assert_eq!(fs::metadata(&manifest).unwrap().ino(), inode);
+            }
+            assert!(production(&home).is_ok());
+            assert_eq!(fs::read_dir(home.join(".config/vold")).unwrap().count(), 1);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
     #[test]
     fn interrupted_install_keeps_generation_complete() {
         if let Ok(base) = std::env::var("VOLD_TRANSACTION_CHILD") {

@@ -433,3 +433,130 @@ fn staged_release_artifacts_install_offline_when_requested() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn production_rejects_wrong_owner_and_preserves_existing_files() {
+    use std::{
+        ffi::CString,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+        process::Command,
+    };
+
+    if let Some(home) = std::env::var_os("VOLD_MODEL_OWNER_TEST_CHILD") {
+        let home = Path::new(&home);
+        let own_uid = unsafe { libc::geteuid() };
+        assert_eq!(own_uid, 0);
+        ModelStore::initialize(home).unwrap();
+        let config = home.join(".config/vold");
+        let manifest = config.join("models.toml");
+        let sentinel = config.join("sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        assert!(ModelStore::production(home).is_ok());
+        assert_eq!(ModelStore::initialize(home), Ok(()));
+
+        let original = fs::metadata(&manifest).unwrap();
+        let contents = fs::read(&manifest).unwrap();
+        let path = CString::new(manifest.as_os_str().as_encoded_bytes()).unwrap();
+        // The private file remains readable to namespace root. Only its UID changes.
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), 1, original.gid()) }, 0);
+        let foreign = fs::metadata(&manifest).unwrap();
+        assert_eq!(foreign.uid(), 1);
+        assert_eq!(foreign.mode(), original.mode());
+        assert_eq!(foreign.nlink(), original.nlink());
+        assert_eq!(fs::read(&manifest).unwrap(), contents);
+        assert!(matches!(
+            ModelStore::production(home),
+            Err(ModelError::Verification)
+        ));
+        assert_eq!(ModelStore::initialize(home), Err(ModelError::Verification));
+        let after = fs::metadata(&manifest).unwrap();
+        assert_eq!((after.dev(), after.ino()), (original.dev(), original.ino()));
+        assert_eq!(after.uid(), 1);
+        assert_eq!(after.mode(), original.mode());
+        assert_eq!(fs::read(&manifest).unwrap(), contents);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 2);
+
+        assert_eq!(
+            unsafe { libc::chown(path.as_ptr(), own_uid, original.gid()) },
+            0
+        );
+        assert!(ModelStore::production(home).is_ok());
+        return;
+    }
+
+    let home = std::env::temp_dir().join(format!("vold-model-owner-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--map-auto"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "production_rejects_wrong_owner_and_preserves_existing_files",
+        ])
+        .env("VOLD_MODEL_OWNER_TEST_CHILD", &home)
+        .status()
+        .unwrap();
+    fs::remove_dir_all(home).unwrap();
+    assert!(
+        status.success(),
+        "ownership test subprocess failed: {status}"
+    );
+}
+
+#[test]
+fn verified_generation_keeps_checked_files_open_and_blocks_writers() {
+    use std::{
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    };
+    use vold::models::ModelProvisioner;
+
+    let base =
+        std::env::temp_dir().join(format!("vold-verified-generation-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = base.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("first.bin"), b"abc").unwrap();
+    fs::write(source.join("second.bin"), b"def").unwrap();
+    let root = base.join("models");
+    let mut store = ModelStore::new(&root, Manifest::parse(FIXTURE).unwrap());
+    assert!(matches!(
+        store.verified_generation(),
+        Err(ModelError::Verification)
+    ));
+    let pins = Manifest::parse(FIXTURE).unwrap();
+    store.install_from_dir(&source, pins.artifacts()).unwrap();
+
+    let other_parent = fs::File::open(&base).unwrap();
+    let exclusive =
+        || unsafe { libc::flock(other_parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let generation = store.verified_generation().unwrap();
+    assert_ne!(exclusive(), 0);
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(generation.artifact_fd("first.bin/".as_ref()).is_none());
+    // An unrelated rename does not redirect the checked descriptor to replacement bytes.
+    fs::rename(root.join("first.bin"), root.join("moved")).unwrap();
+    fs::write(root.join("first.bin"), b"bad").unwrap();
+    let fd = generation.artifact_fd("first.bin".as_ref()).unwrap();
+    let mut contents = Vec::new();
+    fs::File::from(fd.try_clone_to_owned().unwrap())
+        .read_to_end(&mut contents)
+        .unwrap();
+    assert_eq!(contents, b"abc");
+
+    drop(generation);
+    assert_eq!(exclusive(), 0);
+    drop(other_parent);
+    assert!(matches!(
+        store.verified_generation(),
+        Err(ModelError::Verification)
+    ));
+    fs::remove_dir_all(base).unwrap();
+}

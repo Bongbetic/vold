@@ -124,6 +124,7 @@ pub mod models {
     mod validation;
     pub use manifest::{Manifest, ModelError, ModelStatus, ModelStore};
     use std::path::{Path, PathBuf};
+    pub use transaction::VerifiedGeneration;
     pub struct ModelArtifact {
         pub name: String,
         pub revision: String,
