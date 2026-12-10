@@ -1,6 +1,43 @@
 use std::time::{Duration, Instant};
 
 #[test]
+fn uds_health_parses_ready_response() {
+    use std::io::{Read, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use vold::cleanup::LlmTransport;
+    let dir = std::env::temp_dir().join(format!("vold-health-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("llm.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        let n = stream.read(&mut request).unwrap();
+        assert!(std::str::from_utf8(&request[..n])
+            .unwrap()
+            .starts_with("GET /health HTTP/1.1\r\n"));
+        let body = "{\"status\":\"ok\"}";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let client = LlmTransport::new(path.clone());
+    assert_eq!(
+        client.health(Deadline(Instant::now() + Duration::from_secs(2))),
+        Ok(true)
+    );
+    server.join().unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn protected_words_and_literal_before_non_snippet_remain_intact() {
     let mut cleaner = RuleCleaner::new(
         Profile::Prompt,
@@ -137,5 +174,193 @@ fn completed_output_requires_stop_nonempty_and_exact_sentinels() {
     assert_eq!(
         validate_completion("hello", "__VOLD_SNIPPET_0__", "stop"),
         Err(CompletionError::Sentinel)
+    );
+}
+
+struct SocketFixture {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+    listener: std::os::unix::net::UnixListener,
+}
+impl SocketFixture {
+    fn new() -> Self {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vold-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("llm.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Self {
+            dir,
+            path,
+            listener,
+        }
+    }
+}
+impl Drop for SocketFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+fn read_http_request(stream: &mut std::os::unix::net::UnixStream) -> (String, serde_json::Value) {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let mut buffer = [0; 1024];
+    loop {
+        let n = stream.read(&mut buffer).unwrap();
+        assert!(n > 0);
+        data.extend_from_slice(&buffer[..n]);
+        if let Some(split) = data.windows(4).position(|x| x == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&data[..split]).unwrap();
+            let length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|s| s.parse().unwrap())
+                })
+                .unwrap_or(0);
+            if data.len() >= split + 4 + length {
+                let body = serde_json::from_slice(&data[split + 4..split + 4 + length]).unwrap();
+                return (head.lines().next().unwrap().to_owned(), body);
+            }
+        }
+    }
+}
+fn respond(stream: &mut std::os::unix::net::UnixStream, body: &str) {
+    use std::io::Write;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+#[test]
+fn uds_tokenizer_and_chat_exchange_json_and_finish_reason() {
+    use vold::cleanup::LlmTransport;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (request, body) = read_http_request(&mut stream);
+        assert_eq!(request, "POST /tokenize HTTP/1.1");
+        assert_eq!(body["content"], "synthetic input");
+        respond(&mut stream, r#"{"tokens":[10,11,12]}"#);
+        let (mut stream, _) = listener.accept().unwrap();
+        let (request, body) = read_http_request(&mut stream);
+        assert_eq!(request, "POST /v1/chat/completions HTTP/1.1");
+        assert_eq!(body["messages"][0]["content"], "synthetic system");
+        assert_eq!(body["messages"][1]["content"], "synthetic input");
+        assert_eq!(body["max_tokens"], 120);
+        assert_eq!(body["stream"], false);
+        respond(
+            &mut stream,
+            r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#,
+        );
+    });
+    let client = LlmTransport::new(&fixture.path);
+    assert_eq!(
+        client.tokenize(
+            "synthetic input",
+            Deadline(Instant::now() + Duration::from_secs(2))
+        ),
+        Ok(3)
+    );
+    let completion = client
+        .chat(
+            "synthetic system",
+            "synthetic input",
+            120,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(completion.text, "partial");
+    assert_eq!(completion.finish_reason, "length");
+    server.join().unwrap();
+}
+
+#[test]
+fn uds_timeout_and_malformed_responses_fail_closed() {
+    use vold::cleanup::{LlmTransport, TransportError};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        respond(&mut stream, "not json");
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        respond(&mut stream, r#"{"choices":[{"message":{"content":"x"}}]}"#);
+        let (_stream, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let client = LlmTransport::new(&fixture.path);
+    assert_eq!(
+        client.tokenize("input", Deadline(Instant::now() + Duration::from_secs(2))),
+        Err(TransportError::InvalidResponse)
+    );
+    assert!(matches!(
+        client.chat(
+            "system",
+            "input",
+            120,
+            Deadline(Instant::now() + Duration::from_secs(2))
+        ),
+        Err(TransportError::InvalidResponse)
+    ));
+    assert_eq!(
+        client.health(Deadline(Instant::now() + Duration::from_millis(40))),
+        Err(TransportError::Timeout)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn uds_rejects_redirect_unsafe_permissions_and_oversized_response() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use vold::cleanup::{LlmTransport, TransportError};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(stream.read(&mut request).unwrap() > 0);
+        let payload = vec![b'x'; 1024 * 1024 + 1];
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        let _ = stream.write_all(&payload);
+    });
+    let client = LlmTransport::new(&fixture.path);
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    assert_eq!(
+        client.health(deadline()),
+        Err(TransportError::HttpStatus(302))
+    );
+    assert_eq!(client.health(deadline()), Err(TransportError::TooLarge));
+    server.join().unwrap();
+    std::fs::set_permissions(&fixture.path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(client.health(deadline()), Err(TransportError::Unavailable));
+    assert_eq!(
+        client.health(Deadline(Instant::now())),
+        Err(TransportError::Timeout)
     );
 }

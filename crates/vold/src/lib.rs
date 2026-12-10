@@ -139,6 +139,8 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    mod transport;
+    pub use transport::{ChatCompletion, LlmTransport, TransportError};
     mod rules;
     pub use rules::{Entry, Profile, RuleCleaner};
     pub mod validation;
