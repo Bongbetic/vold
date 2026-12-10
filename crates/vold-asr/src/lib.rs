@@ -1,5 +1,7 @@
 //! Private ASR transport. Provider implementations must cooperate with cancellation.
 pub mod cuda;
+pub mod frontend;
+pub mod pipeline;
 pub mod tdt;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr};
@@ -22,10 +24,11 @@ const MAX_FRAME: usize = 8192;
 const MAX_PCM: u64 = 120 * 16_000 * 2;
 const MAX_TEXT: usize = 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderError {
     CudaInitFailed,
     CudaOom,
+    Cancelled,
     Failed,
 }
 impl ProviderError {
@@ -33,6 +36,7 @@ impl ProviderError {
         match self {
             Self::CudaInitFailed => ("CUDA_INIT_FAILED", "CUDA provider unavailable"),
             Self::CudaOom => ("CUDA_OOM", "CUDA provider out of memory"),
+            Self::Cancelled => ("ASR_FAILED", "ASR request cancelled"),
             Self::Failed => ("ASR_FAILED", "ASR provider failed"),
         }
     }
@@ -102,6 +106,15 @@ fn control<A: Adapter>(
         }
     };
     send(stream, &response)
+}
+impl From<tdt::DecoderError> for ProviderError {
+    fn from(error: tdt::DecoderError) -> Self {
+        match error {
+            tdt::DecoderError::Cancelled => Self::Cancelled,
+            tdt::DecoderError::CudaOom => Self::CudaOom,
+            _ => Self::Failed,
+        }
+    }
 }
 pub trait Adapter: Send + 'static {
     fn warmup(&mut self) -> Result<(), ProviderError>;

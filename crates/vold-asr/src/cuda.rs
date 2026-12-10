@@ -4,7 +4,7 @@ use crate::ProviderError;
 use libloading::Library;
 use ort::{
     execution_providers::CUDAExecutionProvider,
-    session::Session,
+    session::{builder::GraphOptimizationLevel, Session},
     tensor::TensorElementType as Ty,
     value::{Tensor, ValueType},
 };
@@ -52,6 +52,7 @@ fn preflight(path: &Path) -> Result<Library, ProviderError> {
 }
 fn session(path: &Path) -> Result<Session, ProviderError> {
     Session::builder()
+        .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Disable))
         .and_then(|b| b.with_config_entry("session.disable_cpu_ep_fallback", "1"))
         .and_then(|b| {
             b.with_execution_providers([CUDAExecutionProvider::default()
@@ -59,7 +60,26 @@ fn session(path: &Path) -> Result<Session, ProviderError> {
                 .error_on_failure()])
         })
         .and_then(|b| b.commit_from_file(path))
-        .map_err(|_| ProviderError::CudaInitFailed)
+        .map_err(|error| match classify_ort(&error, false) {
+            DecoderError::CudaOom => ProviderError::CudaOom,
+            _ => ProviderError::CudaInitFailed,
+        })
+}
+// Backend diagnostics are never logged or exposed; recognize only CUDA's explicit allocation error.
+fn classify_ort(error: &ort::Error, cancelled: bool) -> DecoderError {
+    if cancelled {
+        DecoderError::Cancelled
+    } else if matches!(
+        error.code(),
+        ort::ErrorCode::GenericFailure
+            | ort::ErrorCode::RuntimeException
+            | ort::ErrorCode::ExecutionProviderFailure
+    ) && error.message().contains("CUDA failure 2: out of memory")
+    {
+        DecoderError::CudaOom
+    } else {
+        DecoderError::GraphFailed
+    }
 }
 fn matches_type(value: &ValueType, ty: Ty, dims: &[i64]) -> bool {
     match value {
@@ -218,7 +238,7 @@ impl CudaGraphs {
         let output = self.encoder.run(ort::inputs![
             "audio_signal" => Tensor::from_array(([1usize,128,frames], features.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
             "length" => Tensor::from_array(([1usize], vec![frames as i64])).map_err(|_| DecoderError::GraphFailed)?,
-        ]).map_err(|_| DecoderError::GraphFailed)?;
+        ]).map_err(|error| classify_ort(&error, cancelled.load(Ordering::Acquire)))?;
         if cancelled.load(Ordering::Acquire) {
             return Err(DecoderError::Cancelled);
         }
@@ -286,7 +306,7 @@ impl Graph for CudaGraphs {
             "target_length"=>Tensor::from_array(([1usize],vec![1i32])).map_err(|_| DecoderError::GraphFailed)?,
             "states.1"=>Tensor::from_array(([2usize,1,640],state.hidden.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
             "onnx::Slice_3"=>Tensor::from_array(([2usize,1,640],state.cell.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
-        ]).map_err(|_| DecoderError::GraphFailed)?;
+        ]).map_err(|error| classify_ort(&error, cancelled.load(Ordering::Acquire)))?;
         if cancelled.load(Ordering::Acquire) {
             return Err(DecoderError::Cancelled);
         }
@@ -318,7 +338,7 @@ impl Graph for CudaGraphs {
         let out=self.joiner.run(ort::inputs![
             "encoder_outputs"=>Tensor::from_array(([1usize,1024,1],frame.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
             "decoder_outputs"=>Tensor::from_array(([1usize,640,1],emission.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
-        ]).map_err(|_| DecoderError::GraphFailed)?;
+        ]).map_err(|error| classify_ort(&error, cancelled.load(Ordering::Acquire)))?;
         if cancelled.load(Ordering::Acquire) {
             return Err(DecoderError::Cancelled);
         }
@@ -357,5 +377,29 @@ mod tests {
             CudaGraphs::open(generation),
             Err(ProviderError::CudaInitFailed)
         ));
+    }
+    #[test]
+    fn classifier_is_narrow_and_never_exposes_diagnostics() {
+        let cuda = ort::Error::new("CUDA failure 2: out of memory ; device=0 private");
+        assert_eq!(classify_ort(&cuda, false), DecoderError::CudaOom);
+        assert_eq!(classify_ort(&cuda, true), DecoderError::Cancelled);
+        assert_eq!(
+            classify_ort(&ort::Error::new("host out of memory"), false),
+            DecoderError::GraphFailed
+        );
+        assert_eq!(
+            classify_ort(&ort::Error::new("CUDA failure 20: out of memory"), false),
+            DecoderError::GraphFailed
+        );
+        assert_eq!(
+            classify_ort(
+                &ort::Error::new_with_code(
+                    ort::ErrorCode::InvalidArgument,
+                    "CUDA failure 2: out of memory"
+                ),
+                false
+            ),
+            DecoderError::GraphFailed
+        );
     }
 }

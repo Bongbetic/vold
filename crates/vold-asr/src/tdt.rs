@@ -28,6 +28,7 @@ pub enum DecoderError {
     InvalidInput,
     InvalidGraphOutput,
     GraphFailed,
+    CudaOom,
 }
 
 /// Corresponds to the Sherpa predictor and joiner graphs for batch=1 and a
