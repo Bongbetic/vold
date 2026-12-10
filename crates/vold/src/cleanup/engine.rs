@@ -269,9 +269,78 @@ impl Cleanup for CleanupPipeline {
     }
     fn run_command(
         &mut self,
-        _: CommandRequest<'_>,
-        _: Deadline,
+        request: CommandRequest<'_>,
+        deadline: Deadline,
     ) -> Result<Result<String, CommandFailure>, Self::Error> {
-        Ok(Err(CommandFailure::Unavailable))
+        if self.availability != LlmAvailability::Ready {
+            return Ok(Err(CommandFailure::Unavailable));
+        }
+        let started = Instant::now();
+        let deadline = Deadline(
+            started
+                .checked_add(Duration::from_secs(8))
+                .unwrap_or(deadline.0)
+                .min(deadline.0),
+        );
+        let (instruction, source) = match request {
+            CommandRequest::Draft { instruction, .. } => (instruction, None),
+            CommandRequest::FromClipboard {
+                instruction,
+                source,
+                ..
+            } => (instruction, Some(source)),
+        };
+        // Reserved marker-like selection text cannot safely be distinguished from
+        // generated sentinels when validating a model response.
+        if source.is_some_and(|text| text.contains("__VOLD_SNIPPET_")) {
+            return Ok(Err(CommandFailure::InvalidOutput));
+        }
+        let prepared = match PreparedText::new(instruction, self.profile, &self.entries) {
+            Ok(p) => p,
+            Err(_) => return Ok(Err(CommandFailure::InvalidOutput)),
+        };
+        let input = match source {
+            Some(source) => format!("{}\n{}", source, prepared.input()),
+            None => prepared.input().to_owned(),
+        };
+        let system = if source.is_some() {
+            "Transform the supplied source text according to the final instruction. Return only the transformed text. Preserve snippet sentinels exactly."
+        } else {
+            "Execute the drafting instruction. Return only the requested text. Preserve snippet sentinels exactly."
+        };
+        let transport = LlmTransport::new(&self.socket);
+        let candidates = self
+            .entries
+            .iter()
+            .filter_map(Entry::budget_entry)
+            .collect::<Vec<_>>();
+        let completion = BudgetPlanner::new(&transport)
+            .plan_matching(
+                system,
+                &input,
+                instruction,
+                &candidates,
+                BudgetMode::Command,
+                deadline,
+            )
+            .and_then(|plan| plan.execute(&transport, deadline));
+        Ok(match completion {
+            Ok(output) => prepared
+                .finish(&output.text, &output.finish_reason)
+                .map_err(|_| CommandFailure::InvalidOutput),
+            Err(BudgetError::SelectionTooLarge) => Err(CommandFailure::SelectionTooLarge),
+            Err(BudgetError::Transport(TransportError::Timeout)) => Err(CommandFailure::Timeout),
+            Err(
+                BudgetError::Transport(TransportError::InvalidResponse | TransportError::TooLarge)
+                | BudgetError::PromptTooLarge
+                | BudgetError::NeedsChunking,
+            ) => Err(CommandFailure::InvalidOutput),
+            Err(BudgetError::Transport(TransportError::HttpStatus(code)))
+                if (400..500).contains(&code) =>
+            {
+                Err(CommandFailure::InvalidOutput)
+            }
+            Err(_) => Err(CommandFailure::Unavailable),
+        })
     }
 }

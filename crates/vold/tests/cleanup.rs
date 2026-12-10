@@ -1047,3 +1047,329 @@ fn pipeline_skips_later_chunks_only_when_worker_unavailable() {
     stop.store(true, Ordering::SeqCst);
     assert_eq!(server.join().unwrap(), (2, 0));
 }
+
+#[test]
+fn command_pipeline_formats_draft_through_uds() {
+    use vold::cleanup::{CleanupPipeline, CommandRequest, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/v1/chat/completions",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            if expected == "/v1/chat/completions" {
+                assert_eq!(body["messages"][1]["content"], "draft a note");
+                assert_eq!(body["max_tokens"], 340);
+            }
+            respond(
+                &mut stream,
+                match expected {
+                    "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                    "/apply-template" => r#"{"prompt":"rendered"}"#,
+                    _ => {
+                        r#"{"choices":[{"message":{"content":"A drafted note."},"finish_reason":"stop"}]}"#
+                    }
+                },
+            );
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .run_command(
+            CommandRequest::Draft {
+                utterance_id: 1,
+                instruction: "draft a note",
+            },
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(result, Ok("A drafted note.".into()));
+    server.join().unwrap();
+}
+
+#[test]
+fn command_transform_preserves_source_and_enforces_400_token_boundary() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    for count in [400, 401] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let source = "source  keeps\nwhitespace";
+        let server = std::thread::spawn(move || {
+            let calls = if count == 400 { 6 } else { 1 };
+            for index in 0..calls {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                if index == 0 {
+                    assert_eq!(body["content"], "source  keeps\nwhitespace\nfix");
+                }
+                if path.starts_with("POST /v1/chat/completions ") {
+                    assert_eq!(
+                        body["messages"][1]["content"],
+                        "source  keeps\nwhitespace\nfix"
+                    );
+                    assert_eq!(body["max_tokens"], 340);
+                    respond(
+                        &mut stream,
+                        r#"{"choices":[{"message":{"content":"transformed"},"finish_reason":"stop"}]}"#,
+                    );
+                } else if path.starts_with("POST /apply-template ") {
+                    respond(&mut stream, r#"{"prompt":"rendered"}"#);
+                } else {
+                    let n = if index == 0 { count } else { 3 };
+                    respond(
+                        &mut stream,
+                        &format!("{{\"tokens\":[{}]}}", vec!["1"; n].join(",")),
+                    );
+                }
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let result = pipeline
+            .run_command(
+                CommandRequest::FromClipboard {
+                    utterance_id: 1,
+                    instruction: "fix",
+                    source,
+                },
+                Deadline(Instant::now() + Duration::from_secs(3)),
+            )
+            .unwrap();
+        if count == 400 {
+            assert_eq!(result, Ok("transformed".into()));
+        } else {
+            assert_eq!(result, Err(CommandFailure::SelectionTooLarge));
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn command_failures_never_return_deliverable_text() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    let cases = [
+        r#"{"choices":[{"message":{"content":"partial __VOLD_SNIPPET_0__"},"finish_reason":"length"}]}"#,
+        r#"{"choices":[{"message":{"content":"mutated"},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"message":{"content":"__VOLD_SNIPPET_0__"}}]}"#,
+        "not-json",
+    ];
+    for response in cases {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            for expected in [
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/v1/chat/completions",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, _) = read_http_request(&mut stream);
+                assert!(path.starts_with(&format!("POST {expected} ")));
+                respond(
+                    &mut stream,
+                    match expected {
+                        "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                        "/apply-template" => r#"{"prompt":"rendered"}"#,
+                        _ => response,
+                    },
+                );
+            }
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![Entry::snippet("insert bug", "literal")],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let result = pipeline
+            .run_command(
+                CommandRequest::Draft {
+                    utterance_id: 1,
+                    instruction: "insert bug",
+                },
+                Deadline(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(result, Err(CommandFailure::InvalidOutput));
+        server.join().unwrap();
+    }
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    for state in [LlmAvailability::Disabled, LlmAvailability::Unavailable] {
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            state,
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            pipeline
+                .run_command(
+                    CommandRequest::Draft {
+                        utterance_id: 1,
+                        instruction: "draft"
+                    },
+                    Deadline(Instant::now() + Duration::from_secs(2))
+                )
+                .unwrap(),
+            Err(CommandFailure::Unavailable)
+        );
+    }
+    assert!(fixture.listener.accept().is_err());
+}
+
+#[test]
+fn command_timeout_returns_error_without_text() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        std::thread::sleep(Duration::from_millis(150));
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        pipeline
+            .run_command(
+                CommandRequest::Draft {
+                    utterance_id: 1,
+                    instruction: "draft"
+                },
+                Deadline(Instant::now() + Duration::from_millis(40))
+            )
+            .unwrap(),
+        Err(CommandFailure::Timeout)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn command_reserved_selection_and_missing_worker_fail_closed() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .run_command(
+            CommandRequest::FromClipboard {
+                utterance_id: 1,
+                instruction: "fix",
+                source: "__VOLD_SNIPPET_0__",
+            },
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(result, Err(CommandFailure::InvalidOutput));
+    assert!(fixture.listener.accept().is_err());
+    let mut missing = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        fixture.dir.join("missing.sock"),
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        missing
+            .run_command(
+                CommandRequest::Draft {
+                    utterance_id: 1,
+                    instruction: "draft"
+                },
+                Deadline(Instant::now() + Duration::from_secs(2))
+            )
+            .unwrap(),
+        Err(CommandFailure::Unavailable)
+    );
+}
+
+#[test]
+fn command_success_validates_and_expands_snippet() {
+    use vold::cleanup::{CleanupPipeline, CommandRequest, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/v1/chat/completions",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            if expected == "/v1/chat/completions" {
+                assert_eq!(body["messages"][1]["content"], "insert __VOLD_SNIPPET_0__");
+            }
+            respond(
+                &mut stream,
+                match expected {
+                    "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                    "/apply-template" => r#"{"prompt":"rendered"}"#,
+                    _ => {
+                        r#"{"choices":[{"message":{"content":"__VOLD_SNIPPET_0__"},"finish_reason":"stop"}]}"#
+                    }
+                },
+            );
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![Entry::snippet("bug", "“literal”\nbody")],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .run_command(
+            CommandRequest::Draft {
+                utterance_id: 1,
+                instruction: "insert bug",
+            },
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(result, Ok("“literal” body".into()));
+    server.join().unwrap();
+}

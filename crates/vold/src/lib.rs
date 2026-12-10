@@ -200,6 +200,7 @@ pub mod cleanup {
         Timeout,
         Truncated,
         InvalidOutput,
+        SelectionTooLarge,
         Cancelled,
     }
     pub enum CleanupResult {
