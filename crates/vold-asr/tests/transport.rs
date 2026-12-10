@@ -105,6 +105,7 @@ fn executable_socket_is_private_and_provider_fails_closed() {
         .env("LD_LIBRARY_PATH", launch.join("loader/lib"))
         .current_dir(launch.join("cwd"))
         .env("XDG_RUNTIME_DIR", &root)
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let socket = root.join("vold/asr.sock");
@@ -141,6 +142,10 @@ fn executable_socket_is_private_and_provider_fails_closed() {
     assert_eq!(line, "{\"status\":\"error\",\"utterance_id\":3,\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n");
     child.kill().unwrap();
     child.wait().unwrap();
+    let mut diagnostics = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut diagnostics).unwrap();
+    assert!(diagnostics.contains("vold-asr-diagnostic stage=generation_store component=0"));
+    assert!(!diagnostics.contains(root.to_str().unwrap()));
     lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -364,6 +369,69 @@ fn controls_queued_during_inference_are_acknowledged_in_order() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+// Drain the child's entire stderr without retaining raw backend output. Keep only
+// known fixed diagnostic records, with bounded line length and record count.
+fn collect_qualification_diagnostics(mut input: impl std::io::Read) -> Vec<String> {
+    let stages = [
+        "generation_store",
+        "generation_verify",
+        "artifact_path",
+        "artifact_metadata",
+        "artifact_duplicate",
+        "native_view",
+        "native_load",
+        "maps_read",
+        "maps_pinned",
+        "maps_system",
+        "tokens_open",
+        "tokens_parse",
+        "graph_path",
+        "core",
+        "environment",
+        "session_options",
+        "ep_registration",
+        "session_commit",
+        "placement_finish",
+        "signature",
+    ];
+    let mut result = Vec::new();
+    let mut current = Vec::new();
+    let mut overflow = false;
+    let mut buffer = [0u8; 1024];
+    while let Ok(count) = input.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        for byte in &buffer[..count] {
+            if *byte == b'\n' {
+                if !overflow {
+                    if let Ok(line) = std::str::from_utf8(&current) {
+                        if let Some(rest) = line.strip_prefix("vold-asr-diagnostic stage=") {
+                            if let Some((stage, number)) = rest.split_once(" component=") {
+                                if stages.contains(&stage)
+                                    && number
+                                        .parse::<usize>()
+                                        .is_ok_and(|n| n <= 21 && n.to_string() == number)
+                                    && result.len() < 64
+                                {
+                                    result.push(line.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                current.clear();
+                overflow = false;
+            } else if current.len() < 128 {
+                current.push(*byte);
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    result
+}
+
 /// The trusted test parent launches the actual worker using the #7 exec contract.
 /// The caller supplies an already provisioned pinned home and a public PCM WAV.
 #[test]
@@ -450,9 +518,13 @@ fn production_worker_qualification() {
             .env("VOLD_ASR_LAUNCH_DIR", &launch)
             .env("LD_LIBRARY_PATH", launch.join("loader/lib"))
             .current_dir(launch.join("cwd"))
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap(),
     );
+    let stderr = child.0.stderr.take().unwrap();
+    let diagnostics = std::thread::spawn(move || collect_qualification_diagnostics(stderr));
     let socket = root.join("vold/asr.sock");
     let mut stream = None;
     for _ in 0..400 {
@@ -465,7 +537,14 @@ fn production_worker_qualification() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut stream = stream.expect("worker did not start");
+    let Some(mut stream) = stream else {
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        for record in diagnostics.join().unwrap_or_default() {
+            eprintln!("{record}");
+        }
+        panic!("worker did not start");
+    };
     stream
         .set_read_timeout(Some(Duration::from_secs(300)))
         .unwrap();
@@ -473,10 +552,34 @@ fn production_worker_qualification() {
     let mut line = String::new();
     writeln!(stream, "{{\"op\":\"warmup\"}}").unwrap();
     reader.read_line(&mut line).unwrap();
-    assert!(
-        line == "{\"op\":\"warmup\",\"status\":\"ready\"}\n",
-        "warmup failed"
-    );
+    if line != "{\"op\":\"warmup\",\"status\":\"ready\"}\n" {
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+        let code = match parsed
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(|v| v.as_str())
+        {
+            Some("CUDA_INIT_FAILED") => "CUDA_INIT_FAILED",
+            Some("CUDA_OOM") => "CUDA_OOM",
+            _ => "UNKNOWN",
+        };
+        let status = if parsed
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            == Some("error")
+        {
+            "error"
+        } else {
+            "unknown"
+        };
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        for record in diagnostics.join().unwrap_or_default() {
+            eprintln!("{record}");
+        }
+        panic!("warmup status={status} code={code}");
+    }
     line.clear();
     writeln!(
         stream,
@@ -520,6 +623,18 @@ fn production_worker_qualification() {
     }
     child.0.kill().unwrap();
     child.0.wait().unwrap();
+    for record in diagnostics.join().unwrap_or_default() {
+        eprintln!("{record}");
+    }
     lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qualification_diagnostics_filter_untrusted_stderr() {
+    let input = b"raw secret /private\nvold-asr-diagnostic stage=maps_system component=0\nvold-asr-diagnostic stage=maps_system component=0 extra\nvold-asr-diagnostic stage=unknown component=1\nvold-asr-diagnostic stage=native_load component=99\n";
+    assert_eq!(
+        collect_qualification_diagnostics(&input[..]),
+        ["vold-asr-diagnostic stage=maps_system component=0"]
+    );
 }

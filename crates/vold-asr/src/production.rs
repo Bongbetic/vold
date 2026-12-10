@@ -36,8 +36,13 @@ impl Production {
                 .generation
                 .as_ref()
                 .ok_or(ProviderError::CudaInitFailed)?;
-            let vocabulary = Vocabulary::from_reader(generation.open("tokens.txt")?)
-                .map_err(|_| ProviderError::CudaInitFailed)?;
+            let tokens = generation
+                .open("tokens.txt")
+                .inspect_err(|_| crate::diagnostic("tokens_open", 0))?;
+            let vocabulary = Vocabulary::from_reader(tokens).map_err(|_| {
+                crate::diagnostic("tokens_parse", 0);
+                ProviderError::CudaInitFailed
+            })?;
             let graphs = CudaGraphs::open_production(runtime, &self.view)?;
             runtime.verify()?;
             self.pipeline = Some(Pipeline::new(graphs, vocabulary));

@@ -89,7 +89,15 @@ fn diagnostic(stage: &'static str, graph: &'static str) {
         eprintln!("cuda_qualification graph={graph} stage={stage}");
     }
     #[cfg(not(test))]
-    let _ = (stage, graph);
+    if stage != "environment_ready" {
+        let component = match graph {
+            "encoder" => 1,
+            "decoder" => 2,
+            "joiner" => 3,
+            _ => 0,
+        };
+        crate::diagnostic(stage, component);
+    }
 }
 fn graph_name(kind: SessionKind) -> &'static str {
     match kind {
@@ -278,9 +286,15 @@ impl CudaGraphs {
             .ok_or(ProviderError::CudaInitFailed)?;
         let paths = VerifiedGeneration {
             core: view.join("libonnxruntime.so.1.22.0"),
-            encoder: generation.path("encoder.fp16.onnx")?,
-            decoder: generation.path("decoder.fp16.onnx")?,
-            joiner: generation.path("joiner.fp16.onnx")?,
+            encoder: generation
+                .path("encoder.fp16.onnx")
+                .inspect_err(|_| crate::diagnostic("graph_path", 1))?,
+            decoder: generation
+                .path("decoder.fp16.onnx")
+                .inspect_err(|_| crate::diagnostic("graph_path", 2))?,
+            joiner: generation
+                .path("joiner.fp16.onnx")
+                .inspect_err(|_| crate::diagnostic("graph_path", 3))?,
         };
         let graphs = Self::open(paths)?;
         runtime.verify()?;

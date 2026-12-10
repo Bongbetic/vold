@@ -41,9 +41,14 @@ impl ProductionGeneration {
         if !home.is_absolute() {
             return Err(ProviderError::CudaInitFailed);
         }
-        let guard = ModelStore::production(home)
-            .and_then(|store| store.verified_generation())
-            .map_err(|_| ProviderError::CudaInitFailed)?;
+        let store = ModelStore::production(home).map_err(|_| {
+            crate::diagnostic("generation_store", 0);
+            ProviderError::CudaInitFailed
+        })?;
+        let guard = store.verified_generation().map_err(|_| {
+            crate::diagnostic("generation_verify", 0);
+            ProviderError::CudaInitFailed
+        })?;
         Ok(Self { guard })
     }
     #[cfg(test)]

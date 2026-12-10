@@ -117,24 +117,33 @@ impl NativeRuntime {
         };
         let result = (|| -> Result<(), ProviderError> {
             let generation = ProductionGeneration::production(home)?;
-            for name in NATIVE_LIBRARIES {
-                let meta = std::fs::metadata(generation.path(name)?)
-                    .map_err(|_| ProviderError::CudaInitFailed)?;
+            for (index, name) in NATIVE_LIBRARIES.iter().enumerate() {
+                let path = generation
+                    .path(name)
+                    .inspect_err(|_| crate::diagnostic("artifact_path", index + 1))?;
+                let meta = std::fs::metadata(path).map_err(|_| {
+                    crate::diagnostic("artifact_metadata", index + 1);
+                    ProviderError::CudaInitFailed
+                })?;
                 let id = Identity {
                     device: meta.dev(),
                     inode: meta.ino(),
                 };
                 if this.expected.values().any(|other| *other == id) {
+                    crate::diagnostic("artifact_duplicate", index + 1);
                     return Err(ProviderError::CudaInitFailed);
                 }
                 this.expected.insert((*name).into(), id);
             }
-            generation.populate_native_view(view)?;
+            generation
+                .populate_native_view(view)
+                .inspect_err(|_| crate::diagnostic("native_view", 0))?;
             this.generation = Some(generation);
-            this.verify()?;
-            for name in LOAD_ORDER {
+            this.verify_at(0)?;
+            for (index, name) in LOAD_ORDER.iter().enumerate() {
                 let path = view.join(name);
-                let lib = load_native(&path)?;
+                let lib = load_native(&path)
+                    .inspect_err(|_| crate::diagnostic("native_load", index + 1))?;
                 this.handles.push(lib);
                 this.required.insert(
                     *this
@@ -142,7 +151,7 @@ impl NativeRuntime {
                         .get(*name)
                         .ok_or(ProviderError::CudaInitFailed)?,
                 );
-                this.verify()?;
+                this.verify_at(index + 1)?;
             }
             Ok(())
         })();
@@ -150,10 +159,17 @@ impl NativeRuntime {
         this
     }
     pub(crate) fn verify(&self) -> Result<(), ProviderError> {
-        let maps = std::fs::read_to_string("/proc/self/maps")
-            .map_err(|_| ProviderError::CudaInitFailed)?;
-        check_pinned_maps(&maps, &self.expected, &self.required)?;
+        self.verify_at(0)
+    }
+    fn verify_at(&self, component: usize) -> Result<(), ProviderError> {
+        let maps = std::fs::read_to_string("/proc/self/maps").map_err(|_| {
+            crate::diagnostic("maps_read", component);
+            ProviderError::CudaInitFailed
+        })?;
+        check_pinned_maps(&maps, &self.expected, &self.required)
+            .inspect_err(|_| crate::diagnostic("maps_pinned", component))?;
         verify_system_mappings(&maps, &self.expected)
+            .inspect_err(|_| crate::diagnostic("maps_system", component))
     }
 }
 fn verify_system_mappings(

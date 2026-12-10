@@ -135,6 +135,10 @@ impl Adapter for Unavailable {
         Err(ProviderError::CudaInitFailed)
     }
 }
+// Only fixed stage labels and bounded numeric identifiers may reach diagnostics.
+pub(crate) fn diagnostic(stage: &'static str, component: usize) {
+    eprintln!("vold-asr-diagnostic stage={stage} component={component}");
+}
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
