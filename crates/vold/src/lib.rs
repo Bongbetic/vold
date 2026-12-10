@@ -280,6 +280,8 @@ pub mod cleanup {
     }
 }
 pub mod pipeline {
+    mod stage;
+    pub use stage::{StageCancellation, StageOutcome, StagePipeline};
     pub trait FinalDestination {
         type Error;
         fn deliver(&mut self, utterance_id: u64, text: String) -> Result<(), Self::Error>;

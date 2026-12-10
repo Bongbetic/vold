@@ -422,3 +422,147 @@ fn asr_does_not_accept_buffered_success_from_exited_child() {
     assert!(!path.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn stage_pipeline_uses_real_asr_and_whole_transcript_fallback() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{AsrSession, Deadline},
+    };
+    use vold_contract::FallbackReason;
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(50, &[1], Duration::from_secs(1)).unwrap();
+    let pcm = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c").arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":50,\"text\":\"hello there\",\"latency_ms\":1}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut pipeline = StagePipeline::new(
+        AsrSession::new(child, parent),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        root.join("absent.sock"),
+    );
+    let outcome = pipeline
+        .dictate(
+            lease,
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::Delivered {
+            utterance_id: 50,
+            fallback_reason: Some(FallbackReason::LlmUnavailable)
+        }
+    ));
+    assert_eq!(
+        pipeline.destination().completions,
+        [(50, "hello there".into())]
+    );
+    assert!(!pcm.exists());
+    pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stage_pipeline_rejects_cuda_failure_without_delivering_fallback() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(51, &[1], Duration::from_secs(1)).unwrap();
+    let pcm = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c").arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"error\",\"utterance_id\":51,\"code\":\"CUDA_OOM\",\"message\":\"redacted\"}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut pipeline = StagePipeline::new(
+        AsrSession::new(child, parent),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        root.join("absent.sock"),
+    );
+    let outcome = pipeline
+        .dictate(
+            lease,
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(outcome, StageOutcome::CudaUnavailable));
+    assert!(pipeline.destination().completions.is_empty());
+    assert!(!pcm.exists());
+    pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stage_pipeline_command_aborts_when_cleanup_is_unavailable() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{CommandFailure, LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(52, &[1], Duration::from_secs(1)).unwrap();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c").arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":52,\"text\":\"edit this\",\"latency_ms\":1}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut pipeline = StagePipeline::new(
+        AsrSession::new(child, parent),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        root.join("absent.sock"),
+    );
+    let outcome = pipeline
+        .command(
+            lease,
+            Some("clipboard text"),
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::CommandFailed(CommandFailure::Unavailable)
+    ));
+    assert!(pipeline.destination().completions.is_empty());
+    pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
