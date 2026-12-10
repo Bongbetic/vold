@@ -89,6 +89,7 @@ impl CleanupPipeline {
     ) -> Result<UtteranceResult, PreparationError> {
         let mut spans = Vec::new();
         let mut unavailable_during_planning = false;
+        let mut plan_verified = true;
         let planning_limit = bounded_deadline(start, Duration::from_secs(6), deadline);
         let mut begin = 0;
         while begin < whole.units_len() {
@@ -116,9 +117,25 @@ impl CleanupPipeline {
                             sentence = Some(end);
                         }
                     }
-                    Ok(_) => break,
+                    Ok(_) => {
+                        if end == begin {
+                            plan_verified = false;
+                        }
+                        break;
+                    }
                     Err(TransportError::Cancelled) => return Err(PreparationError::Cancelled),
+                    Err(TransportError::Timeout) => {
+                        let text = whole.fallback()?;
+                        if self.cancellation.is_cancelled() {
+                            return Err(PreparationError::Cancelled);
+                        }
+                        return Ok(UtteranceResult::Whole(ChunkResult {
+                            text,
+                            fallback_reason: Some(FallbackReason::Timeout),
+                        }));
+                    }
                     Err(e) => {
+                        plan_verified = false;
                         if reason(BudgetError::Transport(e)) == FallbackReason::LlmUnavailable {
                             unavailable_during_planning = true;
                         }
@@ -145,7 +162,14 @@ impl CleanupPipeline {
             begin = end;
         }
         let total = spans.len();
-        let count = u32::try_from(total).map_err(|_| PreparationError::ChunkingRequired)?;
+        // Only a completely token-verified plan may extend the original
+        // six-second budget. Preserve other planning failure fallbacks, but
+        // do not derive extra time from their punctuation-based spans.
+        let count = if plan_verified {
+            u32::try_from(total).map_err(|_| PreparationError::ChunkingRequired)?
+        } else {
+            1
+        };
         let total_deadline = bounded_deadline(
             start,
             Duration::from_secs(6).saturating_mul(count),
