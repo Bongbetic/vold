@@ -17,21 +17,30 @@ use std::{
 };
 use vold_contract::FallbackReason;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationResult {
+    Cancelled,
+    AlreadyCommitted,
+}
+
 /// Per-utterance cancellation and delivery gate. Once cancel returns, no
 /// destination call for this utterance can begin.
 #[derive(Default)]
 pub struct StageCancellation {
     cancelled: AtomicBool,
-    gate: Mutex<()>,
+    gate: Mutex<bool>,
 }
 impl StageCancellation {
-    pub fn cancel(&self) -> io::Result<()> {
-        let _guard = self
+    pub fn cancel(&self) -> io::Result<CancellationResult> {
+        let guard = self
             .gate
             .lock()
             .map_err(|_| io::Error::other("cancellation gate poisoned"))?;
+        if *guard {
+            return Ok(CancellationResult::AlreadyCommitted);
+        }
         self.cancelled.store(true, Ordering::Release);
-        Ok(())
+        Ok(CancellationResult::Cancelled)
     }
 }
 
@@ -179,7 +188,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             Err(_) => return Ok(StageOutcome::CleanupFailed),
         };
         let fallback_reason = result.first_fallback_reason();
-        let _gate = cancel
+        let mut gate = cancel
             .gate
             .lock()
             .map_err(|_| io::Error::other("cancellation gate poisoned"))?;
@@ -189,6 +198,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         self.destination
             .deliver(id, result.text())
             .map_err(|_| io::Error::other("destination failed"))?;
+        *gate = true;
         Ok(StageOutcome::Delivered {
             utterance_id: id,
             fallback_reason,
@@ -258,7 +268,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             Ok(Err(error)) => return Ok(StageOutcome::CommandFailed(error)),
             Err(_) => return Ok(StageOutcome::CleanupFailed),
         };
-        let _gate = cancel
+        let mut gate = cancel
             .gate
             .lock()
             .map_err(|_| io::Error::other("cancellation gate poisoned"))?;
@@ -268,6 +278,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         self.destination
             .deliver(id, text)
             .map_err(|_| io::Error::other("destination failed"))?;
+        *gate = true;
         Ok(StageOutcome::Delivered {
             utterance_id: id,
             fallback_reason: None,

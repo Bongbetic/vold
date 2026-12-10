@@ -588,6 +588,7 @@ fn managed_asr_launch_uses_private_tree_and_reaps_owned_socket() {
     let script = root.join("fake-worker");
     std::fs::write(&script, r##"#!/usr/sbin/python3
 import json,os,socket
+assert os.umask(0o177)==0o177
 assert set(os.environ).issubset({'HOME','XDG_RUNTIME_DIR','VOLD_ASR_LAUNCH_DIR','LD_LIBRARY_PATH','LC_CTYPE'})
 root=os.environ['XDG_RUNTIME_DIR']; launch=os.environ['VOLD_ASR_LAUNCH_DIR']
 assert os.environ['LD_LIBRARY_PATH']==launch+'/loader/lib'
@@ -822,5 +823,265 @@ else:
     ));
     assert_eq!(pipeline.destination().completions, [(102, "second".into())]);
     pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_bind_then_exit_can_be_reclaimed_before_next_start() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let fail = root.join("bind-exit");
+    std::fs::write(&fail, "#!/usr/sbin/python3\nimport os,socket\ns=socket.socket(socket.AF_UNIX);s.bind(os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock');os.chmod(os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock',0o600);os._exit(0)\n").unwrap();
+    std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &fail,
+        Deadline(Instant::now() + Duration::from_secs(2))
+    )
+    .is_err());
+    assert!(!runtime.join("vold/asr.sock").exists());
+    let good = root.join("good");
+    std::fs::write(&good, "#!/usr/sbin/python3\nimport os,socket\ns=socket.socket(socket.AF_UNIX);p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();c.recv(1)\n").unwrap();
+    std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut worker = ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &good,
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
+    worker.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_start_is_serialized_by_checked_runtime_lock() {
+    use std::{
+        os::{
+            fd::AsRawFd,
+            unix::fs::{OpenOptionsExt, PermissionsExt},
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(runtime.join("vold/asr-supervisor.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert!(ManagedAsr::spawn(
+        &root,
+        &runtime,
+        std::path::Path::new("/bin/sleep"),
+        Deadline(Instant::now() + Duration::from_secs(1))
+    )
+    .is_err());
+    assert!(!runtime.join("vold/asr.sock").exists());
+    drop(lock);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancel_during_destination_commit_reports_already_committed() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{
+            CancellationResult, FinalDestination, StageCancellation, StageOutcome, StagePipeline,
+        },
+        supervision::{AsrSession, Deadline},
+    };
+    struct BarrierDestination {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl FinalDestination for BarrierDestination {
+        type Error = std::convert::Infallible;
+        fn deliver(&mut self, _: u64, _: String) -> Result<(), Self::Error> {
+            self.entered.send(()).unwrap();
+            self.release.recv().unwrap();
+            Ok(())
+        }
+    }
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(150, &[1], Duration::from_secs(1)).unwrap();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c").arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":150,\"text\":\"ok\",\"latency_ms\":1}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cancel = Arc::new(StageCancellation::default());
+    let stage_cancel = cancel.clone();
+    let mut pipeline = StagePipeline::new(
+        AsrSession::new(child, parent),
+        BarrierDestination {
+            entered: entered_tx,
+            release: release_rx,
+        },
+        Profile::Prompt,
+        vec![],
+        root.join("llm.sock"),
+    );
+    let stage = std::thread::spawn(move || {
+        let result = pipeline
+            .dictate(
+                lease,
+                LlmAvailability::Unavailable,
+                Deadline(Instant::now() + Duration::from_secs(2)),
+                &stage_cancel,
+            )
+            .unwrap();
+        pipeline.terminate().unwrap();
+        result
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let cancelling = std::thread::spawn(move || {
+        cancel_tx.send(cancel.cancel().unwrap()).unwrap();
+    });
+    assert!(cancel_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        stage.join().unwrap(),
+        StageOutcome::Delivered {
+            utterance_id: 150,
+            ..
+        }
+    ));
+    assert_eq!(
+        cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        CancellationResult::AlreadyCommitted
+    );
+    cancelling.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancel_accepts_matching_terminal_reply_and_keeps_child_for_next_request() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let a = store.create(160, &[1], Duration::from_secs(1)).unwrap();
+    let b = store.create(161, &[2], Duration::from_secs(1)).unwrap();
+    let marker = root.join("started");
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let script = format!("IFS= read -r first; : > '{}'; IFS= read -r cancel; printf '%s\\n' '{{\"status\":\"ok\",\"utterance_id\":160,\"text\":\"discard\",\"latency_ms\":1}}'; IFS= read -r second; printf '%s\\n' '{{\"status\":\"ok\",\"utterance_id\":161,\"text\":\"next\",\"latency_ms\":1}}'; IFS= read -r stop", marker.display());
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::from(input))
+        .stdout(std::process::Stdio::from(output))
+        .spawn()
+        .unwrap();
+    let mut session = AsrSession::new(child, parent);
+    let flag = Arc::new(AtomicBool::new(false));
+    let trigger_flag = flag.clone();
+    let trigger = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if marker.exists() {
+                trigger_flag.store(true, Ordering::Release);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("first request not received");
+    });
+    assert_eq!(
+        session
+            .transcribe(a, Deadline(Instant::now() + Duration::from_secs(2)), &flag)
+            .unwrap(),
+        AsrOutcome::Cancelled
+    );
+    trigger.join().unwrap();
+    let result = session
+        .transcribe(
+            b,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(matches!(result, AsrOutcome::Text { utterance_id: 161, text } if text == "next"));
+    session.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_asr_start_preserves_socket_with_unexpected_mode() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let fail = root.join("bind-exit");
+    std::fs::write(&fail, "#!/usr/sbin/python3\nimport os,socket\ns=socket.socket(socket.AF_UNIX);p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s.bind(p);os.chmod(p,0o666);os._exit(0)\n").unwrap();
+    std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &fail,
+        Deadline(Instant::now() + Duration::from_secs(2))
+    )
+    .is_err());
+    assert!(runtime.join("vold/asr.sock").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

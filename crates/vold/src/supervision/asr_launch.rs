@@ -9,6 +9,7 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
         },
     },
     path::{Component, Path, PathBuf},
@@ -114,6 +115,7 @@ fn verify_child(parent: &File, name: &OsStr, expected: &File) -> io::Result<()> 
 }
 struct LaunchTree {
     vold: File,
+    lock: Option<File>,
     tree: File,
     loader: File,
     lib: File,
@@ -131,6 +133,31 @@ impl LaunchTree {
         private(&vold)?;
         let tmp = open_child(&vold, OsStr::new("tmp"))?;
         private(&tmp)?;
+        let lock_name = CString::new("asr-supervisor.lock").expect("literal");
+        let fd = unsafe {
+            libc::openat(
+                vold.as_raw_fd(),
+                lock_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let lock = unsafe { File::from_raw_fd(fd) };
+        let meta = lock.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(invalid());
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
         let mut reserved = None;
         for _ in 0..128 {
             let name = format!(
@@ -177,6 +204,7 @@ impl LaunchTree {
         };
         Ok(Self {
             vold,
+            lock: Some(lock),
             tree,
             loader,
             lib,
@@ -230,9 +258,43 @@ impl LaunchTree {
             unlink(&self.vold, &self.name, true)?;
             self.phase = 4;
         }
+        self.lock = None;
         Ok(())
     }
 }
+fn reclaim_failed_socket(vold: &File, observed: Option<(u64, u64)>) -> io::Result<()> {
+    let path = PathBuf::from(format!("/proc/self/fd/{}/asr.sock", vold.as_raw_fd()));
+    let before = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let identity = (before.dev(), before.ino());
+    if !before.file_type().is_socket()
+        || before.uid() != unsafe { libc::geteuid() }
+        || before.mode() & 0o7777 != 0o600
+        || observed.is_some_and(|old| old != identity)
+    {
+        return Err(invalid());
+    }
+    match super::asr::connect_socket(
+        &path,
+        std::time::Instant::now() + std::time::Duration::from_millis(50),
+    ) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => (),
+        _ => return Err(invalid()),
+    }
+    let after = fs::symlink_metadata(&path)?;
+    if !after.file_type().is_socket()
+        || after.uid() != before.uid()
+        || after.mode() & 0o7777 != 0o600
+        || (after.dev(), after.ino()) != identity
+    {
+        return Err(invalid());
+    }
+    unlink(vold, OsStr::new("asr.sock"), false)
+}
+
 /// Owns the selected child and its private launch tree until the child is reaped.
 pub struct ManagedAsr {
     session: Option<AsrSession>,
@@ -257,7 +319,8 @@ impl ManagedAsr {
             let _ = tree.cleanup();
             return Err(invalid());
         }
-        let socket = runtime.join("vold/asr.sock");
+        // Observe and connect through the pinned runtime directory descriptor.
+        let socket = PathBuf::from(format!("/proc/self/fd/{}/asr.sock", tree.vold.as_raw_fd()));
         match fs::symlink_metadata(&socket) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Ok(_) => {
@@ -269,7 +332,8 @@ impl ManagedAsr {
                 return Err(e);
             }
         }
-        let child = match Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .env_clear()
             .env("HOME", home)
             .env("XDG_RUNTIME_DIR", runtime)
@@ -278,20 +342,29 @@ impl ManagedAsr {
             .current_dir(tree.path.join("cwd"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        // SAFETY: umask is async-signal-safe and runs only in the child after fork.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o177);
+                Ok(())
+            });
+        }
+        let child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = tree.cleanup();
                 return Err(e);
             }
         };
-        let session = match AsrSession::connect(child, &socket, deadline) {
+        let session = match AsrSession::connect_attempt(child, &socket, deadline) {
             Ok(session) => session,
-            Err(e) => {
+            Err(failure) => {
+                if failure.reaped && !failure.unsafe_observation {
+                    let _ = reclaim_failed_socket(&tree.vold, failure.observed);
+                }
                 let _ = tree.cleanup();
-                return Err(e);
+                return Err(failure.error);
             }
         };
         let socket_id = session.socket_identity().ok_or_else(invalid)?;

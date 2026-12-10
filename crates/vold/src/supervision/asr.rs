@@ -18,7 +18,7 @@ use std::{
 use vold_contract::{AsrRequest, AsrResponse};
 
 // Connect without letting a full Unix listener backlog outlive startup deadline.
-fn connect_socket(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+pub(super) fn connect_socket(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
@@ -115,6 +115,14 @@ fn connect_socket(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     }
 }
 
+fn grace_end(deadline: Instant, noticed: Instant, timed_out: bool) -> Instant {
+    if timed_out {
+        deadline + CANCEL_GRACE
+    } else {
+        noticed + CANCEL_GRACE
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AsrOutcome {
     Text { utterance_id: u64, text: String },
@@ -131,9 +139,23 @@ pub struct AsrSession {
     stream: UnixStream,
     socket_identity: Option<(u64, u64)>,
 }
+pub(super) struct StartupFailure {
+    pub error: io::Error,
+    pub reaped: bool,
+    pub observed: Option<(u64, u64)>,
+    pub unsafe_observation: bool,
+}
 impl AsrSession {
     /// Bind the socket to the exact managed child, and reap on failed startup.
-    pub fn connect(mut child: Child, path: &Path, deadline: Deadline) -> io::Result<Self> {
+    pub fn connect(child: Child, path: &Path, deadline: Deadline) -> io::Result<Self> {
+        Self::connect_attempt(child, path, deadline).map_err(|failure| failure.error)
+    }
+    pub(super) fn connect_attempt(
+        mut child: Child,
+        path: &Path,
+        deadline: Deadline,
+    ) -> Result<Self, StartupFailure> {
+        let mut observed = None;
         let result = (|| -> io::Result<(UnixStream, (u64, u64))> {
             if !path.is_absolute() {
                 return Err(io::Error::new(
@@ -162,6 +184,7 @@ impl AsrSession {
                                 "unsafe worker socket",
                             ));
                         }
+                        observed = Some((before.dev(), before.ino()));
                         let socket = connect_socket(path, deadline.0)?;
                         let after = std::fs::symlink_metadata(path)?;
                         if !after.file_type().is_socket()
@@ -218,11 +241,18 @@ impl AsrSession {
                 socket_identity: Some(identity),
             }),
             Err(error) => {
-                if child.try_wait().ok().flatten().is_none() {
+                let unsafe_observation = error.kind() == io::ErrorKind::PermissionDenied;
+                let exited = matches!(child.try_wait(), Ok(Some(_)));
+                if !exited {
                     let _ = child.kill();
                 }
-                let _ = child.wait();
-                Err(error)
+                let reaped = child.wait().is_ok();
+                Err(StartupFailure {
+                    error,
+                    reaped,
+                    observed,
+                    unsafe_observation,
+                })
             }
         }
     }
@@ -319,8 +349,13 @@ impl AsrSession {
             if draining.is_none() && (cancel.load(Ordering::Acquire) || now >= deadline.0) {
                 let timed_out = now >= deadline.0;
                 authority.cancel(Cancel { utterance_id: id });
+                let end = grace_end(deadline.0, now, timed_out);
+                if now >= end {
+                    self.terminate()?;
+                    return Ok(AsrOutcome::Timeout);
+                }
                 if self
-                    .send(&AsrRequest::Cancel { utterance_id: id }, now + CANCEL_GRACE)
+                    .send(&AsrRequest::Cancel { utterance_id: id }, end)
                     .is_err()
                 {
                     self.terminate()?;
@@ -330,7 +365,7 @@ impl AsrSession {
                         AsrOutcome::Cancelled
                     });
                 }
-                draining = Some((timed_out, now + CANCEL_GRACE));
+                draining = Some((timed_out, end));
             }
             if let Some((timed_out, end)) = draining {
                 if now >= end {
@@ -394,22 +429,30 @@ impl AsrSession {
                         continue;
                     }
                     if let Some((timed_out, _)) = draining {
-                        if matches!(response, AsrResponse::Cancelled { .. }) {
-                            if timed_out {
-                                self.terminate()?;
-                            }
-                            return Ok(if timed_out {
-                                AsrOutcome::Timeout
-                            } else {
-                                AsrOutcome::Cancelled
-                            });
+                        // Any correlated terminal response proves this worker has
+                        // finished A; a deadline timeout still recycles it.
+                        if timed_out {
+                            self.terminate()?;
                         }
-                        continue;
+                        return Ok(if timed_out {
+                            AsrOutcome::Timeout
+                        } else {
+                            AsrOutcome::Cancelled
+                        });
+                    }
+                    let received = Instant::now();
+                    if received >= deadline.0 {
+                        let end = grace_end(deadline.0, received, true);
+                        if received < end {
+                            let _ = self.send(&AsrRequest::Cancel { utterance_id: id }, end);
+                        }
+                        self.terminate()?;
+                        return Ok(AsrOutcome::Timeout);
                     }
                     if cancel.load(Ordering::Acquire) {
-                        continue;
+                        return Ok(AsrOutcome::Cancelled);
                     }
-                    if !authority.accept(id, Instant::now()) {
+                    if !authority.accept(id, received) {
                         continue;
                     }
                     if self
@@ -423,7 +466,7 @@ impl AsrSession {
                         return Ok(AsrOutcome::Crashed);
                     }
                     if cancel.load(Ordering::Acquire) {
-                        continue;
+                        return Ok(AsrOutcome::Cancelled);
                     }
                     return Ok(match response {
                         AsrResponse::Ok {
@@ -463,5 +506,23 @@ impl AsrSession {
 impl Drop for AsrSession {
     fn drop(&mut self) {
         let _ = self.terminate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn timeout_grace_is_anchored_to_original_deadline() {
+        let deadline = Instant::now();
+        let recognized = deadline + Duration::from_millis(180);
+        assert_eq!(
+            grace_end(deadline, recognized, true),
+            deadline + CANCEL_GRACE
+        );
+        assert_eq!(
+            grace_end(deadline, recognized, false),
+            recognized + CANCEL_GRACE
+        );
     }
 }
