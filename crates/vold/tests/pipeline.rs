@@ -566,3 +566,261 @@ fn stage_pipeline_command_aborts_when_cleanup_is_unavailable() {
     pipeline.terminate().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn managed_asr_launch_uses_private_tree_and_reaps_owned_socket() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let script = root.join("fake-worker");
+    std::fs::write(&script, r##"#!/usr/sbin/python3
+import json,os,socket
+assert set(os.environ).issubset({'HOME','XDG_RUNTIME_DIR','VOLD_ASR_LAUNCH_DIR','LD_LIBRARY_PATH','LC_CTYPE'})
+root=os.environ['XDG_RUNTIME_DIR']; launch=os.environ['VOLD_ASR_LAUNCH_DIR']
+assert os.environ['LD_LIBRARY_PATH']==launch+'/loader/lib'
+assert os.getcwd()==launch+'/cwd'
+s=socket.socket(socket.AF_UNIX);p=root+'/vold/asr.sock';s.bind(p);os.chmod(p,0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0);q=json.loads(f.readline())
+f.write(json.dumps({'status':'ok','utterance_id':q['utterance_id'],'text':'fixture','latency_ms':1}).encode()+b'\n')
+f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &script,
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
+    let lease = store.create(80, &[1], Duration::from_secs(1)).unwrap();
+    let mut pipeline = StagePipeline::new(
+        worker,
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        runtime.join("vold/llm.sock"),
+    );
+    let result = pipeline
+        .dictate(
+            lease,
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        result,
+        StageOutcome::Delivered {
+            utterance_id: 80,
+            ..
+        }
+    ));
+    assert_eq!(pipeline.destination().completions, [(80, "fixture".into())]);
+    pipeline.terminate().unwrap();
+    pipeline.terminate().unwrap();
+    assert!(!runtime.join("vold/asr.sock").exists());
+    assert_eq!(
+        std::fs::read_dir(runtime.join("vold"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("asr-launch-"))
+            .count(),
+        0
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn managed_asr_rejects_existing_foreign_socket_without_removal() {
+    use std::{
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let socket = runtime.join("vold/asr.sock");
+    let _foreign = UnixListener::bind(&socket).unwrap();
+    assert!(ManagedAsr::spawn(
+        &root,
+        &runtime,
+        std::path::Path::new("/bin/sleep"),
+        Deadline(Instant::now() + Duration::from_secs(1))
+    )
+    .is_err());
+    assert!(socket.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn managed_asr_never_unlinks_replaced_socket() {
+    use std::{
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let script = root.join("fake-worker");
+    std::fs::write(&script, "#!/usr/sbin/python3\nimport os,socket\ns=socket.socket(socket.AF_UNIX);p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();c.recv(1)\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut worker = ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &script,
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
+    let socket = runtime.join("vold/asr.sock");
+    std::fs::rename(&socket, runtime.join("vold/original.sock")).unwrap();
+    let _foreign = UnixListener::bind(&socket).unwrap();
+    assert!(worker.terminate().is_err());
+    assert!(socket.exists());
+    drop(worker);
+    assert!(socket.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn managed_asr_rejects_unsafe_loader_path_before_exec() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime;unsafe");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let script = root.join("fake-worker");
+    let marker = root.join("executed");
+    std::fs::write(&script, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ManagedAsr::spawn(
+        &root,
+        &runtime,
+        &script,
+        Deadline(Instant::now() + Duration::from_secs(1))
+    )
+    .is_err());
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn managed_stage_timeout_can_reap_restart_and_deliver_next_utterance() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{transcription_timeout, Deadline, ManagedAsr},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    let script = root.join("worker");
+    let marker = root.join("first");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket,time
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0);q=json.loads(f.readline())
+marker={:?}
+if not os.path.exists(marker):
+ open(marker,'w').close();time.sleep(30)
+else:
+ f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'second','latency_ms':1}}).encode()+b'\n');f.readline()
+"##,
+        marker.to_str().unwrap()
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let spawn = || {
+        ManagedAsr::spawn(
+            &root,
+            &runtime,
+            &script,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+    };
+    let worker = spawn().unwrap();
+    let mut pipeline = StagePipeline::new(
+        worker,
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        runtime.join("vold/llm.sock"),
+    );
+    let a = store.create(101, &[1], Duration::from_secs(5)).unwrap();
+    let first_path = a.worker_path().to_owned();
+    let start = Instant::now();
+    let result = pipeline
+        .dictate(
+            a,
+            LlmAvailability::Unavailable,
+            Deadline(start + transcription_timeout(Duration::from_secs(5))),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(result, StageOutcome::AsrTimeout));
+    assert!(!first_path.exists());
+    assert!(start.elapsed() < Duration::from_millis(4300));
+    pipeline.restart_asr(spawn).unwrap();
+    let b = store.create(102, &[2], Duration::from_secs(1)).unwrap();
+    let result = pipeline
+        .dictate(
+            b,
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        result,
+        StageOutcome::Delivered {
+            utterance_id: 102,
+            ..
+        }
+    ));
+    assert_eq!(pipeline.destination().completions, [(102, "second".into())]);
+    pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

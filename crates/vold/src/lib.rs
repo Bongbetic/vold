@@ -62,9 +62,11 @@ pub mod capture {
 }
 pub mod supervision {
     mod asr;
+    mod asr_launch;
     mod breaker;
     mod launch;
     pub use asr::{AsrOutcome, AsrSession};
+    pub use asr_launch::ManagedAsr;
     pub use breaker::CrashWindow;
     pub use launch::valid_loader_path;
     use std::time::{Duration, Instant};
@@ -281,7 +283,7 @@ pub mod cleanup {
 }
 pub mod pipeline {
     mod stage;
-    pub use stage::{StageCancellation, StageOutcome, StagePipeline};
+    pub use stage::{StageAsr, StageCancellation, StageOutcome, StagePipeline};
     pub trait FinalDestination {
         type Error;
         fn deliver(&mut self, utterance_id: u64, text: String) -> Result<(), Self::Error>;

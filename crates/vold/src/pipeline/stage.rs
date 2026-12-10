@@ -4,7 +4,7 @@ use crate::{
         Cleanup, CleanupPipeline, CommandFailure, CommandRequest, Entry, LlmAvailability, Profile,
     },
     pipeline::FinalDestination,
-    supervision::{AsrOutcome, AsrSession, Deadline},
+    supervision::{AsrOutcome, AsrSession, Deadline, ManagedAsr},
 };
 use std::{
     io,
@@ -48,18 +48,57 @@ pub enum StageOutcome {
     CleanupFailed,
     CommandFailed(CommandFailure),
 }
+/// Worker owner used by the stage. Production keeps the managed launch tree;
+/// a session can be supplied by controlled local child fixtures.
+pub trait StageAsr {
+    fn transcribe(
+        &mut self,
+        lease: PcmLease,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrOutcome>;
+    fn terminate(&mut self) -> io::Result<()>;
+}
+impl StageAsr for AsrSession {
+    fn transcribe(
+        &mut self,
+        lease: PcmLease,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrOutcome> {
+        AsrSession::transcribe(self, lease, deadline, cancel)
+    }
+    fn terminate(&mut self) -> io::Result<()> {
+        AsrSession::terminate(self)
+    }
+}
+impl StageAsr for ManagedAsr {
+    fn transcribe(
+        &mut self,
+        lease: PcmLease,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrOutcome> {
+        self.session()
+            .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
+            .transcribe(lease, deadline, cancel)
+    }
+    fn terminate(&mut self) -> io::Result<()> {
+        ManagedAsr::terminate(self)
+    }
+}
 /// A persistent stage owner; the caller supplies the already authenticated ASR
 /// child and the current supervisor's LLM availability for each utterance.
-pub struct StagePipeline<D> {
-    asr: AsrSession,
+pub struct StagePipeline<D, A> {
+    asr: A,
     destination: D,
     profile: Profile,
     entries: Vec<Entry>,
     llm_socket: PathBuf,
 }
-impl<D: FinalDestination> StagePipeline<D> {
+impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn new(
-        asr: AsrSession,
+        asr: A,
         destination: D,
         profile: Profile,
         entries: Vec<Entry>,
@@ -78,6 +117,12 @@ impl<D: FinalDestination> StagePipeline<D> {
     }
     pub fn terminate(&mut self) -> io::Result<()> {
         self.asr.terminate()
+    }
+    /// Retire the old worker before invoking the replacement factory.
+    pub fn restart_asr(&mut self, spawn: impl FnOnce() -> io::Result<A>) -> io::Result<()> {
+        self.asr.terminate()?;
+        self.asr = spawn()?;
+        Ok(())
     }
     pub fn dictate(
         &mut self,

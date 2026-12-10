@@ -129,11 +129,12 @@ pub enum AsrOutcome {
 pub struct AsrSession {
     child: Option<Child>,
     stream: UnixStream,
+    socket_identity: Option<(u64, u64)>,
 }
 impl AsrSession {
     /// Bind the socket to the exact managed child, and reap on failed startup.
     pub fn connect(mut child: Child, path: &Path, deadline: Deadline) -> io::Result<Self> {
-        let result = (|| -> io::Result<UnixStream> {
+        let result = (|| -> io::Result<(UnixStream, (u64, u64))> {
             if !path.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -201,7 +202,7 @@ impl AsrSession {
                         if child.try_wait()?.is_some() {
                             return Err(io::Error::other("worker exited"));
                         }
-                        return Ok(socket);
+                        return Ok((socket, (after.dev(), after.ino())));
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         std::thread::sleep(Duration::from_millis(5))
@@ -211,7 +212,11 @@ impl AsrSession {
             }
         })();
         match result {
-            Ok(stream) => Ok(Self::new(child, stream)),
+            Ok((stream, identity)) => Ok(Self {
+                child: Some(child),
+                stream,
+                socket_identity: Some(identity),
+            }),
             Err(error) => {
                 if child.try_wait().ok().flatten().is_none() {
                     let _ = child.kill();
@@ -225,7 +230,11 @@ impl AsrSession {
         Self {
             child: Some(child),
             stream,
+            socket_identity: None,
         }
+    }
+    pub(crate) fn socket_identity(&self) -> Option<(u64, u64)> {
+        self.socket_identity
     }
     pub fn terminate(&mut self) -> io::Result<()> {
         if let Some(child) = self.child.as_mut() {
