@@ -2660,3 +2660,436 @@ fn review_ready_and_command_reject_attached_markers_and_convert_newlines() {
         }
     }
 }
+
+struct StageBudgetAsr(String);
+impl vold::pipeline::StageAsr for StageBudgetAsr {
+    fn exited(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn warmup(&mut self, _: Deadline, _: u64) -> std::io::Result<vold::supervision::AsrControl> {
+        Ok(vold::supervision::AsrControl::Ready)
+    }
+    fn unload(&mut self, _: Deadline) -> std::io::Result<vold::supervision::AsrControl> {
+        Ok(vold::supervision::AsrControl::Ready)
+    }
+    fn transcribe(
+        &mut self,
+        mut lease: vold::capture::PcmLease,
+        _: Deadline,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<vold::supervision::AsrOutcome> {
+        let utterance_id = lease.utterance_id();
+        lease.cleanup()?;
+        Ok(vold::supervision::AsrOutcome::Text {
+            utterance_id,
+            text: self.0.clone(),
+        })
+    }
+    fn terminate(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn stage_budget_fixture(
+    delay: Duration,
+) -> (
+    SocketFixture,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::{
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            let response = if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == true {
+                    3
+                } else {
+                    body["content"].as_str().unwrap().split_whitespace().count()
+                };
+                serde_json::json!({"tokens": vec![1; count]}).to_string()
+            } else if path.starts_with("POST /apply-template ") {
+                serde_json::json!({"prompt":"rendered"}).to_string()
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                let content = body["messages"][1]["content"].as_str().unwrap();
+                std::thread::sleep(delay);
+                serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string()
+            } else {
+                panic!("unexpected fixture endpoint");
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            );
+        }
+    });
+    (fixture, stop, server)
+}
+
+#[test]
+fn stage_budget_command_accepts_response_between_six_and_eight_seconds() {
+    use std::sync::atomic::Ordering;
+    use vold::{
+        capture::PcmStore,
+        cleanup::LlmAvailability,
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+    };
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(6800));
+    let store = PcmStore::open(&fixture.dir).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(301, &[1], Duration::from_secs(2)).unwrap();
+    let mut stage = StagePipeline::new(
+        StageBudgetAsr("draft a report".into()),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        fixture.path.clone(),
+    );
+    let started = Instant::now();
+    let outcome = stage
+        .command(
+            lease,
+            None,
+            LlmAvailability::Ready,
+            Deadline(started + Duration::from_secs(3)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::Delivered {
+            utterance_id: 301,
+            ..
+        }
+    ));
+    assert!(started.elapsed() >= Duration::from_secs(6));
+    assert_eq!(stage.destination().completions.len(), 1);
+    drop(store);
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
+
+#[test]
+fn stage_budget_long_two_chunks_can_exceed_six_seconds_in_total() {
+    use std::sync::atomic::Ordering;
+    use vold::{
+        capture::PcmStore,
+        cleanup::LlmAvailability,
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+    };
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(3300));
+    let store = PcmStore::open(&fixture.dir).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(302, &[1], Duration::from_secs(20)).unwrap();
+    let mut stage = StagePipeline::new(
+        StageBudgetAsr(vec!["word"; 301].join(" ")),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        fixture.path.clone(),
+    );
+    let started = Instant::now();
+    let outcome = stage
+        .dictate(
+            lease,
+            LlmAvailability::Ready,
+            Deadline(started + Duration::from_secs(3)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::Delivered {
+            utterance_id: 302,
+            fallback_reason: None
+        }
+    ));
+    assert_eq!(
+        (stage.timing().total_chunks, stage.timing().fallback_chunks),
+        (2, 0)
+    );
+    assert!(started.elapsed() >= Duration::from_secs(6));
+    drop(store);
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
+
+#[test]
+fn stage_budget_command_rejects_response_after_eight_seconds() {
+    use std::sync::atomic::Ordering;
+    use vold::{
+        capture::PcmStore,
+        cleanup::{CommandFailure, LlmAvailability},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+    };
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(8200));
+    let store = PcmStore::open(&fixture.dir).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(303, &[1], Duration::from_secs(2)).unwrap();
+    let mut stage = StagePipeline::new(
+        StageBudgetAsr("draft a report".into()),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        fixture.path.clone(),
+    );
+    let started = Instant::now();
+    let outcome = stage
+        .command(
+            lease,
+            None,
+            LlmAvailability::Ready,
+            Deadline(started + Duration::from_secs(3)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::CommandFailed(CommandFailure::Timeout)
+    ));
+    assert!(elapsed >= Duration::from_millis(7900) && elapsed < Duration::from_millis(8200));
+    assert!(stage.destination().completions.is_empty());
+    drop(store);
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
+
+#[test]
+fn explicit_shorter_cleanup_caller_deadline_is_preserved() {
+    use std::sync::atomic::Ordering;
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(400));
+    let mut cleanup = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let started = Instant::now();
+    let result = cleanup
+        .run_command(
+            CommandRequest::Draft {
+                utterance_id: 304,
+                instruction: "draft a report",
+            },
+            Deadline(started + Duration::from_millis(150)),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert_eq!(result, Err(CommandFailure::Timeout));
+    assert!(elapsed < Duration::from_millis(350));
+}
+
+#[test]
+fn explicit_shorter_caller_deadline_caps_long_chunked_cleanup() {
+    use std::sync::atomic::Ordering;
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(400));
+    let mut cleanup = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(20),
+    );
+    let started = Instant::now();
+    let input = vec!["word"; 301].join(" ");
+    let result = cleanup
+        .clean_dictation(305, &input, Deadline(started + Duration::from_millis(600)))
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert_eq!(result.total_chunks(), 2);
+    assert!(result.fallback_chunks() >= 1);
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(vold_contract::FallbackReason::Timeout)
+    );
+    assert_eq!(result.text(), input);
+    assert!(elapsed < Duration::from_millis(780));
+}
+
+#[test]
+fn stage_budget_single_long_chunk_still_expires_at_six_seconds() {
+    use std::sync::atomic::Ordering;
+    use vold::{
+        capture::PcmStore,
+        cleanup::LlmAvailability,
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+    };
+    let (fixture, stop, server) = stage_budget_fixture(Duration::from_millis(6200));
+    let store = PcmStore::open(&fixture.dir).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(306, &[1], Duration::from_secs(20)).unwrap();
+    let mut stage = StagePipeline::new(
+        StageBudgetAsr(vec!["word"; 300].join(" ")),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        fixture.path.clone(),
+    );
+    let started = Instant::now();
+    let outcome = stage
+        .dictate(
+            lease,
+            LlmAvailability::Ready,
+            Deadline(started + Duration::from_secs(3)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::Delivered {
+            utterance_id: 306,
+            fallback_reason: Some(vold_contract::FallbackReason::Timeout)
+        }
+    ));
+    assert_eq!(
+        (stage.timing().total_chunks, stage.timing().fallback_chunks),
+        (1, 1)
+    );
+    assert!(elapsed >= Duration::from_millis(5900) && elapsed < Duration::from_millis(6200));
+    drop(store);
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
+
+#[test]
+fn stage_planning_tokenizer_timeout_falls_back_once_without_completion_requests() {
+    use std::{
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::LlmAvailability,
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+    };
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let completions = Arc::new(AtomicUsize::new(0));
+    let observed = completions.clone();
+    let server = std::thread::spawn(move || {
+        let mut token_calls = 0;
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            };
+            let (path, _) = read_http_request(&mut stream);
+            let body = if path.starts_with("POST /tokenize ") {
+                token_calls += 1;
+                if token_calls == 2 {
+                    std::thread::sleep(Duration::from_millis(6200));
+                }
+                if token_calls == 1 {
+                    serde_json::json!({"tokens": vec![1; 301]}).to_string()
+                } else {
+                    serde_json::json!({"tokens": [1]}).to_string()
+                }
+            } else if path.starts_with("POST /apply-template ") {
+                serde_json::json!({"prompt":"rendered"}).to_string()
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                observed.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!({"choices":[{"message":{"content":"UNSAFE OUTPUT"},"finish_reason":"stop"}]}).to_string()
+            } else {
+                panic!("unexpected fixture endpoint");
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+    });
+    let store = PcmStore::open(&fixture.dir).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(307, &[1], Duration::from_secs(20)).unwrap();
+    let mut stage = StagePipeline::new(
+        StageBudgetAsr("um, alpha. beta. gamma.".into()),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        fixture.path.clone(),
+    );
+    let outcome = stage
+        .dictate(
+            lease,
+            LlmAvailability::Ready,
+            Deadline(Instant::now() + Duration::from_secs(3)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(matches!(
+        outcome,
+        StageOutcome::Delivered {
+            utterance_id: 307,
+            fallback_reason: Some(vold_contract::FallbackReason::Timeout)
+        }
+    ));
+    let mut cleaner = RuleCleaner::new(Profile::Prompt, vec![]);
+    let expected = cleaner
+        .clean_dictation(
+            307,
+            "um, alpha. beta. gamma.",
+            Deadline(Instant::now() + Duration::from_secs(1)),
+        )
+        .unwrap()
+        .text();
+    assert_eq!(expected, "alpha. beta. gamma.");
+    assert_eq!(stage.destination().completions, [(307, expected)]);
+    assert_eq!(
+        (stage.timing().total_chunks, stage.timing().fallback_chunks),
+        (1, 1)
+    );
+    assert_eq!(completions.load(Ordering::SeqCst), 0);
+    drop(store);
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
