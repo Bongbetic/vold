@@ -1,0 +1,2030 @@
+{
+  "schema": 1,
+  "source": "synthetic-public-flite",
+  "voice": "slt",
+  "sample_rate": 16000,
+  "channels": 1,
+  "format": "s16le",
+  "tools_sha256": {
+    "flite": "86a8719aa9b3648f206a18be2904f270796b5813ba993eaa7407720a67243aca",
+    "ffmpeg": "657298b7a3ea9e6340857d40f53e88dc2764fa268b9a73e32e85fb72687235a4"
+  },
+  "voice_sha256": {
+    "/usr/lib/libflite_cmu_us_slt.so.1": "3006a775623120d317a16ab74cc85a71572f3042308cc89ce4184d132fdf5f3d",
+    "/usr/lib/libflite_usenglish.so.1": "1b6438ca6f925f1c72edce0e8a0a8c0700583787d549f21d5879e3d140164102",
+    "/usr/lib/libflite_cmulex.so.1": "27db069f4815b421b855567806f1a0273849996cc140cb0d56ec11bbb5beb5a3",
+    "/usr/lib/libflite.so.1": "c6c2798c0e9717117e2e7a443d18a1909b159ee339c8ecbaacebdbbb66c4bb81"
+  },
+  "clips": [
+    {
+      "id": "g001",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not read the server",
+      "asr_reference": "do not read the server",
+      "oracle": "Do not read the server.",
+      "required": [
+        "not",
+        "read",
+        "server"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "7e6568285cc2635da0b79f216ab97cfd8b1c3b737299129cf7d70ff8050967c5",
+      "pcm_bytes": 50720
+    },
+    {
+      "id": "g002",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not write the backup",
+      "asr_reference": "do not write the backup",
+      "oracle": "Do not write the backup.",
+      "required": [
+        "not",
+        "write",
+        "backup"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "6e3f3414337ac9cf357c59a2092563ab10a8c1c634baa0854e85b2395c685574",
+      "pcm_bytes": 54880
+    },
+    {
+      "id": "g003",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not delete the meeting",
+      "asr_reference": "do not delete the meeting",
+      "oracle": "Do not delete the meeting.",
+      "required": [
+        "not",
+        "delete",
+        "meeting"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "5da8312fdcd6ab1f97c84a1b4572d7d909c2f453af83b9c00f2901145c07df69",
+      "pcm_bytes": 54400
+    },
+    {
+      "id": "g004",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not restart the package",
+      "asr_reference": "do not restart the package",
+      "oracle": "Do not restart the package.",
+      "required": [
+        "not",
+        "restart",
+        "package"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "4288ec2d3bc3e60f8fc93fc8a9dfd452e154b8dc35409273c6e6b0da87766804",
+      "pcm_bytes": 61600
+    },
+    {
+      "id": "g005",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not inspect the report",
+      "asr_reference": "do not inspect the report",
+      "oracle": "Do not inspect the report.",
+      "required": [
+        "not",
+        "inspect",
+        "report"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "eed823dab8a3d740ac06053d986ca0a23181530f1bab24f94f67b280a6d4f880",
+      "pcm_bytes": 64000
+    },
+    {
+      "id": "g006",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not archive the database",
+      "asr_reference": "do not archive the database",
+      "oracle": "Do not archive the database.",
+      "required": [
+        "not",
+        "archive",
+        "database"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "79d12972a93fb363da63b36321f6a27f0b2915cb2567190660ffb325bbafc220",
+      "pcm_bytes": 66240
+    },
+    {
+      "id": "g007",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not update the project",
+      "asr_reference": "do not update the project",
+      "oracle": "Do not update the project.",
+      "required": [
+        "not",
+        "update",
+        "project"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "701bfcab7865e717a65bfdf2ad395438936ff63bdd8c2a64de7a3fe8eb102ab3",
+      "pcm_bytes": 60960
+    },
+    {
+      "id": "g008",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not publish the invoice",
+      "asr_reference": "do not publish the invoice",
+      "oracle": "Do not publish the invoice.",
+      "required": [
+        "not",
+        "publish",
+        "invoice"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "11c91236d8043fbcbbc1e24925a8f282916445222b57ceb1cc0e18b613ad91be",
+      "pcm_bytes": 60640
+    },
+    {
+      "id": "g009",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not remove the window",
+      "asr_reference": "do not remove the window",
+      "oracle": "Do not remove the window.",
+      "required": [
+        "not",
+        "remove",
+        "window"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "7d4d85d522b7f74358daf9c9aa759567cf060c8cef6790dd394c597a8b62b789",
+      "pcm_bytes": 60160
+    },
+    {
+      "id": "g010",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not review the process",
+      "asr_reference": "do not review the process",
+      "oracle": "Do not review the process.",
+      "required": [
+        "not",
+        "review",
+        "process"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3dfb62b793a4ddd0abc2e69f0f1b76b59da22eab22f6aa91897fc6ca4ded1ba7",
+      "pcm_bytes": 59840
+    },
+    {
+      "id": "g011",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not rebuild the message",
+      "asr_reference": "do not rebuild the message",
+      "oracle": "Do not rebuild the message.",
+      "required": [
+        "not",
+        "rebuild",
+        "message"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c169c03154ea72fbe0bb781b04e2abd39bcd0fbabb3366172475edadae3c2f7b",
+      "pcm_bytes": 60800
+    },
+    {
+      "id": "g012",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not install the client",
+      "asr_reference": "do not install the client",
+      "oracle": "Do not install the client.",
+      "required": [
+        "not",
+        "install",
+        "client"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "849b3f447ac36a44a787b5886dcac568fd32a7571c944c6d9a109a764fd054f8",
+      "pcm_bytes": 55360
+    },
+    {
+      "id": "g013",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not export the release",
+      "asr_reference": "do not export the release",
+      "oracle": "Do not export the release.",
+      "required": [
+        "not",
+        "export",
+        "release"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "7f3f6f83ed9981444e641d4fb984093fd7d3acdba72ec4aaccc0c9c1061a07d5",
+      "pcm_bytes": 60480
+    },
+    {
+      "id": "g014",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not restore the network",
+      "asr_reference": "do not restore the network",
+      "oracle": "Do not restore the network.",
+      "required": [
+        "not",
+        "restore",
+        "network"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "bc850e9b4c4dc4757d7d796eeae197366ea66e2f52379f338cb5e07f86875f51",
+      "pcm_bytes": 51520
+    },
+    {
+      "id": "g015",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not create the service",
+      "asr_reference": "do not create the service",
+      "oracle": "Do not create the service.",
+      "required": [
+        "not",
+        "create",
+        "service"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "2503205b0f58491a0993f739b442e66723f37bec69d5d91400c9d497a345d226",
+      "pcm_bytes": 53440
+    },
+    {
+      "id": "g016",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not copy the ticket",
+      "asr_reference": "do not copy the ticket",
+      "oracle": "Do not copy the ticket.",
+      "required": [
+        "not",
+        "copy",
+        "ticket"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "f6a7934a3d99dd5c836dc8153936b68491665b4ce464935712bc76b9252debdd",
+      "pcm_bytes": 50560
+    },
+    {
+      "id": "g017",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not rename the account",
+      "asr_reference": "do not rename the account",
+      "oracle": "Do not rename the account.",
+      "required": [
+        "not",
+        "rename",
+        "account"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "37a26ea62dfd971b05038ad2146e5a2eb35e808c2511911f9b02406d1d9b87b8",
+      "pcm_bytes": 61120
+    },
+    {
+      "id": "g018",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not check the folder",
+      "asr_reference": "do not check the folder",
+      "oracle": "Do not check the folder.",
+      "required": [
+        "not",
+        "check",
+        "folder"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "b0f63e50ae5ee045755b845bab839f0fbf1d5c632d39749da909f4b65f0b0758",
+      "pcm_bytes": 51840
+    },
+    {
+      "id": "g019",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not move the document",
+      "asr_reference": "do not move the document",
+      "oracle": "Do not move the document.",
+      "required": [
+        "not",
+        "move",
+        "document"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "ceecfc08cd28a1b853eb9d86a70665c68288a4790243e092db5a677111e9ea2a",
+      "pcm_bytes": 60000
+    },
+    {
+      "id": "g020",
+      "category": "negation",
+      "profile": "default",
+      "spoken": "do not open the system",
+      "asr_reference": "do not open the system",
+      "oracle": "Do not open the system.",
+      "required": [
+        "not",
+        "open",
+        "system"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c31af7a1f9f7553af37bf612adbf564001bd7b0cbf02cbd4bba101029cd12f30",
+      "pcm_bytes": 57440
+    },
+    {
+      "id": "g021",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order one apples",
+      "asr_reference": "please order one apples",
+      "oracle": "Please order one apples.",
+      "required": [
+        "one",
+        "apples"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "5492b54e197fdae9fbad0fc821f62291f38a6caa8018879272e51e11afba2d17",
+      "pcm_bytes": 63680
+    },
+    {
+      "id": "g022",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order two oranges",
+      "asr_reference": "please order two oranges",
+      "oracle": "Please order two oranges.",
+      "required": [
+        "two",
+        "oranges"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "a3a272ed4d1ca056117f956f0ceffb26d3c7a56358208256cbe3b3a3a86b1381",
+      "pcm_bytes": 66080
+    },
+    {
+      "id": "g023",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order three pears",
+      "asr_reference": "please order three pears",
+      "oracle": "Please order three pears.",
+      "required": [
+        "three",
+        "pears"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "ce3d90c7a1c70de21ee0ebdb7e6742a24c0130c0d01df25cae0b93c8d37ab47d",
+      "pcm_bytes": 65120
+    },
+    {
+      "id": "g024",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order four peaches",
+      "asr_reference": "please order four peaches",
+      "oracle": "Please order four peaches.",
+      "required": [
+        "four",
+        "peaches"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "479c2c0c94fae1dc16a5b421064bda9e41f8ba079489f32f12eeeb239edcf9f4",
+      "pcm_bytes": 61120
+    },
+    {
+      "id": "g025",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order five plums",
+      "asr_reference": "please order five plums",
+      "oracle": "Please order five plums.",
+      "required": [
+        "five",
+        "plums"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "11e557370545cef5926f4689a6ffd92759de9437cab928e08edffd778edb2a3d",
+      "pcm_bytes": 58720
+    },
+    {
+      "id": "g026",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order six grapes",
+      "asr_reference": "please order six grapes",
+      "oracle": "Please order six grapes.",
+      "required": [
+        "six",
+        "grapes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "ab875242eac4e82f080a7c2b120a1dbef98480fe906baac726aeedde7bcff5cb",
+      "pcm_bytes": 55200
+    },
+    {
+      "id": "g027",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order seven lemons",
+      "asr_reference": "please order seven lemons",
+      "oracle": "Please order seven lemons.",
+      "required": [
+        "seven",
+        "lemons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "d3978c94c982591a0c969891e49c33f7ced479219ceeae48f2c04e33aa010fa7",
+      "pcm_bytes": 63520
+    },
+    {
+      "id": "g028",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order eight limes",
+      "asr_reference": "please order eight limes",
+      "oracle": "Please order eight limes.",
+      "required": [
+        "eight",
+        "limes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "43be68b114714a366e44c279c13382ac0ceb53c3cbba1d9ea8c3bd2c406d59e6",
+      "pcm_bytes": 63040
+    },
+    {
+      "id": "g029",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order nine melons",
+      "asr_reference": "please order nine melons",
+      "oracle": "Please order nine melons.",
+      "required": [
+        "nine",
+        "melons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "9f32bb19cfd55d6455a406e104884e1c47d143098edd2bda9e8ee14b908a1444",
+      "pcm_bytes": 62240
+    },
+    {
+      "id": "g030",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order ten berries",
+      "asr_reference": "please order ten berries",
+      "oracle": "Please order ten berries.",
+      "required": [
+        "ten",
+        "berries"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c197f94b3fea680e4a9af442bd1f628ab1d715602c612e7fa3738d3a4712197d",
+      "pcm_bytes": 58240
+    },
+    {
+      "id": "g031",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order eleven carrots",
+      "asr_reference": "please order eleven carrots",
+      "oracle": "Please order eleven carrots.",
+      "required": [
+        "eleven",
+        "carrots"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "df97b484293c2de46c3a60d1c650f2a0ee8a733ba759ce9d79185c1c2715a1e8",
+      "pcm_bytes": 64640
+    },
+    {
+      "id": "g032",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order twelve onions",
+      "asr_reference": "please order twelve onions",
+      "oracle": "Please order twelve onions.",
+      "required": [
+        "twelve",
+        "onions"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "bb978e8cc48b06368b9e32de9708aec28aed183174a00c2bff9df5c6a7169d6a",
+      "pcm_bytes": 61920
+    },
+    {
+      "id": "g033",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order thirteen potatoes",
+      "asr_reference": "please order thirteen potatoes",
+      "oracle": "Please order thirteen potatoes.",
+      "required": [
+        "thirteen",
+        "potatoes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "21a701b7a026a57754f105349487432be45d33cf560baa7ce3c0ef271848f51a",
+      "pcm_bytes": 69120
+    },
+    {
+      "id": "g034",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order fourteen tomatoes",
+      "asr_reference": "please order fourteen tomatoes",
+      "oracle": "Please order fourteen tomatoes.",
+      "required": [
+        "fourteen",
+        "tomatoes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "aee9e499cbde6a27e90dd40ba231fa5f97c038208da73d9628ca96b627b24285",
+      "pcm_bytes": 73920
+    },
+    {
+      "id": "g035",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order fifteen beans",
+      "asr_reference": "please order fifteen beans",
+      "oracle": "Please order fifteen beans.",
+      "required": [
+        "fifteen",
+        "beans"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "9137741a77d3a6045d0e69c0a912b0e0b032b25511d2a0cccf6fa56700032482",
+      "pcm_bytes": 65600
+    },
+    {
+      "id": "g036",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order sixteen peas",
+      "asr_reference": "please order sixteen peas",
+      "oracle": "Please order sixteen peas.",
+      "required": [
+        "sixteen",
+        "peas"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "5604cb8877330fb1940b239aa9962882a50985907b25e44d32031172aa6d38ef",
+      "pcm_bytes": 66240
+    },
+    {
+      "id": "g037",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order seventeen peppers",
+      "asr_reference": "please order seventeen peppers",
+      "oracle": "Please order seventeen peppers.",
+      "required": [
+        "seventeen",
+        "peppers"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "19d41c8d183f8931956666f4c556150daa4efc3058a388442bb42782760eb469",
+      "pcm_bytes": 78080
+    },
+    {
+      "id": "g038",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order eighteen mushrooms",
+      "asr_reference": "please order eighteen mushrooms",
+      "oracle": "Please order eighteen mushrooms.",
+      "required": [
+        "eighteen",
+        "mushrooms"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c7b2fc4d86226249524011e9d9f3b616af14e30099a8321283d3d18ec2b024b2",
+      "pcm_bytes": 68320
+    },
+    {
+      "id": "g039",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order nineteen cabbages",
+      "asr_reference": "please order nineteen cabbages",
+      "oracle": "Please order nineteen cabbages.",
+      "required": [
+        "nineteen",
+        "cabbages"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "0deed1884f7ef991e7b2687ce6972b8f019991903f52f4e6e6af6234a9c0de3b",
+      "pcm_bytes": 80160
+    },
+    {
+      "id": "g040",
+      "category": "number",
+      "profile": "default",
+      "spoken": "please order twenty turnips",
+      "asr_reference": "please order twenty turnips",
+      "oracle": "Please order twenty turnips.",
+      "required": [
+        "twenty",
+        "turnips"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "34d4b92e3c4a618b4f2b212a807a1be68c0cc79f00a297496ff7f3e6caba2b67",
+      "pcm_bytes": 64320
+    },
+    {
+      "id": "g041",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run server with --force",
+      "asr_reference": "run server with --force",
+      "oracle": "Run server with --force.",
+      "required": [
+        "server",
+        "--force"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "77d8bf72081c94225f5f4d8aaa8c4d64fc6797943e5ef663e00c15f56994eba3",
+      "pcm_bytes": 46240
+    },
+    {
+      "id": "g042",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run backup with --verbose",
+      "asr_reference": "run backup with --verbose",
+      "oracle": "Run backup with --verbose.",
+      "required": [
+        "backup",
+        "--verbose"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "029fa648a069dec2e6a31400d3a5a2b059563235fb2e18496111f4fb933f344a",
+      "pcm_bytes": 58080
+    },
+    {
+      "id": "g043",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run meeting with --quiet",
+      "asr_reference": "run meeting with --quiet",
+      "oracle": "Run meeting with --quiet.",
+      "required": [
+        "meeting",
+        "--quiet"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "cbde16a38f787240dcd918230715609ae6cb0e6dd7ed0edd2d39a87a5ea1273e",
+      "pcm_bytes": 51040
+    },
+    {
+      "id": "g044",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run package with --dry-run",
+      "asr_reference": "run package with --dry-run",
+      "oracle": "Run package with --dry-run.",
+      "required": [
+        "package",
+        "--dry-run"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "088d4f8031c8e3698ff08bbc42bff852041414c5449f0d7441583e1f241c8ac0",
+      "pcm_bytes": 55360
+    },
+    {
+      "id": "g045",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run report with --no-cache",
+      "asr_reference": "run report with --no-cache",
+      "oracle": "Run report with --no-cache.",
+      "required": [
+        "report",
+        "--no-cache"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "18fe6d6528fd0fa9efa3f3d78114141ce95d694798ac9ec3faee83f68dac199c",
+      "pcm_bytes": 65280
+    },
+    {
+      "id": "g046",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run database with --offline",
+      "asr_reference": "run database with --offline",
+      "oracle": "Run database with --offline.",
+      "required": [
+        "database",
+        "--offline"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "0900481d51c86f5ee503b43e54ab6b126ac8315fdcb976fe1ab9806bdc227b1c",
+      "pcm_bytes": 69280
+    },
+    {
+      "id": "g047",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run project with --locked",
+      "asr_reference": "run project with --locked",
+      "oracle": "Run project with --locked.",
+      "required": [
+        "project",
+        "--locked"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c639ce8cea7f1b18689d623ee4a8a9b8ec920c840db13c319df0f142ac672430",
+      "pcm_bytes": 53920
+    },
+    {
+      "id": "g048",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run invoice with --release",
+      "asr_reference": "run invoice with --release",
+      "oracle": "Run invoice with --release.",
+      "required": [
+        "invoice",
+        "--release"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "763e8b566150ce231fb7f8b9bceeea1a36cc3500a86687f85c28d15db27866ce",
+      "pcm_bytes": 57280
+    },
+    {
+      "id": "g049",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run window with --all-targets",
+      "asr_reference": "run window with --all-targets",
+      "oracle": "Run window with --all-targets.",
+      "required": [
+        "window",
+        "--all-targets"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "fb5ece3107cb31b0bd1600696d04380ab0b383d0b0043ead91ff8aeb281b8610",
+      "pcm_bytes": 58240
+    },
+    {
+      "id": "g050",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run process with --test-threads",
+      "asr_reference": "run process with --test-threads",
+      "oracle": "Run process with --test-threads.",
+      "required": [
+        "process",
+        "--test-threads"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "af0fc49523629f89aa0f64ce37aee6a6ec0b0c368e7f26019026248578e136b2",
+      "pcm_bytes": 67520
+    },
+    {
+      "id": "g051",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run message with --no-default-features",
+      "asr_reference": "run message with --no-default-features",
+      "oracle": "Run message with --no-default-features.",
+      "required": [
+        "message",
+        "--no-default-features"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "bb07f1078a00bceee160a5f841d1de4198a0ca1fbd666e31f960f658f1bce0e1",
+      "pcm_bytes": 85280
+    },
+    {
+      "id": "g052",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run client with --workspace",
+      "asr_reference": "run client with --workspace",
+      "oracle": "Run client with --workspace.",
+      "required": [
+        "client",
+        "--workspace"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "25cb44c66977a6ab1be6bd8da4f324a44cfbf9458e69926e35bf803ccdd3efae",
+      "pcm_bytes": 68640
+    },
+    {
+      "id": "g053",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run release with --recursive",
+      "asr_reference": "run release with --recursive",
+      "oracle": "Run release with --recursive.",
+      "required": [
+        "release",
+        "--recursive"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "f51f9258a80f98bcfc0cfbf3b94c352655b404ad85b3d29ad1752c8c43268d64",
+      "pcm_bytes": 68640
+    },
+    {
+      "id": "g054",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run network with --ignore-errors",
+      "asr_reference": "run network with --ignore-errors",
+      "oracle": "Run network with --ignore-errors.",
+      "required": [
+        "network",
+        "--ignore-errors"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "e9bb19c1f7855900ea57aae52a5478c556e260d6597e42e83b5bd8ce0e8c1120",
+      "pcm_bytes": 62880
+    },
+    {
+      "id": "g055",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run service with --no-color",
+      "asr_reference": "run service with --no-color",
+      "oracle": "Run service with --no-color.",
+      "required": [
+        "service",
+        "--no-color"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3a4d0b9d33840e21245fa98c7865322689df4e4125cc77df7c9c0f49bfd6d02b",
+      "pcm_bytes": 65120
+    },
+    {
+      "id": "g056",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run ticket with --no-progress",
+      "asr_reference": "run ticket with --no-progress",
+      "oracle": "Run ticket with --no-progress.",
+      "required": [
+        "ticket",
+        "--no-progress"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "996d26869931ec0add622e7c9c4bde100b49b79ec6c9a3973a16c28f0eb11534",
+      "pcm_bytes": 64480
+    },
+    {
+      "id": "g057",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run account with --read-only",
+      "asr_reference": "run account with --read-only",
+      "oracle": "Run account with --read-only.",
+      "required": [
+        "account",
+        "--read-only"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "7223e0774cd7864b9d9adeeb4e1b43b24b6e283482cc273fdde376454234578a",
+      "pcm_bytes": 58880
+    },
+    {
+      "id": "g058",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run folder with --skip-checks",
+      "asr_reference": "run folder with --skip-checks",
+      "oracle": "Run folder with --skip-checks.",
+      "required": [
+        "folder",
+        "--skip-checks"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "f876c413ce69fdd8fc231291a5f7442168fd59828f9059a57a6fa8f6b5319315",
+      "pcm_bytes": 61760
+    },
+    {
+      "id": "g059",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run document with --strict-mode",
+      "asr_reference": "run document with --strict-mode",
+      "oracle": "Run document with --strict-mode.",
+      "required": [
+        "document",
+        "--strict-mode"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "89e7e6442fdfd302539cfe15b004a14b0c9d1f632df23728724cc537f6f31862",
+      "pcm_bytes": 66560
+    },
+    {
+      "id": "g060",
+      "category": "identifier",
+      "profile": "default",
+      "spoken": "run system with --version",
+      "asr_reference": "run system with --version",
+      "oracle": "Run system with --version.",
+      "required": [
+        "system",
+        "--version"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "cfce9e1c4af83616174170e79ea6db37bf80aed8c359170ac796291601ad5b0f",
+      "pcm_bytes": 52640
+    },
+    {
+      "id": "g061",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like apples in the garden",
+      "asr_reference": "i like apples in the garden",
+      "oracle": "I like apples in the garden.",
+      "required": [
+        "like",
+        "apples"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "8398ec2f7829158d10b42a381d51cf9e077d0acd2fbb663a9e50865e5b13cc4a",
+      "pcm_bytes": 62560
+    },
+    {
+      "id": "g062",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like oranges in the garden",
+      "asr_reference": "i like oranges in the garden",
+      "oracle": "I like oranges in the garden.",
+      "required": [
+        "like",
+        "oranges"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "5afe730089bb08e0b8c3711a5f1ee04971aa524002143642892022e3ddfbe5b1",
+      "pcm_bytes": 64800
+    },
+    {
+      "id": "g063",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like pears in the garden",
+      "asr_reference": "i like pears in the garden",
+      "oracle": "I like pears in the garden.",
+      "required": [
+        "like",
+        "pears"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "42a0aacc15bdbdc4b286dc88334af36f20381a5988cd31eefdc25befc051db68",
+      "pcm_bytes": 59520
+    },
+    {
+      "id": "g064",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like peaches in the garden",
+      "asr_reference": "i like peaches in the garden",
+      "oracle": "I like peaches in the garden.",
+      "required": [
+        "like",
+        "peaches"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "b99db140d2f3c34728c39d9c53e0f4a4d2967486f2592993a52c13470d0e8bc7",
+      "pcm_bytes": 59840
+    },
+    {
+      "id": "g065",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like plums in the garden",
+      "asr_reference": "i like plums in the garden",
+      "oracle": "I like plums in the garden.",
+      "required": [
+        "like",
+        "plums"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "1d28da24313b061eaa7e6153b82e48e5f79dad5d0bbe871415c699e394891d5f",
+      "pcm_bytes": 58880
+    },
+    {
+      "id": "g066",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like grapes in the garden",
+      "asr_reference": "i like grapes in the garden",
+      "oracle": "I like grapes in the garden.",
+      "required": [
+        "like",
+        "grapes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "710f7b341a9d91fdb7cfb09e75cac917edbc525b1749b47edffdd3efa7665d27",
+      "pcm_bytes": 62560
+    },
+    {
+      "id": "g067",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like lemons in the garden",
+      "asr_reference": "i like lemons in the garden",
+      "oracle": "I like lemons in the garden.",
+      "required": [
+        "like",
+        "lemons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "4c5cfdae461c19fe800df5f30f08bad757b00360a2710237851dfecca5941e13",
+      "pcm_bytes": 58240
+    },
+    {
+      "id": "g068",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like limes in the garden",
+      "asr_reference": "i like limes in the garden",
+      "oracle": "I like limes in the garden.",
+      "required": [
+        "like",
+        "limes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "9df9cd079b908c9184949511b596a12de8d4ad3f4ee5b4f87e4b56d6c8285206",
+      "pcm_bytes": 66560
+    },
+    {
+      "id": "g069",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like melons in the garden",
+      "asr_reference": "i like melons in the garden",
+      "oracle": "I like melons in the garden.",
+      "required": [
+        "like",
+        "melons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "96eebb08cac4f2a18a0d72fa44cba82ded0b85b616175f3dfd1f988255b49c00",
+      "pcm_bytes": 57760
+    },
+    {
+      "id": "g070",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like berries in the garden",
+      "asr_reference": "i like berries in the garden",
+      "oracle": "I like berries in the garden.",
+      "required": [
+        "like",
+        "berries"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "81264a60e15ed6fe287ca44143192a2d1b93f53bf4ae255618258a2eb6f9535f",
+      "pcm_bytes": 60160
+    },
+    {
+      "id": "g071",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like carrots in the garden",
+      "asr_reference": "i like carrots in the garden",
+      "oracle": "I like carrots in the garden.",
+      "required": [
+        "like",
+        "carrots"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "6fd4ef3f254d72dc003eda4db3bdfc1ad99e72e5567d44160e52f0588964f685",
+      "pcm_bytes": 62400
+    },
+    {
+      "id": "g072",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like onions in the garden",
+      "asr_reference": "i like onions in the garden",
+      "oracle": "I like onions in the garden.",
+      "required": [
+        "like",
+        "onions"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "945dfb57d5fe8e8d218712e9b44115c9ea2865a465be9931e4b55d83026860e4",
+      "pcm_bytes": 60800
+    },
+    {
+      "id": "g073",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like potatoes in the garden",
+      "asr_reference": "i like potatoes in the garden",
+      "oracle": "I like potatoes in the garden.",
+      "required": [
+        "like",
+        "potatoes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "0ec1515cf9f043dd9582e716675a2eb6b266d91264ca1f5acf3e42ff6268384d",
+      "pcm_bytes": 66880
+    },
+    {
+      "id": "g074",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like tomatoes in the garden",
+      "asr_reference": "i like tomatoes in the garden",
+      "oracle": "I like tomatoes in the garden.",
+      "required": [
+        "like",
+        "tomatoes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "7a86d676c1715a119ef5b9d2c84277d7b29b8733de14d74ac28d30806314aabd",
+      "pcm_bytes": 67360
+    },
+    {
+      "id": "g075",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like beans in the garden",
+      "asr_reference": "i like beans in the garden",
+      "oracle": "I like beans in the garden.",
+      "required": [
+        "like",
+        "beans"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "9fa4c8333dc449390c0889dc8b8e40f83367b4e2a370e683f4f4d1d5951db4b2",
+      "pcm_bytes": 57120
+    },
+    {
+      "id": "g076",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like peas in the garden",
+      "asr_reference": "i like peas in the garden",
+      "oracle": "I like peas in the garden.",
+      "required": [
+        "like",
+        "peas"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "2e38b298d880bf4af86009f379afce5579cf9ccf66ae1895eab4ac9f41b73f64",
+      "pcm_bytes": 61760
+    },
+    {
+      "id": "g077",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like peppers in the garden",
+      "asr_reference": "i like peppers in the garden",
+      "oracle": "I like peppers in the garden.",
+      "required": [
+        "like",
+        "peppers"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "e21c76d298ebce59888c369de1976fce2da0f4b59c33f1d005aa2ade64186368",
+      "pcm_bytes": 61760
+    },
+    {
+      "id": "g078",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like mushrooms in the garden",
+      "asr_reference": "i like mushrooms in the garden",
+      "oracle": "I like mushrooms in the garden.",
+      "required": [
+        "like",
+        "mushrooms"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "0506a952e847e2fc84755ca5e12ce07ee7f783ea675f3e184cece1141f99da6e",
+      "pcm_bytes": 63840
+    },
+    {
+      "id": "g079",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like cabbages in the garden",
+      "asr_reference": "i like cabbages in the garden",
+      "oracle": "I like cabbages in the garden.",
+      "required": [
+        "like",
+        "cabbages"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "6f3c4aa5c90ab47e1a859815e1aaff2cd52df70729a14da759238aff1a72e74c",
+      "pcm_bytes": 65280
+    },
+    {
+      "id": "g080",
+      "category": "literal_like",
+      "profile": "default",
+      "spoken": "i like turnips in the garden",
+      "asr_reference": "i like turnips in the garden",
+      "oracle": "I like turnips in the garden.",
+      "required": [
+        "like",
+        "turnips"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "d5a9444e6b10b93d7e21318bbc08b0987afff58827e5aeab121a9afdedb8ebc4",
+      "pcm_bytes": 60160
+    },
+    {
+      "id": "g081",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order one no actually two apples",
+      "asr_reference": "order one no actually two apples",
+      "oracle": "Order two apples.",
+      "required": [
+        "two",
+        "apples"
+      ],
+      "forbidden": [
+        "one"
+      ],
+      "pcm_sha256": "42af0d576da1ca9558abe4b101fa6ee7657acd166d70ccd70d6066377c5a8c25",
+      "pcm_bytes": 87520
+    },
+    {
+      "id": "g082",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order two no actually three oranges",
+      "asr_reference": "order two no actually three oranges",
+      "oracle": "Order three oranges.",
+      "required": [
+        "three",
+        "oranges"
+      ],
+      "forbidden": [
+        "two"
+      ],
+      "pcm_sha256": "6d437a4b77ff00f64e942ecb883f0db0950c9829c5ed5fff10d7b6d73f33ed3a",
+      "pcm_bytes": 86240
+    },
+    {
+      "id": "g083",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order three no actually four pears",
+      "asr_reference": "order three no actually four pears",
+      "oracle": "Order four pears.",
+      "required": [
+        "four",
+        "pears"
+      ],
+      "forbidden": [
+        "three"
+      ],
+      "pcm_sha256": "82986c7a65a57d4b32f26119f02ca754a51a5f0d369fb22a9f79620fc22eba09",
+      "pcm_bytes": 76640
+    },
+    {
+      "id": "g084",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order four no actually five peaches",
+      "asr_reference": "order four no actually five peaches",
+      "oracle": "Order five peaches.",
+      "required": [
+        "five",
+        "peaches"
+      ],
+      "forbidden": [
+        "four"
+      ],
+      "pcm_sha256": "23acb131ec115d4c84768dd7c4cdef532654f9bb3e779b1c935557035ac8424c",
+      "pcm_bytes": 81920
+    },
+    {
+      "id": "g085",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order five no actually six plums",
+      "asr_reference": "order five no actually six plums",
+      "oracle": "Order six plums.",
+      "required": [
+        "six",
+        "plums"
+      ],
+      "forbidden": [
+        "five"
+      ],
+      "pcm_sha256": "4c3246203c35a84dd7212ae28ff797682f9787d2fc6d2d79b2c5a531bcacabc9",
+      "pcm_bytes": 80160
+    },
+    {
+      "id": "g086",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order six no actually seven grapes",
+      "asr_reference": "order six no actually seven grapes",
+      "oracle": "Order seven grapes.",
+      "required": [
+        "seven",
+        "grapes"
+      ],
+      "forbidden": [
+        "six"
+      ],
+      "pcm_sha256": "b4227982f61181287194ce5ecddd82bccf2e68193c2b43daa479eb4c818ca471",
+      "pcm_bytes": 81760
+    },
+    {
+      "id": "g087",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order seven no actually eight lemons",
+      "asr_reference": "order seven no actually eight lemons",
+      "oracle": "Order eight lemons.",
+      "required": [
+        "eight",
+        "lemons"
+      ],
+      "forbidden": [
+        "seven"
+      ],
+      "pcm_sha256": "9cabdc13621eff002ee7593c733fac091b527fa69747a61223de18fa7e5666c1",
+      "pcm_bytes": 78400
+    },
+    {
+      "id": "g088",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order eight no actually nine limes",
+      "asr_reference": "order eight no actually nine limes",
+      "oracle": "Order nine limes.",
+      "required": [
+        "nine",
+        "limes"
+      ],
+      "forbidden": [
+        "eight"
+      ],
+      "pcm_sha256": "090ddddc0252168656ae82083c899d26864b278d33a39d03b552c6260f1a06c1",
+      "pcm_bytes": 78080
+    },
+    {
+      "id": "g089",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order nine no actually ten melons",
+      "asr_reference": "order nine no actually ten melons",
+      "oracle": "Order ten melons.",
+      "required": [
+        "ten",
+        "melons"
+      ],
+      "forbidden": [
+        "nine"
+      ],
+      "pcm_sha256": "360284a2470c89cf996324d0270530b5a30a811b97fe774d9fb84d4ca31d6468",
+      "pcm_bytes": 81280
+    },
+    {
+      "id": "g090",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order ten no actually eleven berries",
+      "asr_reference": "order ten no actually eleven berries",
+      "oracle": "Order eleven berries.",
+      "required": [
+        "eleven",
+        "berries"
+      ],
+      "forbidden": [
+        "ten"
+      ],
+      "pcm_sha256": "137e165e1d40e7c309e7ca0b73d7b6defddf7db3cc9fce603f050d1d695b282c",
+      "pcm_bytes": 82080
+    },
+    {
+      "id": "g091",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order eleven no actually twelve carrots",
+      "asr_reference": "order eleven no actually twelve carrots",
+      "oracle": "Order twelve carrots.",
+      "required": [
+        "twelve",
+        "carrots"
+      ],
+      "forbidden": [
+        "eleven"
+      ],
+      "pcm_sha256": "e0a86c08197b00da8a33dd321471ddef4a63671bcb12bf684ce439b68f7e9014",
+      "pcm_bytes": 84000
+    },
+    {
+      "id": "g092",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order twelve no actually thirteen onions",
+      "asr_reference": "order twelve no actually thirteen onions",
+      "oracle": "Order thirteen onions.",
+      "required": [
+        "thirteen",
+        "onions"
+      ],
+      "forbidden": [
+        "twelve"
+      ],
+      "pcm_sha256": "598c05aef8538cdcd55f30c4edd3e5565ac608074f635c77ad8502055cfa4b54",
+      "pcm_bytes": 77600
+    },
+    {
+      "id": "g093",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order thirteen no actually fourteen potatoes",
+      "asr_reference": "order thirteen no actually fourteen potatoes",
+      "oracle": "Order fourteen potatoes.",
+      "required": [
+        "fourteen",
+        "potatoes"
+      ],
+      "forbidden": [
+        "thirteen"
+      ],
+      "pcm_sha256": "8514e5603dd4eec8a8876de6b5bc2f5ab7c576be711dd0cc8e642581adf4a771",
+      "pcm_bytes": 93600
+    },
+    {
+      "id": "g094",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order fourteen no actually fifteen tomatoes",
+      "asr_reference": "order fourteen no actually fifteen tomatoes",
+      "oracle": "Order fifteen tomatoes.",
+      "required": [
+        "fifteen",
+        "tomatoes"
+      ],
+      "forbidden": [
+        "fourteen"
+      ],
+      "pcm_sha256": "3b06e270cb1ab07c5d8fec887530e0c9043cbf96d470ed0331eb4c7697812853",
+      "pcm_bytes": 96000
+    },
+    {
+      "id": "g095",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order fifteen no actually sixteen beans",
+      "asr_reference": "order fifteen no actually sixteen beans",
+      "oracle": "Order sixteen beans.",
+      "required": [
+        "sixteen",
+        "beans"
+      ],
+      "forbidden": [
+        "fifteen"
+      ],
+      "pcm_sha256": "d0cbab885db2cd15f24d428447860b92ec9326c977336680aa6e8bcd89ff9e48",
+      "pcm_bytes": 90400
+    },
+    {
+      "id": "g096",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order sixteen no actually seventeen peas",
+      "asr_reference": "order sixteen no actually seventeen peas",
+      "oracle": "Order seventeen peas.",
+      "required": [
+        "seventeen",
+        "peas"
+      ],
+      "forbidden": [
+        "sixteen"
+      ],
+      "pcm_sha256": "a70324815db6de581a7f45c9dc9c67847c821aca5340beb65864ce24b5c9b787",
+      "pcm_bytes": 96000
+    },
+    {
+      "id": "g097",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order seventeen no actually eighteen peppers",
+      "asr_reference": "order seventeen no actually eighteen peppers",
+      "oracle": "Order eighteen peppers.",
+      "required": [
+        "eighteen",
+        "peppers"
+      ],
+      "forbidden": [
+        "seventeen"
+      ],
+      "pcm_sha256": "0acbb1a45b572aba7e45de3ca702836fc8009e86dd226a0e138a746af922256d",
+      "pcm_bytes": 98240
+    },
+    {
+      "id": "g098",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order eighteen no actually nineteen mushrooms",
+      "asr_reference": "order eighteen no actually nineteen mushrooms",
+      "oracle": "Order nineteen mushrooms.",
+      "required": [
+        "nineteen",
+        "mushrooms"
+      ],
+      "forbidden": [
+        "eighteen"
+      ],
+      "pcm_sha256": "c05b8b2ec759b0a75fc9119bb0f89ced212e4f23d93a379b83dc7c6537fd2a34",
+      "pcm_bytes": 93440
+    },
+    {
+      "id": "g099",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order nineteen no actually twenty cabbages",
+      "asr_reference": "order nineteen no actually twenty cabbages",
+      "oracle": "Order twenty cabbages.",
+      "required": [
+        "twenty",
+        "cabbages"
+      ],
+      "forbidden": [
+        "nineteen"
+      ],
+      "pcm_sha256": "eb11a0d8b6d0e0d4906344a1c5a7017016c32379612bad57cfa3f661bde26cce",
+      "pcm_bytes": 101760
+    },
+    {
+      "id": "g100",
+      "category": "self_correction",
+      "profile": "default",
+      "spoken": "order twenty no actually one turnips",
+      "asr_reference": "order twenty no actually one turnips",
+      "oracle": "Order one turnips.",
+      "required": [
+        "one",
+        "turnips"
+      ],
+      "forbidden": [
+        "twenty"
+      ],
+      "pcm_sha256": "b3ba7e7cfbad3fd4931787be5e1e0e152cc2ddb1aac2c327ec7443e32d89aa1b",
+      "pcm_bytes": 78880
+    },
+    {
+      "id": "g101",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the server before apples arrive",
+      "asr_reference": "please inspect the server before apples arrive",
+      "oracle": "please inspect the server before apples arrive",
+      "required": [
+        "server",
+        "apples"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "256bfdbe3233723f8f6ef6a618f48908c170f592dba30db3256e49e5c36626ce",
+      "pcm_bytes": 99040
+    },
+    {
+      "id": "g102",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the backup before oranges arrive",
+      "asr_reference": "please inspect the backup before oranges arrive",
+      "oracle": "please inspect the backup before oranges arrive",
+      "required": [
+        "backup",
+        "oranges"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "dc6b03199a980e35c4d867c2afe699453ca95e0e66ff1ed97239f2c70137ad5e",
+      "pcm_bytes": 107520
+    },
+    {
+      "id": "g103",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the meeting before pears arrive",
+      "asr_reference": "please inspect the meeting before pears arrive",
+      "oracle": "please inspect the meeting before pears arrive",
+      "required": [
+        "meeting",
+        "pears"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "14d2aef1c0027455aab8a3d50ea756b43a5d4b5dc1e77ad9bbf1af21e2e0fb51",
+      "pcm_bytes": 91840
+    },
+    {
+      "id": "g104",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the package before peaches arrive",
+      "asr_reference": "please inspect the package before peaches arrive",
+      "oracle": "please inspect the package before peaches arrive",
+      "required": [
+        "package",
+        "peaches"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "add9fb98137daeb9bd8d20c4548e01aa7b0de99d92e6dc208c212018feac8081",
+      "pcm_bytes": 101280
+    },
+    {
+      "id": "g105",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the report before plums arrive",
+      "asr_reference": "please inspect the report before plums arrive",
+      "oracle": "please inspect the report before plums arrive",
+      "required": [
+        "report",
+        "plums"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3f7a72fc7700b7f1e5450697b23243f89e4c8b97467e8d3ff22a87cb2bcc545c",
+      "pcm_bytes": 92480
+    },
+    {
+      "id": "g106",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the database before grapes arrive",
+      "asr_reference": "please inspect the database before grapes arrive",
+      "oracle": "please inspect the database before grapes arrive",
+      "required": [
+        "database",
+        "grapes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "06068e0435a0aea05df7f2cc6b3caa5152d04316e381b749d5eb0f0ea45b07df",
+      "pcm_bytes": 102720
+    },
+    {
+      "id": "g107",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the project before lemons arrive",
+      "asr_reference": "please inspect the project before lemons arrive",
+      "oracle": "please inspect the project before lemons arrive",
+      "required": [
+        "project",
+        "lemons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "d1acad0f59e9bd97b70b0a6a404c8e1af052d763b83aa7b9208422a04c703da5",
+      "pcm_bytes": 100960
+    },
+    {
+      "id": "g108",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the invoice before limes arrive",
+      "asr_reference": "please inspect the invoice before limes arrive",
+      "oracle": "please inspect the invoice before limes arrive",
+      "required": [
+        "invoice",
+        "limes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3c69fa520c92c39518f3bc7d24f2505c730234c978f2ebd55b4b0017ef7925ec",
+      "pcm_bytes": 100640
+    },
+    {
+      "id": "g109",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the window before melons arrive",
+      "asr_reference": "please inspect the window before melons arrive",
+      "oracle": "please inspect the window before melons arrive",
+      "required": [
+        "window",
+        "melons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "0908501b9bd13fe99638439dcb1f0abe4e535f527118d8db5663528314096e9a",
+      "pcm_bytes": 99520
+    },
+    {
+      "id": "g110",
+      "category": "profile",
+      "profile": "code",
+      "spoken": "please inspect the process before berries arrive",
+      "asr_reference": "please inspect the process before berries arrive",
+      "oracle": "please inspect the process before berries arrive",
+      "required": [
+        "process",
+        "berries"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "08f6823db57761b000d49dfe897697464e1e02565aa3e3bcce06e6a699631c25",
+      "pcm_bytes": 104800
+    },
+    {
+      "id": "g111",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the server before apples arrive",
+      "asr_reference": "please review the server before apples arrive",
+      "oracle": "Please review the server before apples arrive.",
+      "required": [
+        "server",
+        "apples"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "75ac2da792260fc1bc7240b50446faa929d73ee35f892e15158b6753b78a871d",
+      "pcm_bytes": 86720
+    },
+    {
+      "id": "g112",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the backup before oranges arrive",
+      "asr_reference": "please review the backup before oranges arrive",
+      "oracle": "Please review the backup before oranges arrive.",
+      "required": [
+        "backup",
+        "oranges"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "c0803a446ed5dc78c79e419f6b34ae94f175f3acda895b9207851fe21a3e66e0",
+      "pcm_bytes": 100960
+    },
+    {
+      "id": "g113",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the meeting before pears arrive",
+      "asr_reference": "please review the meeting before pears arrive",
+      "oracle": "Please review the meeting before pears arrive.",
+      "required": [
+        "meeting",
+        "pears"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "6bacb787d8fe626c5cca414552e59dbaf8bd8d278bbbc332827a2666a418ff87",
+      "pcm_bytes": 86080
+    },
+    {
+      "id": "g114",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the package before peaches arrive",
+      "asr_reference": "please review the package before peaches arrive",
+      "oracle": "Please review the package before peaches arrive.",
+      "required": [
+        "package",
+        "peaches"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "47f96d5ee8c3039f2b8e725f2aeb0101050e1e46c3190d270a4e3b5ca60d7618",
+      "pcm_bytes": 96160
+    },
+    {
+      "id": "g115",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the report before plums arrive",
+      "asr_reference": "please review the report before plums arrive",
+      "oracle": "Please review the report before plums arrive.",
+      "required": [
+        "report",
+        "plums"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3e11e9af87255cca757ced4716638e993f1c8f4ddeb232d8bc996b2133e7dfea",
+      "pcm_bytes": 86880
+    },
+    {
+      "id": "g116",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the database before grapes arrive",
+      "asr_reference": "please review the database before grapes arrive",
+      "oracle": "Please review the database before grapes arrive.",
+      "required": [
+        "database",
+        "grapes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "1b40903005d3174ae3dc5ec2e4957aeab05cc144f120fcc22c27e2bb088af3ef",
+      "pcm_bytes": 97280
+    },
+    {
+      "id": "g117",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the project before lemons arrive",
+      "asr_reference": "please review the project before lemons arrive",
+      "oracle": "Please review the project before lemons arrive.",
+      "required": [
+        "project",
+        "lemons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "49cb67a56ec5c876d796e3c2743584982fa68d024c3e6cfaecb8cde75d6733d9",
+      "pcm_bytes": 96160
+    },
+    {
+      "id": "g118",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the invoice before limes arrive",
+      "asr_reference": "please review the invoice before limes arrive",
+      "oracle": "Please review the invoice before limes arrive.",
+      "required": [
+        "invoice",
+        "limes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "dff6fe23dfc8561a94b5a7534fb04fd03945e3ed673b6f590fcbfc45f566c1fa",
+      "pcm_bytes": 94400
+    },
+    {
+      "id": "g119",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the window before melons arrive",
+      "asr_reference": "please review the window before melons arrive",
+      "oracle": "Please review the window before melons arrive.",
+      "required": [
+        "window",
+        "melons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "34162048089ccb9187ecad3ec92f6eb914f2391312d6e6270b80adf94743d880",
+      "pcm_bytes": 91840
+    },
+    {
+      "id": "g120",
+      "category": "profile",
+      "profile": "prompt",
+      "spoken": "please review the process before berries arrive",
+      "asr_reference": "please review the process before berries arrive",
+      "oracle": "Please review the process before berries arrive.",
+      "required": [
+        "process",
+        "berries"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "3d56cc7f135de575fab7088d30a5f7bfeaa4d1fc843cd1ce8f63fd3d899471dc",
+      "pcm_bytes": 99680
+    },
+    {
+      "id": "g121",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the server before apples arrive",
+      "asr_reference": "please describe the server before apples arrive",
+      "oracle": "Please describe the server before apples arrive.",
+      "required": [
+        "server",
+        "apples"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "046d262d3b5a36cb9fedb6d189e4ac1ba2f5f3a1acd05c8891ba7a5cc9ced0ac",
+      "pcm_bytes": 99840
+    },
+    {
+      "id": "g122",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the backup before oranges arrive",
+      "asr_reference": "please describe the backup before oranges arrive",
+      "oracle": "Please describe the backup before oranges arrive.",
+      "required": [
+        "backup",
+        "oranges"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "62823cc82243b40674118700bb493c1a1dd588a86751fdb7b8ab976bf0798951",
+      "pcm_bytes": 106880
+    },
+    {
+      "id": "g123",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the meeting before pears arrive",
+      "asr_reference": "please describe the meeting before pears arrive",
+      "oracle": "Please describe the meeting before pears arrive.",
+      "required": [
+        "meeting",
+        "pears"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "f530477188bc8ffdf4dcc7c3ed5409dc26c42d1186f53e944741a3abde11f005",
+      "pcm_bytes": 92640
+    },
+    {
+      "id": "g124",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the package before peaches arrive",
+      "asr_reference": "please describe the package before peaches arrive",
+      "oracle": "Please describe the package before peaches arrive.",
+      "required": [
+        "package",
+        "peaches"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "9df1620c6a410f2bbc991acd539550f98a91ad7c0b954339b52fff28eef31fdc",
+      "pcm_bytes": 101920
+    },
+    {
+      "id": "g125",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the report before plums arrive",
+      "asr_reference": "please describe the report before plums arrive",
+      "oracle": "Please describe the report before plums arrive.",
+      "required": [
+        "report",
+        "plums"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "cff4d626ef61ebb2790c9524f9cff7c59e2d2be88af753f87f4b7bd59f46bd36",
+      "pcm_bytes": 92960
+    },
+    {
+      "id": "g126",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the database before grapes arrive",
+      "asr_reference": "please describe the database before grapes arrive",
+      "oracle": "Please describe the database before grapes arrive.",
+      "required": [
+        "database",
+        "grapes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "b5b42bb76eef91754c756ff1fe5929c1ad94deca5471d3b98a989db8680bc87b",
+      "pcm_bytes": 102080
+    },
+    {
+      "id": "g127",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the project before lemons arrive",
+      "asr_reference": "please describe the project before lemons arrive",
+      "oracle": "Please describe the project before lemons arrive.",
+      "required": [
+        "project",
+        "lemons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "e28a9f47ffd32d40606de2615c28e4b13ae284d2bf04c1afbbc3e9cf0d37b337",
+      "pcm_bytes": 101760
+    },
+    {
+      "id": "g128",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the invoice before limes arrive",
+      "asr_reference": "please describe the invoice before limes arrive",
+      "oracle": "Please describe the invoice before limes arrive.",
+      "required": [
+        "invoice",
+        "limes"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "2129ae55416aa7f5f940b346d83dc446bd1a49f3597780ba75d09bf80c88f5ed",
+      "pcm_bytes": 102560
+    },
+    {
+      "id": "g129",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the window before melons arrive",
+      "asr_reference": "please describe the window before melons arrive",
+      "oracle": "Please describe the window before melons arrive.",
+      "required": [
+        "window",
+        "melons"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "a7cf5536507df8eff35027cddbf2002dc032be743cfc9ec2c5b0f2cbb510b72b",
+      "pcm_bytes": 100160
+    },
+    {
+      "id": "g130",
+      "category": "profile",
+      "profile": "document",
+      "spoken": "please describe the process before berries arrive",
+      "asr_reference": "please describe the process before berries arrive",
+      "oracle": "Please describe the process before berries arrive.",
+      "required": [
+        "process",
+        "berries"
+      ],
+      "forbidden": [],
+      "pcm_sha256": "146ff051ceef9e8f0cc4761303aafc4df4daa4318985322712ce836c7dd9d1f7",
+      "pcm_bytes": 104160
+    }
+  ]
+}
