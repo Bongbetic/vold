@@ -1849,11 +1849,14 @@ fn audit_protected_tokens_survive_model_fallback() {
     let result = pipeline
         .clean_dictation(
             1,
-            "um, don’t foo_bar’s 1–3 trillion",
+            "um, don’t foo_bar’s 1–3 trillion --flag um. 42 um. no um! echo , um now",
             Deadline(Instant::now() + Duration::from_secs(2)),
         )
         .unwrap();
-    assert_eq!(result.text(), "don’t foo_bar’s 1–3 trillion");
+    assert_eq!(
+        result.text(),
+        "don’t foo_bar’s 1–3 trillion --flag . 42 . no ! echo now"
+    );
     assert_eq!(
         result.first_fallback_reason(),
         Some(FallbackReason::Truncated)
@@ -2500,4 +2503,156 @@ fn audit_at39_pipeline_retains_longest_entries_in_measured_chat() {
     assert_eq!(result.text(), "done");
     assert_eq!(result.fallback_chunks(), 0);
     server.join().unwrap();
+}
+
+#[test]
+fn review_filler_punctuation_disabled_and_fallback() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    for state in [LlmAvailability::Disabled, LlmAvailability::Unavailable] {
+        let fixture = SocketFixture::new();
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            state,
+            Duration::from_secs(2),
+        );
+        for (input, expected) in [
+            ("--flag um.", "--flag ."),
+            ("42 um.", "42 ."),
+            ("no um!", "no !"),
+            ("echo , um now", "echo now"),
+        ] {
+            assert_eq!(
+                pipeline
+                    .clean_dictation(1, input, Deadline(Instant::now() + Duration::from_secs(2)))
+                    .unwrap()
+                    .text(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn review_atomic_markers_and_document_phrases() {
+    use vold::cleanup::PreparedText;
+    let entries = vec![Entry::snippet("insert bug", "BODY")];
+    let prepared = PreparedText::new("insert bug", Profile::Prompt, &entries).unwrap();
+    for bad in [
+        "__VOLD_SNIPPET_0___",
+        "__VOLD_SNIPPET_0__foo",
+        "x__VOLD_SNIPPET_0__",
+    ] {
+        assert_eq!(prepared.finish(bad, "stop"), Err(CompletionError::Sentinel));
+    }
+    assert_eq!(
+        prepared.finish("(__VOLD_SNIPPET_0__)!", "stop").unwrap(),
+        "(BODY)!"
+    );
+    let literal = PreparedText::new(
+        "literally new paragraph insert bug",
+        Profile::Document,
+        &[
+            Entry::snippet("new paragraph", "ignored"),
+            Entry::snippet("insert bug", "New Line"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        literal.finish(literal.input(), "stop").unwrap(),
+        "new paragraph New Line "
+    );
+    let mut cleaner = RuleCleaner::new(
+        Profile::Document,
+        vec![Entry::snippet("insert bug", "new line")],
+    );
+    assert_eq!(
+        cleaner
+            .clean_dictation(
+                1,
+                "first New Line second new line, third insert bug",
+                Deadline(Instant::now() + Duration::from_secs(2))
+            )
+            .unwrap()
+            .text(),
+        "first\nsecond\n, third new line "
+    );
+}
+
+#[test]
+fn review_ready_and_command_reject_attached_markers_and_convert_newlines() {
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    use vold_contract::FallbackReason;
+    for output in [
+        "__VOLD_SNIPPET_0___",
+        "__VOLD_SNIPPET_0__foo",
+        "x__VOLD_SNIPPET_0__",
+        "first New Line second new line, third __VOLD_SNIPPET_0__",
+    ] {
+        for command in [false, true] {
+            let fixture = SocketFixture::new();
+            let listener = fixture.listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                for expected in [
+                    "/tokenize",
+                    "/apply-template",
+                    "/tokenize",
+                    "/apply-template",
+                    "/tokenize",
+                    "/v1/chat/completions",
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let (path, _) = read_http_request(&mut stream);
+                    assert!(path.starts_with(&format!("POST {expected} ")));
+                    let response = if expected == "/tokenize" {
+                        r#"{"tokens":[1,2,3]}"#.to_owned()
+                    } else if expected == "/apply-template" {
+                        r#"{"prompt":"rendered"}"#.to_owned()
+                    } else {
+                        serde_json::json!({"choices":[{"message":{"content":output},"finish_reason":"stop"}]}).to_string()
+                    };
+                    respond(&mut stream, &response);
+                }
+            });
+            let mut pipeline = CleanupPipeline::new(
+                Profile::Document,
+                vec![Entry::snippet("insert bug", "new line")],
+                &fixture.path,
+                LlmAvailability::Ready,
+                Duration::from_secs(2),
+            );
+            let deadline = Deadline(Instant::now() + Duration::from_secs(3));
+            if command {
+                let result = pipeline
+                    .run_command(
+                        CommandRequest::Draft {
+                            utterance_id: 1,
+                            instruction: "insert bug",
+                        },
+                        deadline,
+                    )
+                    .unwrap();
+                if output.starts_with("first") {
+                    assert_eq!(result, Ok("first\nsecond\n, third new line ".into()));
+                } else {
+                    assert_eq!(result, Err(CommandFailure::InvalidOutput));
+                }
+            } else {
+                let result = pipeline.clean_dictation(1, "insert bug", deadline).unwrap();
+                if output.starts_with("first") {
+                    assert_eq!(result.text(), "first\nsecond\n, third new line ");
+                    assert_eq!(result.fallback_chunks(), 0);
+                } else {
+                    assert_eq!(result.text(), "new line ");
+                    assert_eq!(
+                        result.first_fallback_reason(),
+                        Some(FallbackReason::SentinelError)
+                    );
+                    assert_eq!((result.total_chunks(), result.fallback_chunks()), (1, 1));
+                }
+            }
+            server.join().unwrap();
+        }
+    }
 }

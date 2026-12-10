@@ -29,10 +29,26 @@ pub fn validate_completion(
     Ok(())
 }
 
+pub(super) fn identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+}
+
+pub(super) fn marker_boundary(text: &str, start: usize, end: usize) -> bool {
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !identifier_char(c))
+        && text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !identifier_char(c))
+}
+
 fn sentinels(mut text: &str) -> Result<Vec<&str>, CompletionError> {
     const PREFIX: &str = "__VOLD_SNIPPET_";
     let mut found = Vec::new();
     while let Some(start) = text.find(PREFIX) {
+        let before = text[..start].chars().next_back();
         text = &text[start..];
         let digits = &text[PREFIX.len()..];
         let len = digits.bytes().take_while(u8::is_ascii_digit).count();
@@ -40,6 +56,9 @@ fn sentinels(mut text: &str) -> Result<Vec<&str>, CompletionError> {
             return Err(CompletionError::Sentinel);
         }
         let end = PREFIX.len() + len + 2;
+        if before.is_some_and(identifier_char) || !marker_boundary(text, 0, end) {
+            return Err(CompletionError::Sentinel);
+        }
         found.push(&text[..end]);
         text = &text[end..];
     }

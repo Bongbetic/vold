@@ -431,7 +431,13 @@ impl PreparedText {
             .bodies
             .iter()
             .filter(|(marker, _)| self.input.contains(marker))
-            .filter_map(|(marker, body)| rest.find(marker).map(|pos| (pos, marker, body)))
+            .filter_map(|(marker, body)| {
+                rest.match_indices(marker)
+                    .find(|(pos, _)| {
+                        super::validation::marker_boundary(rest, *pos, *pos + marker.len())
+                    })
+                    .map(|(pos, _)| (pos, marker, body))
+            })
             .min_by_key(|(pos, _, _)| *pos)
         {
             let (outside, next) = rest.split_at(pos);
@@ -482,16 +488,18 @@ fn outside_profile(text: &str, profile: Profile) -> String {
                 || text[..pos]
                     .chars()
                     .next_back()
-                    .is_some_and(char::is_whitespace);
+                    .is_some_and(|c| !super::validation::identifier_char(c));
             let phrase = [("new paragraph", "\n\n"), ("new line", "\n")]
                 .into_iter()
                 .find(|(p, _)| {
                     boundary
-                        && rest.starts_with(p)
+                        && rest
+                            .get(..p.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(p))
                         && rest[p.len()..]
                             .chars()
                             .next()
-                            .is_none_or(char::is_whitespace)
+                            .is_none_or(|c| !super::validation::identifier_char(c))
                 });
             if let Some((p, replacement)) = phrase {
                 if out.ends_with(' ') {
@@ -531,10 +539,17 @@ fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String,
                     suffix.remove(0);
                 } else if prefix.ends_with(',') {
                     prefix.pop();
+                } else if let Some(last) = words.last_mut() {
+                    if !is_protected(last) && last.ends_with(',') {
+                        last.pop();
+                        if last.is_empty() {
+                            words.pop();
+                        }
+                    }
                 }
                 let punctuation = format!("{prefix}{suffix}");
                 if !punctuation.is_empty() {
-                    if let Some(last) = words.last_mut() {
+                    if let Some(last) = words.last_mut().filter(|last| !is_protected(last)) {
                         last.push_str(&punctuation);
                     } else {
                         words.push(punctuation);
