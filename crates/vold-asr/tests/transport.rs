@@ -38,8 +38,9 @@ fn socket_cancels_running_request_and_keeps_pcm() {
     )
     .unwrap();
     let path = root.join("vold/tmp/42.pcm");
-    std::fs::write(&path, [1, 0, 2, 0]).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(42, &[1, 2], Duration::from_millis(1)).unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -70,6 +71,7 @@ fn socket_cancels_running_request_and_keeps_pcm() {
     assert_eq!(std::fs::read(&path).unwrap(), [1, 0, 2, 0]);
     drop(client);
     worker.join().unwrap();
+    lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -83,8 +85,9 @@ fn executable_socket_is_private_and_provider_fails_closed() {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let pcm = root.join("vold/tmp/3.pcm");
-    std::fs::write(&pcm, [0, 0]).unwrap();
-    std::fs::set_permissions(&pcm, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(3, &[0], Duration::from_millis(1)).unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"))
         .env("XDG_RUNTIME_DIR", &root)
         .spawn()
@@ -116,6 +119,7 @@ fn executable_socket_is_private_and_provider_fails_closed() {
     assert_eq!(line, "{\"status\":\"error\",\"utterance_id\":3,\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n");
     child.kill().unwrap();
     child.wait().unwrap();
+    lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -162,5 +166,60 @@ fn lifecycle_operations_reach_adapter_without_wire_replies() {
     assert!(std::io::Read::read(&mut client, &mut byte).is_err());
     drop(client);
     worker.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn transport_rejects_forged_or_tampered_capture_proof() {
+    use std::io::Read;
+    let root = std::env::temp_dir().join(format!("vold-asr-proof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(31, &[1, 2], Duration::from_millis(1)).unwrap();
+    let path = lease.worker_path().to_owned();
+    let record = root.join("vold/pcm-records/31.rec");
+    let proof = std::fs::read(&record).unwrap();
+    let mut forged = proof.clone();
+    forged[16] ^= 1;
+    std::fs::write(&record, &forged).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(Lifecycle(tx))),
+        )
+        .unwrap()
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":31,\"pcm_path\":\"{}\"}}",
+        path.display()
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(client.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("\"code\":\"ASR_FAILED\""));
+    assert!(rx.try_recv().is_err());
+    drop(client);
+    worker.join().unwrap();
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, [1, 0, 2, 0]);
+    std::fs::write(&record, &proof).unwrap();
+    lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

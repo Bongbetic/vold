@@ -1,4 +1,5 @@
 //! Private ASR transport. Provider implementations must cooperate with cancellation.
+pub mod tdt;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -115,27 +116,94 @@ fn runtime_dirs(root: &Path) -> io::Result<(File, File)> {
     check(&tmp, true, 0o700)?;
     Ok((vold, tmp))
 }
+// Capture registers device, inode and an xattr nonce in a private 32-byte record.
+fn verify_pcm(vold: &File, tmp: &File, file: &File, id: u64) -> io::Result<()> {
+    check(file, false, 0o600)?;
+    let records = child(
+        vold,
+        OsStr::new("pcm-records"),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
+    check(&records, true, 0o700)?;
+    let record_name = format!("{id}.rec");
+    let mut record = child(
+        &records,
+        OsStr::new(&record_name),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?;
+    check(&record, false, 0o600)?;
+    let mut proof = [0u8; 32];
+    record.read_exact(&mut proof)?;
+    let mut extra = [0u8; 1];
+    if record.read(&mut extra)? != 0 {
+        return Err(denied());
+    }
+    let meta = file.metadata()?;
+    let mut nonce = [0u8; 16];
+    let count = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"user.vold.pcm".as_ptr(),
+            nonce.as_mut_ptr().cast(),
+            nonce.len(),
+        )
+    };
+    if count != 16
+        || proof[..8] != meta.dev().to_le_bytes()
+        || proof[8..16] != meta.ino().to_le_bytes()
+        || proof[16..32] != nonce
+    {
+        return Err(denied());
+    }
+    let named = child(
+        tmp,
+        OsStr::new(&format!("{id}.pcm")),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?;
+    check(&named, false, 0o600)?;
+    let named_meta = named.metadata()?;
+    let named_record = child(
+        &records,
+        OsStr::new(&record_name),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?;
+    check(&named_record, false, 0o600)?;
+    let record_meta = record.metadata()?;
+    let named_record_meta = named_record.metadata()?;
+    if (meta.dev(), meta.ino()) != (named_meta.dev(), named_meta.ino())
+        || (record_meta.dev(), record_meta.ino())
+            != (named_record_meta.dev(), named_record_meta.ino())
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
 fn read_pcm(root: &Path, id: u64, path: &str) -> io::Result<Vec<u8>> {
     let expected = root.join("vold/tmp").join(format!("{id}.pcm"));
     if Path::new(path) != expected {
         return Err(denied());
     }
-    let (_, tmp) = runtime_dirs(root)?;
+    let (vold, tmp) = runtime_dirs(root)?;
     let mut file = child(
         &tmp,
         OsStr::new(&format!("{id}.pcm")),
         libc::O_RDONLY | libc::O_NONBLOCK,
     )?;
-    check(&file, false, 0o600)?;
+    verify_pcm(&vold, &tmp, &file, id)?;
     let len = file.metadata()?.len();
     if len == 0 || len > MAX_PCM || len % 2 != 0 {
         return Err(denied());
     }
     let mut data = Vec::with_capacity(len as usize);
-    std::io::Read::by_ref(&mut file)
+    if let Err(error) = std::io::Read::by_ref(&mut file)
         .take(MAX_PCM + 1)
-        .read_to_end(&mut data)?;
-    if data.len() as u64 != len {
+        .read_to_end(&mut data)
+    {
+        data.fill(0);
+        return Err(error);
+    }
+    if data.len() as u64 != len || verify_pcm(&vold, &tmp, &file, id).is_err() {
+        data.fill(0);
         return Err(denied());
     }
     Ok(data)
@@ -369,6 +437,13 @@ mod tests {
         let path = root.join("vold/tmp/7.pcm");
         std::fs::write(&path, [1, 2]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let store = vold::capture::PcmStore::open(&root).unwrap();
+        store.sweep().unwrap();
+        let mut lease = store
+            .create(7, &[0x201], std::time::Duration::from_millis(1))
+            .unwrap();
         assert_eq!(read_pcm(&root, 7, path.to_str().unwrap()).unwrap(), [1, 2]);
         assert!(read_pcm(&root, 8, path.to_str().unwrap()).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -378,13 +453,14 @@ mod tests {
         std::fs::hard_link(&path, &other).unwrap();
         assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
         std::fs::remove_file(&other).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&path, &other).unwrap();
         symlink(&other, &path).unwrap();
         assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
         std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&other, &path).unwrap();
         std::fs::write(&path, [1]).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        lease.cleanup().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -7,3 +7,6 @@ edition = "2021"
 vold-contract.workspace = true
 libc = "=0.2.186"
 serde_json.workspace = true
+
+[dev-dependencies]
+vold = { path = "../vold" }
