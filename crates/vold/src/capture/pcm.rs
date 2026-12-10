@@ -1,8 +1,15 @@
 use super::PcmLease;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 fn invalid(message: &'static str) -> io::Error {
@@ -11,70 +18,192 @@ fn invalid(message: &'static str) -> io::Error {
 fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
-fn private_dir(path: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || m.uid() != uid() || m.permissions().mode() & 0o7777 != 0o700 {
-        return Err(invalid("runtime directory must be owned and private"));
+fn name(s: &OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes()).map_err(|_| invalid("invalid filename"))
+}
+fn openat(dir: &File, name_: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
+    let name_ = name(name_)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name_.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn unlinkat(dir: &File, name_: &OsStr) -> io::Result<()> {
+    let name_ = name(name_)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name_.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
-fn ensure_dir(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e),
-    }
-    private_dir(path)
-}
-fn open_owned(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
+fn check(file: &File, directory: bool, mode: u32) -> io::Result<()> {
     let m = file.metadata()?;
-    if !m.is_file()
-        || m.uid() != uid()
-        || m.nlink() != 1
-        || m.permissions().mode() & 0o7777 != 0o600
+    if (if directory {
+        !m.is_dir()
+    } else {
+        !m.is_file() || m.nlink() != 1
+    }) || m.uid() != uid()
+        || m.permissions().mode() & 0o7777 != mode
     {
-        return Err(invalid("PCM file is not an owned private regular file"));
+        return Err(invalid("unsafe private object"));
     }
-    Ok(file)
+    Ok(())
 }
-
+fn dir(parent: &File, child: &str) -> io::Result<File> {
+    let child = OsStr::new(child);
+    let cname = name(child)?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
+    let result = openat(parent, child, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    check(&result, true, 0o700)?;
+    Ok(result)
+}
+fn attr(file: &File, nonce: Option<&[u8; 16]>) -> io::Result<[u8; 16]> {
+    let key = c"user.vold.pcm";
+    let mut result = [0u8; 16];
+    if let Some(value) = nonce {
+        if unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                key.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                libc::XATTR_CREATE,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        result = *value;
+    } else {
+        let n = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                key.as_ptr(),
+                result.as_mut_ptr().cast(),
+                result.len(),
+            )
+        };
+        if n != 16 {
+            return Err(invalid("PCM marker missing or invalid"));
+        }
+    }
+    Ok(result)
+}
+fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let m = file.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+fn proof(file: &File, nonce: [u8; 16]) -> io::Result<[u8; 32]> {
+    let (dev, ino) = identity(file)?;
+    let mut result = [0; 32];
+    result[..8].copy_from_slice(&dev.to_le_bytes());
+    result[8..16].copy_from_slice(&ino.to_le_bytes());
+    result[16..].copy_from_slice(&nonce);
+    Ok(result)
+}
+fn verify(dir: &File, basename: &OsStr, file: &File, expected: &[u8; 32]) -> io::Result<()> {
+    check(file, false, 0o600)?;
+    if proof(file, attr(file, None)?)? != *expected {
+        return Err(invalid("PCM ownership proof mismatch"));
+    }
+    let named = openat(dir, basename, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+    check(&named, false, 0o600)?;
+    if identity(&named)? != identity(file)? {
+        return Err(invalid("PCM path changed"));
+    }
+    Ok(())
+}
+struct StoreInner {
+    tmp: File,
+    records: File,
+    _lock: File,
+    started: AtomicU8,
+}
 pub struct PcmStore {
     directory: PathBuf,
+    inner: Arc<StoreInner>,
 }
 impl PcmStore {
     pub fn open(runtime: &Path) -> io::Result<Self> {
-        private_dir(runtime)?;
-        let vold = runtime.join("vold");
-        ensure_dir(&vold)?;
-        let directory = vold.join("tmp");
-        ensure_dir(&directory)?;
-        Ok(Self { directory })
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(runtime)?;
+        check(&root, true, 0o700)?;
+        let vold = dir(&root, "vold")?;
+        let lock = openat(
+            &vold,
+            OsStr::new("pcm.lock"),
+            libc::O_RDWR | libc::O_CREAT,
+            0o600,
+        )?;
+        check(&lock, false, 0o600)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let tmp = dir(&vold, "tmp")?;
+        let records = dir(&vold, "pcm-records")?;
+        Ok(Self {
+            directory: runtime.join("vold/tmp"),
+            inner: Arc::new(StoreInner {
+                tmp,
+                records,
+                _lock: lock,
+                started: AtomicU8::new(0),
+            }),
+        })
     }
     pub fn directory(&self) -> &Path {
         &self.directory
     }
-    pub fn create(
-        &self,
-        utterance_id: u64,
-        samples: &[i16],
-        duration: Duration,
-    ) -> io::Result<PcmLease> {
-        private_dir(&self.directory)?;
-        let path = self.directory.join(format!("{utterance_id}.pcm"));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
+    pub fn create(&self, id: u64, samples: &[i16], duration: Duration) -> io::Result<PcmLease> {
+        if self.inner.started.load(Ordering::SeqCst) != 2 {
+            return Err(invalid("startup sweep required"));
+        }
+        let filename = format!("{id}.pcm");
+        let recordname = format!("{id}.rec");
+        let file = openat(
+            &self.inner.tmp,
+            OsStr::new(&filename),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        check(&file, false, 0o600)?;
+        let mut nonce = [0u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        attr(&file, Some(&nonce))?;
+        file.sync_all()?;
+        self.inner.tmp.sync_all()?;
+        let expected = proof(&file, nonce)?;
+        let mut record = openat(
+            &self.inner.records,
+            OsStr::new(&recordname),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )?;
+        check(&record, false, 0o600)?;
+        record.write_all(&expected)?;
+        record.sync_all()?;
+        self.inner.records.sync_all()?;
+        verify(&self.inner.tmp, OsStr::new(&filename), &file, &expected)?;
+        let path = self.directory.join(&filename);
         let mut guard = Guard {
-            path: path.clone(),
+            inner: self.inner.clone(),
+            filename,
+            recordname,
+            expected,
             file: Some(file),
         };
         let result = (|| {
@@ -84,45 +213,103 @@ impl PcmStore {
             }
             file.flush()
         })();
-        if let Err(e) = result {
-            let _ = guard.cleanup();
-            return Err(e);
+        if let Err(write_error) = result {
+            return match guard.cleanup() {
+                Ok(()) => Err(write_error),
+                Err(cleanup_error) => Err(io::Error::other(format!(
+                    "PCM write failed: {write_error}; cleanup failed: {cleanup_error}"
+                ))),
+            };
         }
         Ok(PcmLease {
-            utterance_id,
+            utterance_id: id,
             path,
             post_vad_duration: duration,
             guard: Some(guard),
         })
     }
     pub fn sweep(&self) -> io::Result<()> {
-        private_dir(&self.directory)?;
-        for entry in fs::read_dir(&self.directory)? {
+        if self
+            .inner
+            .started
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(invalid("sweep is startup only"));
+        }
+        let path = format!("/proc/self/fd/{}", self.inner.records.as_raw_fd());
+        let mut first_error = None;
+        for entry in fs::read_dir(path)? {
             let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(id) = name.strip_suffix(".pcm") else {
+            let name_ = entry.file_name();
+            let Some(text) = name_.to_str() else { continue };
+            let Some(id) = text
+                .strip_suffix(".rec")
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
                 continue;
             };
-            if id.is_empty()
-                || !id.bytes().all(|b| b.is_ascii_digit())
-                || id.parse::<u64>().is_err()
-                || id.parse::<u64>().unwrap().to_string() != id
-            {
+            if format!("{id}.rec") != text {
                 continue;
             }
-            let file = open_owned(&entry.path())?;
-            Guard {
-                path: entry.path(),
-                file: Some(file),
+            let result = (|| -> io::Result<()> {
+                let mut rec = openat(
+                    &self.inner.records,
+                    &name_,
+                    libc::O_RDONLY | libc::O_NONBLOCK,
+                    0,
+                )?;
+                check(&rec, false, 0o600)?;
+                let mut expected = [0; 32];
+                rec.read_exact(&mut expected)?;
+                let mut extra = [0; 1];
+                if rec.read(&mut extra)? != 0 {
+                    return Err(invalid("invalid recovery record"));
+                }
+                let filename = format!("{id}.pcm");
+                let file = match openat(
+                    &self.inner.tmp,
+                    OsStr::new(&filename),
+                    libc::O_RDWR | libc::O_NONBLOCK,
+                    0,
+                ) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        unlinkat(&self.inner.records, &name_)?;
+                        self.inner.records.sync_all()?;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut guard = Guard {
+                    inner: self.inner.clone(),
+                    filename,
+                    recordname: text.to_owned(),
+                    expected,
+                    file: Some(file),
+                };
+                guard.cleanup()
+            })();
+            if let Err(e) = result {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
             }
-            .cleanup()?;
         }
-        Ok(())
+        if let Some(e) = first_error {
+            self.inner.started.store(0, Ordering::SeqCst);
+            Err(e)
+        } else {
+            self.inner.started.store(2, Ordering::SeqCst);
+            Ok(())
+        }
     }
 }
 pub(super) struct Guard {
-    path: PathBuf,
+    inner: Arc<StoreInner>,
+    filename: String,
+    recordname: String,
+    expected: [u8; 32],
     file: Option<File>,
 }
 impl Guard {
@@ -130,25 +317,31 @@ impl Guard {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
-        let original = file.metadata()?;
-        let mut remaining = original.len();
+        verify(
+            &self.inner.tmp,
+            OsStr::new(&self.filename),
+            file,
+            &self.expected,
+        )?;
+        let mut remaining = file.metadata()?.len();
         file.seek(SeekFrom::Start(0))?;
-        let zeros = [0u8; 8192];
+        let zeros = [0; 8192];
         while remaining > 0 {
-            let count = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..count])?;
-            remaining -= count as u64;
+            let n = remaining.min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..n])?;
+            remaining -= n as u64;
         }
         file.sync_data()?;
-        let current = fs::symlink_metadata(&self.path)?;
-        if !current.is_file()
-            || current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || file.metadata()?.nlink() != 1
-        {
-            return Err(invalid("PCM path changed during lease"));
-        }
-        fs::remove_file(&self.path)?;
+        verify(
+            &self.inner.tmp,
+            OsStr::new(&self.filename),
+            file,
+            &self.expected,
+        )?;
+        unlinkat(&self.inner.tmp, OsStr::new(&self.filename))?;
+        self.inner.tmp.sync_all()?;
+        unlinkat(&self.inner.records, OsStr::new(&self.recordname))?;
+        self.inner.records.sync_all()?;
         self.file = None;
         Ok(())
     }

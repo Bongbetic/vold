@@ -2,7 +2,11 @@
 pub mod capture {
     pub mod accounting;
     mod pcm;
+    #[cfg(feature = "native-capture")]
+    pub mod pipewire_input;
     mod session;
+    #[cfg(feature = "native-capture")]
+    pub mod silero;
     pub use pcm::PcmStore;
     pub use session::{CaptureEvent, CaptureSession, DeviceEvent};
     use std::path::{Path, PathBuf};
