@@ -218,7 +218,11 @@ pub fn validate_launch() -> io::Result<()> {
     let launch = Path::new(&launch);
     if !Path::new(&home).is_absolute()
         || !launch.is_absolute()
-        || launch.as_os_str().as_bytes().contains(&b':')
+        || launch
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b':' | b';' | b'$'))
     {
         return Err(denied());
     }
@@ -395,6 +399,65 @@ enum Event {
     Closed,
     Done(u64, Result<String, ProviderError>, u64),
 }
+enum Deferred {
+    Control(Control),
+    Transcribe {
+        id: u64,
+        path: String,
+        cancelled: bool,
+    },
+}
+fn start_request<A: Adapter>(
+    id: u64,
+    path: String,
+    root: std::path::PathBuf,
+    adapter: Arc<Mutex<A>>,
+    tx: mpsc::SyncSender<Event>,
+) -> (u64, Arc<AtomicBool>, bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker_flag = flag.clone();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let result = match read_pcm(&root, id, &path) {
+            Ok(mut pcm) => {
+                let result = match adapter.lock() {
+                    Ok(mut provider) => provider.transcribe(&pcm, &worker_flag),
+                    Err(_) => Err(ProviderError::Failed),
+                };
+                pcm.fill(0);
+                result
+            }
+            Err(_) => Err(ProviderError::Failed),
+        };
+        let _ = tx.send(Event::Done(
+            id,
+            result,
+            started.elapsed().as_millis() as u64,
+        ));
+    });
+    (id, flag, false)
+}
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    loop {
+        let result = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if result >= 0 {
+            return result == 0;
+        }
+        match io::Error::last_os_error().kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return false,
+            _ => return true,
+        }
+    }
+}
 fn send(stream: &mut UnixStream, response: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *stream, response).map_err(io::Error::other)?;
     stream.write_all(b"\n")
@@ -440,63 +503,54 @@ pub fn serve_connection<A: Adapter>(
                 utterance_id,
                 pcm_path,
             }) => {
-                if active
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| *id == utterance_id)
+                if active.as_ref().is_some_and(|(id, _, _)| *id == utterance_id)
+                    || deferred.iter().any(|entry| matches!(entry, Deferred::Transcribe { id, .. } if *id == utterance_id))
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "duplicate active request",
-                    ));
+                    if let Some((_, flag, _)) = &active { flag.store(true, Ordering::SeqCst); }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate active request"));
                 }
-                if active.is_some() {
-                    send(
-                        &mut stream,
-                        &AsrResponse::Error {
-                            utterance_id,
-                            code: "BUSY".into(),
-                            message: "ASR worker busy".into(),
-                        },
-                    )?;
+                if let Some((_, _, cancelled)) = &active {
+                    let pending = deferred
+                        .iter()
+                        .any(|entry| matches!(entry, Deferred::Transcribe { .. }));
+                    if *cancelled && !pending && deferred.len() < 16 {
+                        deferred.push_back(Deferred::Transcribe {
+                            id: utterance_id,
+                            path: pcm_path,
+                            cancelled: false,
+                        });
+                    } else {
+                        send(
+                            &mut stream,
+                            &AsrResponse::Error {
+                                utterance_id,
+                                code: "BUSY".into(),
+                                message: "ASR worker busy".into(),
+                            },
+                        )?;
+                    }
                     continue;
                 }
-                let flag = Arc::new(AtomicBool::new(false));
-                active = Some((utterance_id, flag.clone(), false));
-                let tx = tx.clone();
-                let root = root.clone();
-                let adapter = adapter.clone();
-                std::thread::spawn(move || {
-                    let started = Instant::now();
-                    let result = match read_pcm(&root, utterance_id, &pcm_path) {
-                        Ok(mut pcm) => {
-                            let result = match adapter.lock() {
-                                Ok(mut provider) => provider.transcribe(&pcm, &flag),
-                                Err(_) => Err(ProviderError::Failed),
-                            };
-                            pcm.fill(0);
-                            result
-                        }
-                        Err(_) => {
-                            let _ = tx.send(Event::Done(
-                                utterance_id,
-                                Err(ProviderError::Failed),
-                                started.elapsed().as_millis() as u64,
-                            ));
-                            return;
-                        }
-                    };
-                    let _ = tx.send(Event::Done(
-                        utterance_id,
-                        result,
-                        started.elapsed().as_millis() as u64,
-                    ));
-                });
+                active = Some(start_request(
+                    utterance_id,
+                    pcm_path,
+                    root.clone(),
+                    adapter.clone(),
+                    tx.clone(),
+                ));
             }
             Event::Request(AsrRequest::Cancel { utterance_id }) => {
                 if let Some((id, flag, replied)) = &mut active {
                     if *id == utterance_id && !*replied {
                         flag.store(true, Ordering::SeqCst);
                         *replied = true;
+                    }
+                }
+                for entry in &mut deferred {
+                    if let Deferred::Transcribe { id, cancelled, .. } = entry {
+                        if *id == utterance_id {
+                            *cancelled = true;
+                        }
                     }
                 }
             }
@@ -512,7 +566,7 @@ pub fn serve_connection<A: Adapter>(
                             "too many controls",
                         ));
                     }
-                    deferred.push_back(op);
+                    deferred.push_back(Deferred::Control(op));
                 } else {
                     control(&mut stream, &adapter, op)?;
                 }
@@ -538,8 +592,35 @@ pub fn serve_connection<A: Adapter>(
                         };
                         send(&mut stream, &response)?;
                     }
-                    while let Some(op) = deferred.pop_front() {
-                        control(&mut stream, &adapter, op)?;
+                    while let Some(entry) = deferred.pop_front() {
+                        match entry {
+                            Deferred::Control(op) => control(&mut stream, &adapter, op)?,
+                            Deferred::Transcribe {
+                                id,
+                                path,
+                                cancelled: true,
+                            } => {
+                                let _ = path;
+                                send(&mut stream, &AsrResponse::Cancelled { utterance_id: id })?;
+                            }
+                            Deferred::Transcribe {
+                                id,
+                                path,
+                                cancelled: false,
+                            } => {
+                                if peer_closed(&stream) {
+                                    return Ok(());
+                                }
+                                active = Some(start_request(
+                                    id,
+                                    path,
+                                    root.clone(),
+                                    adapter.clone(),
+                                    tx.clone(),
+                                ));
+                                break;
+                            }
+                        }
                     }
                 }
             }

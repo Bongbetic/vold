@@ -213,6 +213,331 @@ fn executable_rejects_untrusted_launch_inputs() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn launch_rejects_loader_separators_and_dynamic_tokens() {
+    let root = std::env::temp_dir().join(format!("vold-launch-special-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for p in [root.clone(), root.join("vold"), root.join("vold/tmp")] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for name in [
+        "worker;unsafe",
+        "worker$ORIGIN",
+        "worker$LIB",
+        "worker$PLATFORM",
+    ] {
+        let launch = root.join("vold").join(name);
+        for p in [
+            launch.clone(),
+            launch.join("loader"),
+            launch.join("loader/lib"),
+            launch.join("cwd"),
+        ] {
+            std::fs::create_dir(&p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("VOLD_ASR_LAUNCH_DIR", &launch)
+            .env("LD_LIBRARY_PATH", launch.join("loader/lib"))
+            .current_dir(launch.join("cwd"))
+            .spawn()
+            .unwrap();
+        let mut status = None;
+        for _ in 0..100 {
+            if let Some(done) = child.try_wait().unwrap() {
+                status = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(
+            status.is_some_and(|s| !s.success()),
+            "unsafe launch accepted"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+struct SerialFixture {
+    started: std::sync::mpsc::Sender<u8>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+impl Adapter for SerialFixture {
+    fn warmup(&mut self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn transcribe(&mut self, pcm: &[u8], _: &AtomicBool) -> Result<String, ProviderError> {
+        self.started.send(pcm[0]).unwrap();
+        if pcm[0] == 1 {
+            self.release.recv().unwrap();
+        }
+        Ok(format!("result-{}", pcm[0]))
+    }
+}
+#[test]
+fn cancelled_active_request_allows_one_serial_successor() {
+    let root = std::env::temp_dir().join(format!("vold-asr-successor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut a = store.create(11, &[1], Duration::from_millis(1)).unwrap();
+    let mut b = store.create(12, &[2], Duration::from_millis(1)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (started, observed) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(SerialFixture {
+                started,
+                release: blocked,
+            })),
+        )
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":11,\"pcm_path\":\"{}\"}}",
+        a.worker_path().display()
+    )
+    .unwrap();
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":11}}").unwrap();
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":12,\"pcm_path\":\"{}\"}}",
+        b.worker_path().display()
+    )
+    .unwrap();
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":13,\"pcm_path\":\"unused\"}}"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"utterance_id\":13") && line.contains("\"code\":\"BUSY\""));
+    assert!(observed.try_recv().is_err());
+    release.send(()).unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"status\":\"cancelled\",\"utterance_id\":11}\n");
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(v["utterance_id"] == 12 && v["status"] == "ok" && v["text"] == "result-2");
+    drop(reader);
+    drop(client);
+    worker.join().unwrap().unwrap();
+    a.cleanup().unwrap();
+    b.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pending_cancellation_preserves_controls_and_never_starts_inference() {
+    let root = std::env::temp_dir().join(format!("vold-asr-pending-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut a = store.create(21, &[1], Duration::from_millis(1)).unwrap();
+    let mut b = store.create(22, &[2], Duration::from_millis(1)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (started, observed) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(SerialFixture {
+                started,
+                release: blocked,
+            })),
+        )
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":21,\"pcm_path\":\"{}\"}}",
+        a.worker_path().display()
+    )
+    .unwrap();
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":21}}").unwrap();
+    writeln!(client, "{{\"op\":\"warmup\"}}").unwrap();
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":22,\"pcm_path\":\"{}\"}}",
+        b.worker_path().display()
+    )
+    .unwrap();
+    writeln!(client, "{{\"op\":\"unload\"}}").unwrap();
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":22}}").unwrap();
+    // Barrier: a third request is rejected only after B and its cancellation arrived.
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":23,\"pcm_path\":\"unused\"}}"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"utterance_id\":23") && line.contains("\"code\":\"BUSY\""));
+    release.send(()).unwrap();
+    for expected in [
+        "{\"status\":\"cancelled\",\"utterance_id\":21}\n",
+        "{\"op\":\"warmup\",\"status\":\"ready\"}\n",
+        "{\"status\":\"cancelled\",\"utterance_id\":22}\n",
+        "{\"op\":\"unload\",\"status\":\"ok\"}\n",
+    ] {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, expected);
+    }
+    assert!(observed.try_recv().is_err());
+    drop(reader);
+    drop(client);
+    worker.join().unwrap().unwrap();
+    a.cleanup().unwrap();
+    b.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn disconnect_discards_queued_successor() {
+    let root = std::env::temp_dir().join(format!("vold-asr-pending-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut a = store.create(31, &[1], Duration::from_millis(1)).unwrap();
+    let mut b = store.create(32, &[2], Duration::from_millis(1)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (started, observed) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(SerialFixture {
+                started,
+                release: blocked,
+            })),
+        )
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":31,\"pcm_path\":\"{}\"}}",
+        a.worker_path().display()
+    )
+    .unwrap();
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":31}}").unwrap();
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":32,\"pcm_path\":\"{}\"}}",
+        b.worker_path().display()
+    )
+    .unwrap();
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":33,\"pcm_path\":\"unused\"}}"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"utterance_id\":33"));
+    drop(reader);
+    drop(client);
+    worker.join().unwrap().unwrap();
+    release.send(()).unwrap();
+    assert!(observed.recv_timeout(Duration::from_millis(100)).is_err());
+    a.cleanup().unwrap();
+    b.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn duplicate_pending_request_closes_connection_without_starting_it() {
+    let root =
+        std::env::temp_dir().join(format!("vold-asr-pending-duplicate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut a = store.create(41, &[1], Duration::from_millis(1)).unwrap();
+    let mut b = store.create(42, &[2], Duration::from_millis(1)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let (started, observed) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(SerialFixture {
+                started,
+                release: blocked,
+            })),
+        )
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":41,\"pcm_path\":\"{}\"}}",
+        a.worker_path().display()
+    )
+    .unwrap();
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":41}}").unwrap();
+    for _ in 0..2 {
+        writeln!(
+            client,
+            "{{\"op\":\"transcribe\",\"utterance_id\":42,\"pcm_path\":\"{}\"}}",
+            b.worker_path().display()
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        worker.join().unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    release.send(()).unwrap();
+    assert!(observed.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(client);
+    a.cleanup().unwrap();
+    b.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 struct Lifecycle(std::sync::mpsc::Sender<&'static str>);
 impl Adapter for Lifecycle {
     fn warmup(&mut self) -> Result<(), ProviderError> {

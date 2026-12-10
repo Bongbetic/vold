@@ -168,9 +168,9 @@ fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
             .with_conv_max_workspace(false)
             .build()
             .error_on_failure()])
-        .map_err(|_| {
+        .map_err(|error| {
             diagnostic("ep_registration", graph_name(kind));
-            ProviderError::CudaInitFailed
+            init_error(&error)
         })?;
     #[cfg(test)]
     let report_counts = || {
@@ -194,10 +194,7 @@ fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
             }
         }
         diagnostic("session_commit", graph_name(kind));
-        match classify_ort(&error, false) {
-            DecoderError::CudaOom => ProviderError::CudaOom,
-            _ => ProviderError::CudaInitFailed,
-        }
+        init_error(&error)
     })?;
     let guard = collector
         .lock()
@@ -211,6 +208,12 @@ fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
         ProviderError::CudaInitFailed
     })?;
     Ok(candidate)
+}
+fn init_error(error: &ort::Error) -> ProviderError {
+    match classify_ort(error, false) {
+        DecoderError::CudaOom => ProviderError::CudaOom,
+        _ => ProviderError::CudaInitFailed,
+    }
 }
 // Backend diagnostics are never logged or exposed; recognize only CUDA's explicit allocation error.
 fn classify_ort(error: &ort::Error, cancelled: bool) -> DecoderError {
@@ -665,6 +668,31 @@ mod tests {
             ),
             DecoderError::GraphFailed
         );
+    }
+    #[test]
+    fn registration_errors_keep_narrow_redacted_wire_codes() {
+        for (error, expected) in [
+            (ort::Error::new("CUDA failure 2: out of memory private"), "{\"status\":\"error\",\"utterance_id\":42,\"code\":\"CUDA_OOM\",\"message\":\"CUDA provider out of memory\"}"),
+            (ort::Error::new("CUDA failure 20: out of memory private"), "{\"status\":\"error\",\"utterance_id\":42,\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}"),
+        ] {
+            let mapped = init_error(&error);
+            assert_eq!(serde_json::to_string(&mapped.response(42)).unwrap(), expected);
+            struct Failing(ProviderError);
+            impl crate::Adapter for Failing {
+                fn warmup(&mut self) -> Result<(), ProviderError> { Err(self.0) }
+                fn unload(&mut self) {}
+                fn transcribe(&mut self, _: &[u8], _: &AtomicBool) -> Result<String, ProviderError> { Err(self.0) }
+            }
+            let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+            crate::control(&mut server, &Arc::new(Mutex::new(Failing(mapped))), crate::Control::Warmup).unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut client), &mut line).unwrap();
+            let expected_warmup = match mapped {
+                ProviderError::CudaOom => "{\"op\":\"warmup\",\"status\":\"error\",\"code\":\"CUDA_OOM\",\"message\":\"CUDA provider out of memory\"}\n",
+                _ => "{\"op\":\"warmup\",\"status\":\"error\",\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n",
+            };
+            assert_eq!(line, expected_warmup);
+        }
     }
     /// Explicit opt-in only: reads pinned local assets and initializes CUDA.
     #[test]
