@@ -44,9 +44,10 @@ impl Production {
                 ProviderError::CudaInitFailed
             })?;
             let graphs = CudaGraphs::open_production(runtime, &self.view)?;
-            runtime.verify()?;
+            runtime.verify_candidate()?;
             self.pipeline = Some(Pipeline::new(graphs, vocabulary));
         }
+        runtime.verify_candidate()?;
         self.pipeline.as_mut().ok_or(ProviderError::CudaInitFailed)
     }
 }
@@ -63,7 +64,7 @@ impl Adapter for Production {
         }
         let result = self.ready()?.transcribe(pcm, cancel);
         let runtime = crate::native::runtime(&self.home, &self.view)?;
-        runtime.verify()?;
+        runtime.verify_candidate()?;
         result
     }
 }

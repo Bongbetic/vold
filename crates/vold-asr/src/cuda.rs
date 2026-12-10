@@ -297,7 +297,7 @@ impl CudaGraphs {
                 .inspect_err(|_| crate::diagnostic("graph_path", 3))?,
         };
         let graphs = Self::open(paths)?;
-        runtime.verify()?;
+        runtime.verify_candidate()?;
         Ok(graphs)
     }
     /// Only trusted provisioning can supply the opaque generation; no public

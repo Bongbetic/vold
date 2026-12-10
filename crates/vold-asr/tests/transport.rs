@@ -382,6 +382,7 @@ fn collect_qualification_diagnostics(mut input: impl std::io::Read) -> Vec<Strin
         "native_load",
         "maps_read",
         "maps_pinned",
+        "maps_cuda_provider",
         "maps_system",
         "tokens_open",
         "tokens_parse",

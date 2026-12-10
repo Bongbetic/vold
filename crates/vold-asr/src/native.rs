@@ -55,6 +55,19 @@ fn check_pinned_maps(
     Ok(())
 }
 
+fn check_cuda_provider_maps(
+    maps: &str,
+    expected: &HashMap<String, Identity>,
+    required: &HashSet<Identity>,
+) -> Result<(), ProviderError> {
+    let provider = expected
+        .get("libonnxruntime_providers_cuda.so")
+        .ok_or(ProviderError::CudaInitFailed)?;
+    let mut with_provider = required.clone();
+    with_provider.insert(*provider);
+    check_pinned_maps(maps, expected, &with_provider)
+}
+
 use crate::generation::{ProductionGeneration, NATIVE_LIBRARIES};
 use libloading::os::unix::Library;
 use std::{
@@ -86,7 +99,6 @@ const LOAD_ORDER: &[&str] = &[
     "libcudnn.so.9",
     "libonnxruntime.so.1.22.0",
     "libonnxruntime_providers_shared.so",
-    "libonnxruntime_providers_cuda.so",
 ];
 fn load_native(path: &Path) -> Result<Library, ProviderError> {
     if !path.is_absolute() {
@@ -161,6 +173,17 @@ impl NativeRuntime {
     pub(crate) fn verify(&self) -> Result<(), ProviderError> {
         self.verify_at(0)
     }
+    pub(crate) fn verify_candidate(&self) -> Result<(), ProviderError> {
+        let maps = std::fs::read_to_string("/proc/self/maps").map_err(|_| {
+            crate::diagnostic("maps_read", 0);
+            ProviderError::CudaInitFailed
+        })?;
+        check_cuda_provider_maps(&maps, &self.expected, &self.required)
+            .inspect_err(|_| crate::diagnostic("maps_cuda_provider", 0))?;
+        verify_system_mappings(&maps, &self.expected)
+            .inspect_err(|_| crate::diagnostic("maps_system", 0))
+    }
+
     fn verify_at(&self, component: usize) -> Result<(), ProviderError> {
         let maps = std::fs::read_to_string("/proc/self/maps").map_err(|_| {
             crate::diagnostic("maps_read", component);
@@ -308,6 +331,38 @@ mod tests {
             .unwrap();
         assert!(status.success());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cuda_provider_must_be_mapped_before_readiness() {
+        assert!(NATIVE_LIBRARIES.contains(&"libonnxruntime_providers_cuda.so"));
+        assert!(!LOAD_ORDER.contains(&"libonnxruntime_providers_cuda.so"));
+        let provider = Identity {
+            device: libc::makedev(8, 1),
+            inode: 202,
+        };
+        let core = Identity {
+            device: libc::makedev(8, 1),
+            inode: 101,
+        };
+        let expected = HashMap::from([
+            ("libonnxruntime_providers_cuda.so".to_owned(), provider),
+            ("core.so".to_owned(), core),
+        ]);
+        let required = HashSet::from([core]);
+        let before = "100-200 r-xp 0 08:01 101 /private/core.so\n";
+        let after =
+            format!("{before}200-300 r-xp 0 08:01 202 /private/libonnxruntime_providers_cuda.so\n");
+        assert!(check_cuda_provider_maps(before, &expected, &required).is_err());
+        assert!(check_cuda_provider_maps(&after, &expected, &required).is_ok());
+        assert!(check_cuda_provider_maps(
+            &after.replace("08:01 202", "08:01 303"),
+            &expected,
+            &required
+        )
+        .is_err());
+        let extra =
+            format!("{after}300-400 r-xp 0 08:01 404 /other/libonnxruntime_providers_cuda.so\n");
+        assert!(check_cuda_provider_maps(&extra, &expected, &required).is_err());
     }
     #[test]
     fn accepts_exact_mappings_and_rejects_missing_or_substituted_identity() {
