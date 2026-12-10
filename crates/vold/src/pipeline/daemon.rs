@@ -43,6 +43,7 @@ pub struct DaemonPipeline<S, V> {
     asr_task: Option<mpsc::Receiver<AsrWarmupResult>>,
     llama_task: Option<mpsc::Receiver<io::Result<ManagedLlama>>>,
     asr_fault: Option<AsrControl>,
+    terminal: Option<(u64, StageOutcome)>,
     home: PathBuf,
     runtime: PathBuf,
     asr_executable: PathBuf,
@@ -118,6 +119,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             asr_task: None,
             llama_task: None,
             asr_fault: None,
+            terminal: None,
             home: home.into(),
             runtime: runtime.into(),
             asr_executable: asr_executable.into(),
@@ -149,6 +151,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     }
     pub fn destination(&self) -> Option<&MemoryDestination> {
         self.stage.as_ref().map(StagePipeline::destination)
+    }
+    pub fn take_terminal(&mut self) -> Option<(u64, StageOutcome)> {
+        self.terminal.take()
     }
     pub fn notices(&self) -> &[PipelineNotice] {
         &self.notices
@@ -296,7 +301,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     }
     pub fn start(&mut self, id: u64, deadline: Deadline) -> io::Result<StartOutcome> {
         self.poll_workers();
-        if self.active.is_some() {
+        if self.active.is_some() || self.terminal.is_some() {
             return Ok(StartOutcome::Busy);
         }
         if self.asr_breaker.is_open() {
@@ -326,9 +331,32 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         self.active = Some(id);
         Ok(StartOutcome::Recording)
     }
+    fn settle_warmup_fault(&mut self) -> io::Result<()> {
+        if let (Some(id), Some(fault)) = (self.active, self.asr_fault) {
+            self.capture
+                .as_mut()
+                .expect("capture owner")
+                .cancel(id)
+                .map_err(|_| io::Error::other("capture cancel failed"))?;
+            self.active = None;
+            self.asr_fault = None;
+            self.clear_notice(id);
+            self.terminal = Some((
+                id,
+                match fault {
+                    AsrControl::CudaUnavailable => StageOutcome::CudaUnavailable,
+                    AsrControl::Timeout => StageOutcome::AsrTimeout,
+                    AsrControl::Crashed => StageOutcome::AsrCrashed,
+                    _ => StageOutcome::AsrFailed,
+                },
+            ));
+        }
+        Ok(())
+    }
     /// Reap completed warmup tasks without delaying capture or control input.
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> io::Result<()> {
         self.poll_workers();
+        self.settle_warmup_fault()
     }
     pub fn cancel_capture(
         &mut self,
@@ -458,6 +486,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     /// Run periodic lifecycle work with the daemon's monotonic clock.
     pub fn tick(&mut self, now: Instant, deadline: Deadline) -> io::Result<()> {
         self.poll_workers();
+        self.settle_warmup_fault()?;
         self.schedule_llama(deadline);
         if self.asr_retry.is_some_and(|retry| now >= retry) && !self.asr_breaker.is_open() {
             self.schedule_asr(0, deadline)?;

@@ -1717,13 +1717,14 @@ fn worker_recovery_is_independent_and_caps_backoff_until_reset() {
 
 #[test]
 fn private_result_stream_is_not_inherited_by_child() {
-    use std::os::fd::AsRawFd;
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     use vold::pipeline::private_result_stream;
     let root = home();
     let path = root.join("result");
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&path)
         .unwrap();
     let fd = file.as_raw_fd();
@@ -1968,5 +1969,145 @@ f.readline()
         StageOutcome::Delivered { .. }
     ));
     daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_discards_active_capture_when_warmup_reports_cuda_failure() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageOutcome, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source(Arc<AtomicBool>);
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            panic!("capture should be discarded")
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    std::fs::write(&script, r##"#!/usr/sbin/python3
+import os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0);f.readline();f.write(b'{"op":"warmup","status":"error","code":"CUDA_OOM","message":"redacted"}\n');f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source(cancelled.clone()),
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    assert!(matches!(
+        daemon.start(910, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    let until = Instant::now() + Duration::from_secs(2);
+    let result = loop {
+        daemon.tick(Instant::now(), deadline()).unwrap();
+        if let Some(value) = daemon.take_terminal() {
+            break value;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(result.0, 910);
+    assert!(matches!(result.1, StageOutcome::CudaUnavailable));
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(matches!(
+        daemon.start(911, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn private_result_stream_accepts_only_private_file_or_pipe() {
+    use std::{
+        fs::OpenOptions,
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::{
+                fs::{OpenOptionsExt, PermissionsExt},
+                net::UnixStream,
+            },
+        },
+    };
+    use vold::pipeline::private_result_stream;
+    let root = home();
+    let private = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("private"))
+        .unwrap();
+    assert!(private_result_stream(private).is_ok());
+    let public_path = root.join("public");
+    let public = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&public_path)
+        .unwrap();
+    std::fs::set_permissions(&public_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(private_result_stream(public).is_err());
+    let mut pair = [0; 2];
+    assert_eq!(unsafe { libc::pipe(pair.as_mut_ptr()) }, 0);
+    let read = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+    assert!(private_result_stream(write.into()).is_ok());
+    drop(read);
+    let fifo = root.join("public-fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let public_fifo = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    assert!(private_result_stream(public_fifo).is_err());
+    let (socket, _) = UnixStream::pair().unwrap();
+    let socket: OwnedFd = socket.into();
+    assert!(private_result_stream(socket.into()).is_err());
+    for fd in [1, 2] {
+        let duplicate = unsafe { libc::dup(fd) };
+        assert!(duplicate >= 0);
+        let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        assert!(private_result_stream(duplicate.into()).is_err());
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
