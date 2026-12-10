@@ -109,6 +109,9 @@ fn reference() -> Result<(), ()> {
             return Err(());
         }
         last_id = Some(request.id);
+        if !request.pcm_path.is_absolute() {
+            return Err(());
+        }
         let mut bytes = Vec::new();
         File::open(&request.pcm_path)
             .map_err(|_| ())?
