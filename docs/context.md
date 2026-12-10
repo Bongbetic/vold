@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #4 and #6–#21 open. #2, #3 and #5 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed on `bong/spec-1`. #4 has transport, PCM proof, TDT, frontend and guarded CUDA graph code saved on `bong/ticket-4` at `cd0560a`. Native Rust qualification still fails at initialization/teardown. #6 fixture code is saved at `c2aa549` on `bong/ticket-6`; it owns the trusted production model/runtime generation required by #4. The candidate inventory has been staged and diagnostic CUDA accuracy recovered with graph optimizations disabled. After the owner's manual reboot, check host driver/NVML and resume #6 before production #4 wiring. Pipeline integration #7 depends on #4 and #6.
+- Active tickets: #4 and #7–#21 open. #2, #3, #5 and #6 closed after checks and independent review.
+- Current milestone / goal: M1, core offline pipeline. Workspace, contracts, capture, cleanup and the verified 35-file model/runtime installer landed on `bong/spec-1`. #4 is correcting Rust CUDA initialization and integrating the trusted generation. The post-reboot RTX 2050 diagnostic sampled a maximum of 1698 MiB while decoding the 120-second fixture. Exact peak and native Rust qualification remain open. Pipeline integration #7 follows #4.
 
 ## Architecture Snapshot
 
@@ -30,5 +30,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - 2026-12-10: Run one implementer at a time. Close settled panes after preserving their handoffs and commits; start independent reviewer and advisor panes only as needed.
 
 ## Known Gotchas
+
+- First-install durability includes new ancestor directory links. [Sync first-install directory entries](learnings/sync-first-install-directory-entries.md)
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
