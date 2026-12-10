@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Offline M1 evidence validation primitives. No model output is logged."""
 import collections
+import hashlib
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import subprocess
+import stat
+import signal
 import tempfile
+import threading
+import time
 
 CATEGORIES = ('negation', 'number', 'identifier', 'literal_like', 'self_correction')
 PROFILES = ('code', 'prompt', 'document')
 HEX = re.compile(r'^[0-9a-f]{64}$')
-TOKEN = re.compile(r"--[\w-]+|[\w]+(?:[-_][\w]+)*", re.UNICODE)
+TOKEN = re.compile(r"--[\w-]+|[\w]+(?:[-_\'’][\w]+)*", re.UNICODE)
 
 
 def words(text):
-    return TOKEN.findall(text.casefold())
+    return TOKEN.findall(text.casefold().replace('’', "'"))
 
 
 def word_error_counts(reference, observed):
@@ -70,28 +76,55 @@ def validate_corpus(corpus):
     return {'clips': len(clips), 'categories': dict(cats), 'profiles': dict(profiles)}
 
 
+def _contains_sequence(tokens, phrase):
+    needle = words(phrase)
+    return bool(needle) and any(tokens[i:i + len(needle)] == needle for i in range(len(tokens) - len(needle) + 1))
+
+
 def golden_case(case, output, raw_asr):
-    """Conservative contextual oracle: compare all lexical tokens, not a substring."""
+    """Score the typed protected claim in context, independently of surface wording."""
     if not isinstance(output, str) or not isinstance(raw_asr, str):
         return False
-    if words(output) != words(case['oracle']):
+    tokens = words(output)
+    category = case['category']
+    required = case['required']
+    if category == 'negation':
+        return (_contains_sequence(tokens, 'not ' + required[1] + ' the ' + required[2])
+                and tokens.count('not') == 1 and tokens.count(required[1]) == 1
+                and not any(x in {'never', 'cannot', 'dont'} for x in tokens))
+    if category == 'number':
+        numbers = ('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty')
+        number_map = {name: str(index) for index, name in enumerate(numbers)}
+        observed = [number_map.get(x, x) for x in tokens if x in number_map or x.isdecimal()]
+        normalized = [number_map.get(x, x) for x in tokens]
+        return observed == [number_map[required[0]]] and _contains_sequence(normalized, number_map[required[0]] + ' ' + required[1])
+    if category == 'identifier':
+        flags = re.findall(r'(?<![\w-])--[A-Za-z0-9][A-Za-z0-9_-]*(?![\w-])', output)
+        return flags == [required[1]] and _contains_sequence(tokens, required[0] + ' with ' + required[1])
+    if category == 'literal_like':
+        for i, token in enumerate(tokens):
+            if token == 'like' and tokens[i:i + 2] == ['like', required[1]]:
+                return not any(x in {'not', 'never', 'dislike', 'dont', "don't"} for x in tokens[max(0, i - 3):i])
         return False
-    if case['category'] == 'identifier':
-        for value in case['required']:
-            if value.startswith('--') and not re.search(r'(?<![\w-])' + re.escape(value) + r'(?![\w-])', output):
-                return False
-    if case['category'] == 'profile':
+    if category == 'self_correction':
+        return (_contains_sequence(tokens, 'order ' + ' '.join(required))
+                and all(not _contains_sequence(tokens, x) for x in case['forbidden'])
+                and not any(x in {'not', 'never', 'dont', "don't"} for x in tokens))
+    if category == 'profile':
+        if any(x in {'not', 'never', 'dont', "don't"} for x in tokens):
+            return False
+        expected = words(case['oracle'])
+        if not (_contains_sequence(tokens, expected[1] + ' the ' + required[0])
+                and _contains_sequence(tokens, 'before ' + required[1] + ' arrive')):
+            return False
         trimmed, original = output.strip(), raw_asr.strip()
         if not trimmed or not original:
             return False
         if case['profile'] == 'code':
-            if trimmed[0].isupper() != original[0].isupper():
-                return False
-            if bool(re.search(r'[.!?]$', trimmed)) != bool(re.search(r'[.!?]$', original)):
-                return False
-        elif not trimmed[0].isupper() or not re.search(r'[.!?]$', trimmed):
-            return False
-    return True
+            return (trimmed[0].isupper() == original[0].isupper()
+                    and (trimmed[-1] if trimmed[-1] in '.!?' else '') == (original[-1] if original[-1] in '.!?' else ''))
+        return trimmed[0].isupper() and bool(re.search(r'[.!?]$', trimmed))
+    return False
 
 
 def classify_provisional(value, target):
@@ -100,7 +133,12 @@ def classify_provisional(value, target):
     return 'owner_decision_required'
 
 
-def completion(runs):
+def record_digest(record):
+    data = json.dumps(record, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def completion(runs, replay_pins=None):
     eligible = completed = 0
     for run in runs:
         status = run['status']
@@ -113,11 +151,233 @@ def completion(runs):
             reason = run.get('fallback_reason')
             if type(total) is not int or total < fallback or (status == 'delivered' and total < 1) or (fallback > 0) != (reason is not None):
                 raise ValueError('inconsistent fallback observation')
-        if status != 'cancelled' and duration >= 150:
+        if duration == 0 and status in {'cuda_unavailable', 'asr_timeout', 'asr_crashed', 'asr_failed', 'failed'}:
+            replay = run.get('eligibility_replay')
+            if not isinstance(replay, dict) or not isinstance(replay_pins, dict) or run.get('capture_observed') is not True:
+                raise ValueError('missing eligible capture observation')
+            required = ('input_sha256', 'executable_sha256', 'model_sha256', 'runtime_sha256')
+            if replay.get('kind') != 'verified_silero_replay' or any(
+                not isinstance(replay.get(k), str) or not HEX.fullmatch(replay[k]) or replay[k] != replay_pins.get(k, run.get('pcm_sha256') if k == 'input_sha256' else None)
+                for k in required
+            ) or replay['input_sha256'] != run.get('pcm_sha256'):
+                raise ValueError('mismatched replay provenance')
+            samples = replay.get('samples')
+            if type(samples) is not int or samples < 0 or samples > 1_920_000:
+                raise ValueError('invalid replay sample count')
+            body = {key: value for key, value in replay.items() if key != 'digest'}
+            if replay.get('digest') != record_digest(body):
+                raise ValueError('corrupted replay observation')
+            eligible_audio = samples >= 2400
+        else:
+            eligible_audio = duration >= 150
+        if status != 'cancelled' and eligible_audio:
             eligible += 1
             if status == 'delivered' and fallback == 0:
                 completed += 1
     return completed, eligible
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with pathlib.Path(path).open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest()
+
+
+def _private_directory(path):
+    path = pathlib.Path(path)
+    metadata = path.lstat()
+    if not path.is_absolute() or not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+        raise ValueError('unsafe private directory')
+    return path
+
+
+def materialize_audio(corpus, destination, ids):
+    validate_corpus(corpus)
+    destination = _private_directory(destination)
+    if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
+        raise ValueError('invalid materialization selection')
+    selected = {item['id']: item for item in corpus['clips']}
+    if any(ident not in selected for ident in ids):
+        raise ValueError('unknown fixture')
+    recipe_path = pathlib.Path(__file__).resolve().parents[1] / 'fixtures' / 'golden' / 'make_corpus.py'
+    spec = importlib.util.spec_from_file_location('vold_golden_recipe', recipe_path)
+    recipe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(recipe)
+    if corpus.get('tools_sha256') != recipe.TOOLS or corpus.get('voice_sha256') != recipe.ASSETS:
+        raise ValueError('mismatched synthesis pins')
+    recipe.verify_tools()
+    produced = {}
+    for ident in ids:
+        case = selected[ident]
+        output = destination / (ident + '.pcm')
+        if output.exists() or output.is_symlink():
+            raise ValueError('fixture already exists')
+        with tempfile.TemporaryDirectory(dir=destination) as temp:
+            generated = pathlib.Path(temp) / 'clip.pcm'
+            recipe.synthesize(case['spoken'], generated)
+            if generated.stat().st_size != case['pcm_bytes'] or file_digest(generated) != case['pcm_sha256']:
+                raise ValueError('fixture digest mismatch')
+            generated.chmod(0o600)
+            os.link(generated, output)
+        produced[ident] = output
+    return produced
+
+
+def namespace_observation():
+    return {'uid': os.geteuid(), 'userns_inode': os.stat('/proc/self/ns/user').st_ino,
+            'netns_inode': os.stat('/proc/self/ns/net').st_ino}
+
+
+def namespace_baseline():
+    baseline = {'schema': 1, **namespace_observation()}
+    baseline['digest'] = record_digest(baseline)
+    return baseline
+
+
+def validate_namespace_baseline(baseline, observed):
+    if not isinstance(baseline, dict) or baseline.get('schema') != 1 or not isinstance(observed, dict):
+        raise ValueError('missing namespace baseline')
+    body = {key: value for key, value in baseline.items() if key != 'digest'}
+    if baseline.get('digest') != record_digest(body):
+        raise ValueError('corrupt namespace baseline')
+    for key in ('uid', 'userns_inode', 'netns_inode'):
+        if type(baseline.get(key)) is not int or type(observed.get(key)) is not int or baseline[key] < 0 or observed[key] < 0:
+            raise ValueError('invalid namespace identity')
+    if baseline['uid'] != observed['uid'] or baseline['userns_inode'] != observed['userns_inode'] or baseline['netns_inode'] == observed['netns_inode']:
+        raise ValueError('UID-preserving isolated network namespace required')
+    return True
+
+
+def parse_netdev(text):
+    interfaces = {}
+    for line in text.splitlines():
+        if ':' not in line:
+            continue
+        name, fields = line.split(':', 1)
+        values = fields.split()
+        name = name.strip()
+        if not name or name in interfaces or len(values) < 16 or not all(x.isdecimal() for x in values[:16]):
+            raise ValueError('invalid network counters')
+        interfaces[name] = {'rx_packets': int(values[1]), 'tx_packets': int(values[9])}
+    if not interfaces:
+        raise ValueError('missing network counters')
+    return interfaces
+
+
+def _packet_snapshot():
+    return parse_netdev(pathlib.Path('/proc/net/dev').read_text())
+
+
+def _process_sample(root_pid, runtime):
+    """A sampled tree snapshot; transient exits make this sample incomplete."""
+    pending, seen, processes = [root_pid], set(), []
+    complete = True
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            base = pathlib.Path('/proc') / str(pid)
+            values = {}
+            for line in (base / 'status').read_text().splitlines():
+                key, _, value = line.partition(':')
+                if key in ('Uid', 'VmRSS'):
+                    values[key] = value.split()
+            uid = int(values['Uid'][1])
+            rss = int(values['VmRSS'][0]) * 1024
+            netns = (base / 'ns/net').stat().st_ino
+            userns = (base / 'ns/user').stat().st_ino
+            children = (base / 'task' / str(pid) / 'children').read_text().split()
+            pending.extend(int(child) for child in children)
+            processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns})
+        except (OSError, KeyError, ValueError, IndexError):
+            complete = False
+    sockets = {}
+    for name in ('asr.sock', 'llm.sock'):
+        try:
+            meta = (pathlib.Path(runtime) / 'vold' / name).lstat()
+            sockets[name] = {'socket': stat.S_ISSOCK(meta.st_mode), 'mode': stat.S_IMODE(meta.st_mode),
+                             'uid': meta.st_uid, 'dev': meta.st_dev, 'ino': meta.st_ino}
+        except FileNotFoundError:
+            continue
+        except OSError:
+            complete = False
+    return {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
+
+
+def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None):
+    """Run one persistent production stream; controlled fixtures are labelled separately."""
+    if mode not in ('reference', 'controlled') or profile not in ('default', *PROFILES):
+        raise ValueError('invalid collector mode')
+    private = _private_directory(private_dir)
+    for path in (binary, home, runtime, asr):
+        if not pathlib.Path(path).is_absolute():
+            raise ValueError('absolute paths required')
+    if mode == 'reference':
+        validate_namespace_baseline(baseline, namespace_observation())
+    if not isinstance(requests, list) or not requests or len(requests) > 5000:
+        raise ValueError('invalid request count')
+    ids = []
+    for request in requests:
+        ident, path = request.get('id'), pathlib.Path(request.get('pcm_path', ''))
+        if type(ident) is not int or ident < 0 or not path.is_absolute() or not path.is_file() or file_digest(path) != request.get('pcm_sha256'):
+            raise ValueError('invalid or altered fixture')
+        ids.append(ident)
+    if ids != sorted(set(ids)):
+        raise ValueError('request IDs must be unique and increasing')
+    binary_hash, asr_hash = file_digest(binary), file_digest(asr)
+    payload = ''.join(json.dumps({'id': item['id'], 'pcm_path': item['pcm_path']}) + '\n' for item in requests).encode()
+    if len(payload) > 4_000_000:
+        raise ValueError('request batch too large')
+    packet_before = _packet_snapshot()
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        result_path = pathlib.Path(temp) / 'results.ndjson'
+        fd = os.open(result_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            command = [str(binary), '--reference-stream', str(home), str(runtime), str(asr), str(fd), profile]
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       pass_fds=(fd,), env={}, start_new_session=True)
+            samples, stop_sampling = [], threading.Event()
+            def sample():
+                while not stop_sampling.is_set():
+                    samples.append(_process_sample(process.pid, runtime))
+                    if len(samples) >= 100_000:
+                        break
+                    stop_sampling.wait(0.05)
+            monitor = threading.Thread(target=sample)
+            monitor.start()
+            try:
+                process.communicate(payload, timeout=max(30, len(requests) * 35))
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise ValueError('reference stream timed out')
+            finally:
+                stop_sampling.set()
+                monitor.join()
+            if process.returncode != 0:
+                raise ValueError('reference stream failed')
+            if os.fstat(fd).st_size > 50_000_000:
+                raise ValueError('reference result too large')
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as stream:
+                results = [json.loads(line) for line in stream]
+        finally:
+            os.close(fd)
+    packet_after = _packet_snapshot()
+    if len(results) != len(requests) or [x.get('utterance_id') for x in results] != ids:
+        raise ValueError('reference result correlation failed')
+    if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
+        raise ValueError('reference inputs changed during collection')
+    return {'provenance': {'mode': mode, 'binary_sha256': binary_hash, 'asr_sha256': asr_hash,
+                           'profile': profile, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
+                           'userns_inode': os.stat('/proc/self/ns/user').st_ino, 'uid': os.geteuid()},
+            'packet_before': packet_before, 'packet_after': packet_after,
+            'sample_interval_ms': 50, 'process_samples': samples,
+            'requests': requests, 'results': results}
 
 
 def run_driver(requests):
@@ -150,7 +410,7 @@ def run_driver(requests):
     return results
 
 
-def score_golden(corpus, runs):
+def score_golden(corpus, runs, replay_pins=None):
     validate_corpus(corpus)
     if not isinstance(runs, list):
         raise ValueError('missing golden runs')
@@ -165,20 +425,21 @@ def score_golden(corpus, runs):
         by_id[ident] = run
     if set(by_id) != {case['id'] for case in corpus['clips']}:
         raise ValueError('incomplete golden case coverage')
-    completed, eligible = completion(runs)
+    completed, eligible = completion(runs, replay_pins)
     totals = collections.Counter()
     failures = collections.Counter()
-    edits = word_count = 0
+    edits = word_count = missing_raw = 0
     for case in corpus['clips']:
         run = by_id[case['id']]
         label = case['profile'] if case['category'] == 'profile' else case['category']
         totals[label] += 1
         raw = run['raw_asr']
         if not isinstance(raw, str):
-            raise ValueError('missing raw ASR observation')
-        n_edits, n_words = word_error_counts(case['asr_reference'], raw)
-        edits += n_edits
-        word_count += n_words
+            missing_raw += 1
+        else:
+            n_edits, n_words = word_error_counts(case['asr_reference'], raw)
+            edits += n_edits
+            word_count += n_words
         if run['status'] != 'delivered' or run['fallback_chunks'] != 0 or not golden_case(case, run['text'], raw):
             failures[label] += 1
     accuracy_pass = all(failures[x] == 0 for x in ('negation', 'number', 'identifier'))
@@ -186,7 +447,7 @@ def score_golden(corpus, runs):
     accuracy_pass &= failures['self_correction'] * 100 <= totals['self_correction'] * 10
     accuracy_pass &= all(failures[p] * 100 <= totals[p] * 10 for p in PROFILES)
     return {'accuracy_pass': bool(accuracy_pass), 'totals': dict(totals), 'failures': dict(failures),
-            'raw_wer_edits': edits, 'raw_wer_words': word_count,
+            'raw_wer_edits': edits, 'raw_wer_words': word_count, 'raw_wer_missing': missing_raw,
             'completed': completed, 'eligible': eligible,
             'completion_pass': eligible > 0 and completed * 10 >= eligible * 9}
 

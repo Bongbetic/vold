@@ -9,6 +9,9 @@ if len(sys.argv) != 2:
     sys.exit(2)
 try:
     path = pathlib.Path(sys.argv[1])
+    if not path.is_file():
+        print(json.dumps({'reference_pass': False, 'status': 'missing reference evidence'}, sort_keys=True))
+        sys.exit(1)
     if path.stat().st_size > 50_000_000:
         raise ValueError('oversized evidence')
     evidence = json.loads(path.read_text())

@@ -36,7 +36,8 @@ def cases():
     for value, obj in zip(VALUES, OBJECTS):
         add('number', 'default', f'please order {value} {obj}', f'Please order {value} {obj}.', [value, obj])
     for flag, subject in zip(FLAGS, SUBJECTS):
-        add('identifier', 'default', f'run {subject} with {flag}', f'Run {subject} with {flag}.', [subject, flag])
+        spoken_flag = 'dash dash ' + flag[2:].replace('-', ' dash ')
+        add('identifier', 'default', f'run {subject} with {spoken_flag}', f'Run {subject} with {flag}.', [subject, flag])
     for obj in OBJECTS:
         add('literal_like', 'default', f'i like {obj} in the garden', f'I like {obj} in the garden.', ['like', obj])
     for i, obj in enumerate(OBJECTS):
@@ -68,7 +69,7 @@ def verify_tools():
 
 
 def synthesize(text, destination):
-    with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         wav = pathlib.Path(tmp) / 'clip.wav'
         subprocess.run(['flite', '-voice', 'slt', '-t', text, '-o', str(wav)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(wav), '-ar', '16000', '-ac', '1', '-f', 's16le', str(destination)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

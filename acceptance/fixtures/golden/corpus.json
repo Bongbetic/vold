@@ -640,301 +640,301 @@
       "id": "g041",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run server with --force",
-      "asr_reference": "run server with --force",
+      "spoken": "run server with dash dash force",
+      "asr_reference": "run server with dash dash force",
       "oracle": "Run server with --force.",
       "required": [
         "server",
         "--force"
       ],
       "forbidden": [],
-      "pcm_sha256": "77d8bf72081c94225f5f4d8aaa8c4d64fc6797943e5ef663e00c15f56994eba3",
-      "pcm_bytes": 46240
+      "pcm_sha256": "919feed45bc53d0268146c97e8b6bddf5b78129489843be2e05e8043d8ff5a0a",
+      "pcm_bytes": 63520
     },
     {
       "id": "g042",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run backup with --verbose",
-      "asr_reference": "run backup with --verbose",
+      "spoken": "run backup with dash dash verbose",
+      "asr_reference": "run backup with dash dash verbose",
       "oracle": "Run backup with --verbose.",
       "required": [
         "backup",
         "--verbose"
       ],
       "forbidden": [],
-      "pcm_sha256": "029fa648a069dec2e6a31400d3a5a2b059563235fb2e18496111f4fb933f344a",
-      "pcm_bytes": 58080
+      "pcm_sha256": "4002f4540c564fcd26e6f2d42149a0e96c0c6edcdbd3f024223f120b5055897f",
+      "pcm_bytes": 78880
     },
     {
       "id": "g043",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run meeting with --quiet",
-      "asr_reference": "run meeting with --quiet",
+      "spoken": "run meeting with dash dash quiet",
+      "asr_reference": "run meeting with dash dash quiet",
       "oracle": "Run meeting with --quiet.",
       "required": [
         "meeting",
         "--quiet"
       ],
       "forbidden": [],
-      "pcm_sha256": "cbde16a38f787240dcd918230715609ae6cb0e6dd7ed0edd2d39a87a5ea1273e",
-      "pcm_bytes": 51040
+      "pcm_sha256": "079a27e6c18ed8620f4534b3c1d90be427173aaa3dc13ffc2f336d1c55ac597a",
+      "pcm_bytes": 68320
     },
     {
       "id": "g044",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run package with --dry-run",
-      "asr_reference": "run package with --dry-run",
+      "spoken": "run package with dash dash dry dash run",
+      "asr_reference": "run package with dash dash dry dash run",
       "oracle": "Run package with --dry-run.",
       "required": [
         "package",
         "--dry-run"
       ],
       "forbidden": [],
-      "pcm_sha256": "088d4f8031c8e3698ff08bbc42bff852041414c5449f0d7441583e1f241c8ac0",
-      "pcm_bytes": 55360
+      "pcm_sha256": "a24052ce0b3cc3d59bc8ab9191b01da39112e1ddc27bd3a20f895252a68858fb",
+      "pcm_bytes": 81600
     },
     {
       "id": "g045",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run report with --no-cache",
-      "asr_reference": "run report with --no-cache",
+      "spoken": "run report with dash dash no dash cache",
+      "asr_reference": "run report with dash dash no dash cache",
       "oracle": "Run report with --no-cache.",
       "required": [
         "report",
         "--no-cache"
       ],
       "forbidden": [],
-      "pcm_sha256": "18fe6d6528fd0fa9efa3f3d78114141ce95d694798ac9ec3faee83f68dac199c",
-      "pcm_bytes": 65280
+      "pcm_sha256": "1b3112f43000e7f0b0e5cc8fb9801d9fb9bcd36be8e39feb09a1dce6241e7753",
+      "pcm_bytes": 89440
     },
     {
       "id": "g046",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run database with --offline",
-      "asr_reference": "run database with --offline",
+      "spoken": "run database with dash dash offline",
+      "asr_reference": "run database with dash dash offline",
       "oracle": "Run database with --offline.",
       "required": [
         "database",
         "--offline"
       ],
       "forbidden": [],
-      "pcm_sha256": "0900481d51c86f5ee503b43e54ab6b126ac8315fdcb976fe1ab9806bdc227b1c",
-      "pcm_bytes": 69280
+      "pcm_sha256": "329845aacbd23777d524af6a4cfe56be756f9dc7c75c8848ce70294c83ed4190",
+      "pcm_bytes": 83520
     },
     {
       "id": "g047",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run project with --locked",
-      "asr_reference": "run project with --locked",
+      "spoken": "run project with dash dash locked",
+      "asr_reference": "run project with dash dash locked",
       "oracle": "Run project with --locked.",
       "required": [
         "project",
         "--locked"
       ],
       "forbidden": [],
-      "pcm_sha256": "c639ce8cea7f1b18689d623ee4a8a9b8ec920c840db13c319df0f142ac672430",
-      "pcm_bytes": 53920
+      "pcm_sha256": "dba9d3ff90961cc4a6dbdccbb6f96d97df3a2f91846b87fab4eae2dfc4a5c542",
+      "pcm_bytes": 73600
     },
     {
       "id": "g048",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run invoice with --release",
-      "asr_reference": "run invoice with --release",
+      "spoken": "run invoice with dash dash release",
+      "asr_reference": "run invoice with dash dash release",
       "oracle": "Run invoice with --release.",
       "required": [
         "invoice",
         "--release"
       ],
       "forbidden": [],
-      "pcm_sha256": "763e8b566150ce231fb7f8b9bceeea1a36cc3500a86687f85c28d15db27866ce",
-      "pcm_bytes": 57280
+      "pcm_sha256": "ca2ec35992e82a580980e8dd7d3c23a354f476b758591b1bc726dd77d84754cd",
+      "pcm_bytes": 76640
     },
     {
       "id": "g049",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run window with --all-targets",
-      "asr_reference": "run window with --all-targets",
+      "spoken": "run window with dash dash all dash targets",
+      "asr_reference": "run window with dash dash all dash targets",
       "oracle": "Run window with --all-targets.",
       "required": [
         "window",
         "--all-targets"
       ],
       "forbidden": [],
-      "pcm_sha256": "fb5ece3107cb31b0bd1600696d04380ab0b383d0b0043ead91ff8aeb281b8610",
-      "pcm_bytes": 58240
+      "pcm_sha256": "0e601a949be6e7d54903e36e7d873425edd33f5088949eb8b9d9f26e88a7c21b",
+      "pcm_bytes": 80960
     },
     {
       "id": "g050",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run process with --test-threads",
-      "asr_reference": "run process with --test-threads",
+      "spoken": "run process with dash dash test dash threads",
+      "asr_reference": "run process with dash dash test dash threads",
       "oracle": "Run process with --test-threads.",
       "required": [
         "process",
         "--test-threads"
       ],
       "forbidden": [],
-      "pcm_sha256": "af0fc49523629f89aa0f64ce37aee6a6ec0b0c368e7f26019026248578e136b2",
-      "pcm_bytes": 67520
+      "pcm_sha256": "17c951be777abd2b277a3e571023d1b3acabecb44be470a65c1d061d5b78876d",
+      "pcm_bytes": 91200
     },
     {
       "id": "g051",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run message with --no-default-features",
-      "asr_reference": "run message with --no-default-features",
+      "spoken": "run message with dash dash no dash default dash features",
+      "asr_reference": "run message with dash dash no dash default dash features",
       "oracle": "Run message with --no-default-features.",
       "required": [
         "message",
         "--no-default-features"
       ],
       "forbidden": [],
-      "pcm_sha256": "bb07f1078a00bceee160a5f841d1de4198a0ca1fbd666e31f960f658f1bce0e1",
-      "pcm_bytes": 85280
+      "pcm_sha256": "950453e7519c9998dfc4bbb80c255e1f414df1c058fb6a8d6bed70269ecf657d",
+      "pcm_bytes": 117760
     },
     {
       "id": "g052",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run client with --workspace",
-      "asr_reference": "run client with --workspace",
+      "spoken": "run client with dash dash workspace",
+      "asr_reference": "run client with dash dash workspace",
       "oracle": "Run client with --workspace.",
       "required": [
         "client",
         "--workspace"
       ],
       "forbidden": [],
-      "pcm_sha256": "25cb44c66977a6ab1be6bd8da4f324a44cfbf9458e69926e35bf803ccdd3efae",
-      "pcm_bytes": 68640
+      "pcm_sha256": "693be5bb223b56e26fb14a2ac371615cc5e98958b6340076b0b9aa1f7c59894d",
+      "pcm_bytes": 86720
     },
     {
       "id": "g053",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run release with --recursive",
-      "asr_reference": "run release with --recursive",
+      "spoken": "run release with dash dash recursive",
+      "asr_reference": "run release with dash dash recursive",
       "oracle": "Run release with --recursive.",
       "required": [
         "release",
         "--recursive"
       ],
       "forbidden": [],
-      "pcm_sha256": "f51f9258a80f98bcfc0cfbf3b94c352655b404ad85b3d29ad1752c8c43268d64",
-      "pcm_bytes": 68640
+      "pcm_sha256": "82b6c57b9ccfdfdf7670195f13cbe235423acf42da04d4175624c3e03131ef5d",
+      "pcm_bytes": 87840
     },
     {
       "id": "g054",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run network with --ignore-errors",
-      "asr_reference": "run network with --ignore-errors",
+      "spoken": "run network with dash dash ignore dash errors",
+      "asr_reference": "run network with dash dash ignore dash errors",
       "oracle": "Run network with --ignore-errors.",
       "required": [
         "network",
         "--ignore-errors"
       ],
       "forbidden": [],
-      "pcm_sha256": "e9bb19c1f7855900ea57aae52a5478c556e260d6597e42e83b5bd8ce0e8c1120",
-      "pcm_bytes": 62880
+      "pcm_sha256": "8cea96e3b94101c5acc6735970f6faf48f5dc9a4a80b6243d28ca7ca7c51e53f",
+      "pcm_bytes": 91520
     },
     {
       "id": "g055",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run service with --no-color",
-      "asr_reference": "run service with --no-color",
+      "spoken": "run service with dash dash no dash color",
+      "asr_reference": "run service with dash dash no dash color",
       "oracle": "Run service with --no-color.",
       "required": [
         "service",
         "--no-color"
       ],
       "forbidden": [],
-      "pcm_sha256": "3a4d0b9d33840e21245fa98c7865322689df4e4125cc77df7c9c0f49bfd6d02b",
-      "pcm_bytes": 65120
+      "pcm_sha256": "a24672cad722b1fcf46721fe4d0f26264f13cb23bc2a822c256167821ec741c9",
+      "pcm_bytes": 88640
     },
     {
       "id": "g056",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run ticket with --no-progress",
-      "asr_reference": "run ticket with --no-progress",
+      "spoken": "run ticket with dash dash no dash progress",
+      "asr_reference": "run ticket with dash dash no dash progress",
       "oracle": "Run ticket with --no-progress.",
       "required": [
         "ticket",
         "--no-progress"
       ],
       "forbidden": [],
-      "pcm_sha256": "996d26869931ec0add622e7c9c4bde100b49b79ec6c9a3973a16c28f0eb11534",
-      "pcm_bytes": 64480
+      "pcm_sha256": "c2d121c86b1c3496d8ec934938a172e4dab1e07a8e73f80ed881861141595e61",
+      "pcm_bytes": 89280
     },
     {
       "id": "g057",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run account with --read-only",
-      "asr_reference": "run account with --read-only",
+      "spoken": "run account with dash dash read dash only",
+      "asr_reference": "run account with dash dash read dash only",
       "oracle": "Run account with --read-only.",
       "required": [
         "account",
         "--read-only"
       ],
       "forbidden": [],
-      "pcm_sha256": "7223e0774cd7864b9d9adeeb4e1b43b24b6e283482cc273fdde376454234578a",
-      "pcm_bytes": 58880
+      "pcm_sha256": "744d1b2d13bf9e14608e6d81e29be7a1e9c6cb6c11fcdf16c74affa8868bcf98",
+      "pcm_bytes": 84640
     },
     {
       "id": "g058",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run folder with --skip-checks",
-      "asr_reference": "run folder with --skip-checks",
+      "spoken": "run folder with dash dash skip dash checks",
+      "asr_reference": "run folder with dash dash skip dash checks",
       "oracle": "Run folder with --skip-checks.",
       "required": [
         "folder",
         "--skip-checks"
       ],
       "forbidden": [],
-      "pcm_sha256": "f876c413ce69fdd8fc231291a5f7442168fd59828f9059a57a6fa8f6b5319315",
-      "pcm_bytes": 61760
+      "pcm_sha256": "b9e8e9f9b4d756770fd5cc3b82801478342135144ddb8eb522bccc1baa18f998",
+      "pcm_bytes": 84320
     },
     {
       "id": "g059",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run document with --strict-mode",
-      "asr_reference": "run document with --strict-mode",
+      "spoken": "run document with dash dash strict dash mode",
+      "asr_reference": "run document with dash dash strict dash mode",
       "oracle": "Run document with --strict-mode.",
       "required": [
         "document",
         "--strict-mode"
       ],
       "forbidden": [],
-      "pcm_sha256": "89e7e6442fdfd302539cfe15b004a14b0c9d1f632df23728724cc537f6f31862",
-      "pcm_bytes": 66560
+      "pcm_sha256": "f152a93491ab446ca3444916b706ea770c403e408434b108d097b033fdd2f1cd",
+      "pcm_bytes": 92320
     },
     {
       "id": "g060",
       "category": "identifier",
       "profile": "default",
-      "spoken": "run system with --version",
-      "asr_reference": "run system with --version",
+      "spoken": "run system with dash dash version",
+      "asr_reference": "run system with dash dash version",
       "oracle": "Run system with --version.",
       "required": [
         "system",
         "--version"
       ],
       "forbidden": [],
-      "pcm_sha256": "cfce9e1c4af83616174170e79ea6db37bf80aed8c359170ac796291601ad5b0f",
-      "pcm_bytes": 52640
+      "pcm_sha256": "d0e23572475c04dd57fea42f033c59d1d115f0d40b357b79f0a34dbb620cfc36",
+      "pcm_bytes": 71360
     },
     {
       "id": "g061",
