@@ -422,6 +422,19 @@ impl EventWire {
             } if *current_chunk == 0 || *current_chunk > *total_chunks => {
                 Err("invalid chunk progress")
             }
+            Self::TransientNotice {
+                code, duration_ms, ..
+            } => {
+                let expected = match code {
+                    NoticeCode::Busy => Some(1500),
+                    NoticeCode::MaxUtteranceWarning => Some(2000),
+                    NoticeCode::ColdWarmup => None,
+                };
+                if *duration_ms != expected {
+                    return Err("notice duration mismatch");
+                }
+                Ok(())
+            }
             Self::UtteranceCompleted {
                 utterance_id,
                 outcome,
@@ -441,6 +454,9 @@ impl EventWire {
                 let (expected_destination, expected_duration) = outcome.presentation();
                 if *destination != expected_destination || *duration_ms != expected_duration {
                     return Err("outcome destination or duration mismatch");
+                }
+                if *fallback_used && outcome.command_only() {
+                    return Err("command outcome cannot report fallback");
                 }
                 if *total_chunks == 0
                     || *fallback_chunks > *total_chunks
@@ -691,6 +707,21 @@ impl<'de> Deserialize<'de> for ControlResponse {
 }
 
 impl Outcome {
+    fn command_only(self) -> bool {
+        matches!(
+            self,
+            Self::CommandCopied
+                | Self::CommandAbortedClipboardChanged
+                | Self::CommandEmptyClipboard
+                | Self::CommandNonTextClipboard
+                | Self::CommandBlockedSensitiveClipboard
+                | Self::CommandTimeout
+                | Self::CommandInvalidOutput
+                | Self::SelectionTooLarge
+                | Self::PrivacyBlocked
+                | Self::LlmUnavailable
+        )
+    }
     /// Section 5 destination and display duration, not utterance elapsed time.
     pub fn presentation(self) -> (Destination, u64) {
         use Destination::*;
@@ -714,7 +745,8 @@ impl Outcome {
             | PrivacyNoDirectBackend
             | AsrCrash
             | AsrTimeout => (Discarded, 4000),
-            PartialTypingAborted | PartialTypingCancelled => (PartialKeys, 4500),
+            PartialTypingAborted => (PartialKeys, 4500),
+            PartialTypingCancelled => (PartialKeys, 3500),
             CommandTimeout | CommandInvalidOutput | LlmUnavailable => (None, 4500),
             SelectionTooLarge => (None, 4000),
             MicUnavailable => (None, 3500),

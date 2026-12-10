@@ -141,7 +141,7 @@ fn all_event_shapes_round_trip() {
         ("FOCUS_CHANGED_COPIED", "clipboard", 3500),
         ("NO_SPEECH", "none", 1500),
         ("CANCELLED", "discarded", 1500),
-        ("PARTIAL_TYPING_CANCELLED", "partial_keys", 4500),
+        ("PARTIAL_TYPING_CANCELLED", "partial_keys", 3500),
     ] {
         let input = format!(
             r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{dest}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":{duration}}}"#
@@ -345,5 +345,100 @@ fn review_display_mapping_and_reserved_exit_aliases() {
         roundtrip::<ControlResponse>(&format!(
             r#"{{"ok":false,"code":"{code}","exit_code":{exit_code},"message":"synthetic"}}"#
         ));
+    }
+}
+
+#[test]
+fn review_srs_section_five_outcome_rows() {
+    for (outcome, destination, duration) in [
+        ("PASTE_DISPATCHED", "window_paste", 1200),
+        ("TYPED_DIRECTLY", "window_keys", 1200),
+        ("COMMAND_COPIED", "clipboard", 2500),
+        ("CANCELLED", "discarded", 1500),
+        ("NO_SPEECH", "none", 1500),
+        ("DISPATCH_ABORTED_CLIPBOARD_CHANGED", "discarded", 3500),
+        ("COMMAND_ABORTED_CLIPBOARD_CHANGED", "discarded", 4000),
+        ("COMMAND_EMPTY_CLIPBOARD", "none", 3000),
+        ("COMMAND_NON_TEXT_CLIPBOARD", "none", 3000),
+        ("COMMAND_BLOCKED_SENSITIVE_CLIPBOARD", "none", 3500),
+        ("PRIVACY_ABORTED_POST_STAGE", "discarded", 4000),
+        ("TARGET_LOST_DISCARDED", "discarded", 4000),
+        ("TARGET_LOST_ABORTED_POST_STAGE", "discarded", 4000),
+        ("FOCUS_CHANGED_COPIED", "clipboard", 3500),
+        ("RECOVERY_BLOCKED_RICH_CLIPBOARD", "discarded", 4000),
+        ("FOCUS_CHANGED_DISCARDED", "discarded", 4000),
+        ("PARTIAL_TYPING_ABORTED", "partial_keys", 4500),
+        ("PARTIAL_TYPING_CANCELLED", "partial_keys", 3500),
+        ("COMMAND_TIMEOUT", "none", 4500),
+        ("COMMAND_INVALID_OUTPUT", "none", 4500),
+        ("SELECTION_TOO_LARGE", "none", 4000),
+        ("PRIVACY_BLOCKED", "none", 3500),
+        ("PRIVACY_NO_DIRECT_BACKEND", "discarded", 4000),
+        ("MIC_UNAVAILABLE", "none", 3500),
+        ("DEVICE_DISCONNECTED", "discarded", 3500),
+        ("ASR_CRASH", "discarded", 4000),
+        ("ASR_TIMEOUT", "discarded", 4000),
+        ("CUDA_UNAVAILABLE", "discarded", 4500),
+        ("LLM_UNAVAILABLE", "none", 4500),
+        ("NO_TARGET_WINDOW", "none", 3000),
+    ] {
+        let id = if outcome == "NO_TARGET_WINDOW" {
+            "null"
+        } else {
+            "42"
+        };
+        let input = format!(
+            r#"{{"event":"utterance_completed","utterance_id":{id},"outcome":"{outcome}","destination":"{destination}","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":{duration}}}"#
+        );
+        roundtrip::<Event>(&input);
+    }
+    let old = r#"{"event":"utterance_completed","utterance_id":42,"outcome":"PARTIAL_TYPING_CANCELLED","destination":"partial_keys","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4500}"#;
+    assert!(serde_json::from_str::<Event>(old).is_err());
+}
+
+#[test]
+fn review_srs_section_five_notice_durations() {
+    for (code, valid, invalid) in [
+        ("BUSY", "1500", "null"),
+        ("MAX_UTTERANCE_WARNING", "2000", "null"),
+        ("COLD_WARMUP", "null", "1500"),
+    ] {
+        let make = |duration: &str| {
+            format!(
+                r#"{{"event":"transient_notice","code":"{code}","utterance_id":42,"duration_ms":{duration},"output":"eDP-1"}}"#
+            )
+        };
+        roundtrip::<Event>(&make(valid));
+        assert!(
+            serde_json::from_str::<Event>(&make(invalid)).is_err(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn review_command_outcomes_never_report_fallback() {
+    for (outcome, destination, duration) in [
+        ("COMMAND_COPIED", "clipboard", 2500),
+        ("COMMAND_ABORTED_CLIPBOARD_CHANGED", "discarded", 4000),
+        ("COMMAND_EMPTY_CLIPBOARD", "none", 3000),
+        ("COMMAND_NON_TEXT_CLIPBOARD", "none", 3000),
+        ("COMMAND_BLOCKED_SENSITIVE_CLIPBOARD", "none", 3500),
+        ("COMMAND_TIMEOUT", "none", 4500),
+        ("COMMAND_INVALID_OUTPUT", "none", 4500),
+        ("SELECTION_TOO_LARGE", "none", 4000),
+        ("LLM_UNAVAILABLE", "none", 4500),
+        ("PRIVACY_BLOCKED", "none", 3500),
+    ] {
+        let make = |used: bool, reason: &str, count: u8| {
+            format!(
+                r#"{{"event":"utterance_completed","utterance_id":42,"outcome":"{outcome}","destination":"{destination}","fallback_used":{used},"fallback_reason":{reason},"fallback_chunks":{count},"total_chunks":1,"output":"eDP-1","duration_ms":{duration}}}"#
+            )
+        };
+        roundtrip::<Event>(&make(false, "null", 0));
+        assert!(
+            serde_json::from_str::<Event>(&make(true, "\"timeout\"", 1)).is_err(),
+            "{outcome}"
+        );
     }
 }
