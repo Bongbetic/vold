@@ -5,14 +5,14 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #2–#21 open. [#2](https://github.com/Bongbetic/vold/issues/2) is unblocked.
-- Current milestone / goal: M1, core offline pipeline. Plan published; implementation pending.
+- Active tickets: #3–#21 open. #2 closed after checks and independent API review.
+- Current milestone / goal: M1, core offline pipeline. Workspace and shared M1 contracts landed. Capture, ASR and cleanup are next.
 
 ## Architecture Snapshot
 
-- Source repository is documentation-only. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
+- Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
 - Planned architecture: Rust daemon and CLI, local ASR/LLM workers, DMS/Quickshell overlay. See SRS §§2–4, 6 and 8.
-- Cargo verification commands are configured; manifests and source are pending.
+- Cargo checks pass on the scaffold. Native PipeWire, CUDA/ORT, model artifacts and llama-server UDS still require qualification.
 
 ## Decision Log (ADRs)
 
