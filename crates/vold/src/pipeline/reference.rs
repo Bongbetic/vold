@@ -16,6 +16,8 @@ pub struct ReferenceResult {
     pub post_vad_ms: u128,
     pub asr_ms: u128,
     pub cleanup_ms: u128,
+    pub stop_to_stage2_done_us: Option<u128>,
+    pub chunk_durations_us: Option<Vec<u128>>,
     pub stop_to_terminal_ms: u128,
     pub trigger_to_terminal_ms: u128,
 }
@@ -83,6 +85,13 @@ impl<V: SpeechDetector> ReferenceRunner<V> {
             StageOutcome::AsrCrashed => ("asr_crashed", None, None, None),
             _ => ("failed", None, None, None),
         };
+        let stage2_done = timing
+            .stage2_done
+            .and_then(|end| end.checked_duration_since(stopped));
+        let chunk_durations_us = self
+            .pipeline
+            .stage_chunk_durations()
+            .map(|chunks| chunks.iter().map(|duration| duration.as_micros()).collect());
         Ok(ReferenceResult {
             utterance_id: id,
             status,
@@ -94,6 +103,8 @@ impl<V: SpeechDetector> ReferenceRunner<V> {
             post_vad_ms: timing.post_vad.as_millis(),
             asr_ms: timing.asr.as_millis(),
             cleanup_ms: timing.cleanup.as_millis(),
+            stop_to_stage2_done_us: stage2_done.map(|duration| duration.as_micros()),
+            chunk_durations_us,
             stop_to_terminal_ms: terminal.duration_since(stopped).as_millis(),
             trigger_to_terminal_ms: terminal.duration_since(trigger).as_millis(),
         })

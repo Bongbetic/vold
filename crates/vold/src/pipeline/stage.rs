@@ -136,6 +136,7 @@ pub struct StagePipeline<D, A> {
     llm_socket: PathBuf,
     raw_asr: Option<(u64, String)>,
     timing: StageTiming,
+    chunk_durations: Option<Vec<Duration>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -145,6 +146,8 @@ pub struct StageTiming {
     pub cleanup: Duration,
     pub total_chunks: usize,
     pub fallback_chunks: usize,
+    /// Validated result-ready instant, before watcher join or destination.
+    pub stage2_done: Option<Instant>,
 }
 impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn new(
@@ -162,6 +165,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             llm_socket,
             raw_asr: None,
             timing: StageTiming::default(),
+            chunk_durations: None,
         }
     }
     pub fn asr_exited(&mut self) -> io::Result<bool> {
@@ -176,6 +180,11 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn reset_scorer(&mut self) {
         self.raw_asr = None;
         self.timing = StageTiming::default();
+        self.chunk_durations = None;
+    }
+    /// Complete ordered long-chunk observations, or None when unavailable.
+    pub fn chunk_durations(&self) -> Option<&[Duration]> {
+        self.chunk_durations.as_deref()
     }
     pub fn take_raw_asr(&mut self) -> Option<(u64, String)> {
         self.raw_asr.take()
@@ -216,6 +225,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     ) -> io::Result<StageOutcome> {
         self.raw_asr = None;
         self.timing = StageTiming::default();
+        self.chunk_durations = None;
         let duration = lease.post_vad_duration();
         self.timing.post_vad = duration;
         let started = Instant::now();
@@ -254,9 +264,14 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
                 }
             });
             let result = cleanup.clean_dictation_managed(id, &text);
+            // Assembly is part of Stage 2: capture the endpoint only after the
+            // ordered final text exists, before joining the cancellation watcher.
+            let assembled = result.as_ref().ok().map(|value| value.text());
+            let stage2_done = assembled.as_ref().map(|_| Instant::now());
             done.store(true, Ordering::Release);
-            result
+            (result, assembled, stage2_done)
         });
+        let (result, assembled, stage2_done) = result;
         self.timing.cleanup = cleanup_started.elapsed();
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
@@ -275,8 +290,17 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        self.timing.stage2_done = stage2_done;
+        if duration > Duration::from_secs(15)
+            && cleanup.chunk_durations().len() == result.total_chunks()
+        {
+            self.chunk_durations = Some(cleanup.chunk_durations().to_vec());
+        }
         self.destination
-            .deliver(id, result.text())
+            .deliver(
+                id,
+                assembled.expect("successful cleanup has assembled text"),
+            )
             .map_err(|_| io::Error::other("destination failed"))?;
         *gate = true;
         self.raw_asr = Some((id, text));
@@ -305,6 +329,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     ) -> io::Result<StageOutcome> {
         self.raw_asr = None;
         self.timing = StageTiming::default();
+        self.chunk_durations = None;
         let duration = lease.post_vad_duration();
         self.timing.post_vad = duration;
         let started = Instant::now();
@@ -354,9 +379,14 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
                 },
             };
             let result = cleanup.run_command_managed(request);
+            let stage2_done = match &result {
+                Ok(Ok(_)) => Some(Instant::now()),
+                _ => None,
+            };
             done.store(true, Ordering::Release);
-            result
+            (result, stage2_done)
         });
+        let (result, stage2_done) = result;
         self.timing.cleanup = cleanup_started.elapsed();
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
@@ -373,6 +403,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        self.timing.stage2_done = stage2_done;
         self.destination
             .deliver(id, text)
             .map_err(|_| io::Error::other("destination failed"))?;
