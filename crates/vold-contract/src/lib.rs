@@ -415,6 +415,9 @@ impl EventWire {
                 }
                 Ok(())
             }
+            Self::AudioLevel { rms, .. } if !rms.is_finite() => {
+                Err("audio level RMS must be finite")
+            }
             Self::ChunkProgress {
                 current_chunk,
                 total_chunks,

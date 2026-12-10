@@ -487,3 +487,37 @@ fn advisor_producer_rejects_unchunked_outcome_with_multiple_chunks() {
     };
     assert!(Event::try_from(raw).is_err());
 }
+
+#[test]
+fn audio_level_rejects_nonfinite_and_roundtrips_finite_rms() {
+    use vold_contract::EventWire;
+    let accepted: Vec<&str> = [
+        ("NaN", f64::NAN),
+        ("positive infinity", f64::INFINITY),
+        ("negative infinity", f64::NEG_INFINITY),
+    ]
+    .into_iter()
+    .filter_map(|(name, rms)| {
+        Event::try_from(EventWire::AudioLevel {
+            utterance_id: 42,
+            rms,
+        })
+        .is_ok()
+        .then_some(name)
+    })
+    .collect();
+    assert!(accepted.is_empty(), "accepted non-finite RMS: {accepted:?}");
+    let event = Event::try_from(EventWire::AudioLevel {
+        utterance_id: 42,
+        rms: 0.42,
+    })
+    .ok()
+    .unwrap();
+    let encoded = serde_json::to_string(&event).unwrap();
+    assert_eq!(
+        encoded,
+        r#"{"event":"audio_level","utterance_id":42,"rms":0.42}"#
+    );
+    let decoded: Event = serde_json::from_str(&encoded).unwrap();
+    assert!(event == decoded);
+}
