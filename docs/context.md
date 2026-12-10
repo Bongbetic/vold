@@ -25,6 +25,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - 2026-12-10: The orchestrator consults the configured advisor for routine scope, dependency and implementation decisions and proceeds under owner delegation. Escalate consequential changes and explicit owner gates.
 
 - 2026-12-10: The owner approved qualification of NVIDIA Parakeet TDT 0.6B English v2 at `9101a7459da6186ac917a875916081d0e1189232` for T3/#4 and T5/#6, superseding the original-generation requirement for these tickets. Checkpoint SHA-256 is `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`. Evaluate the Sherpa FP16 export at `a6cc4e24ed264a93a17575dad416dacc4238497a`. CUDA-first behavior and all original SRS acceptance criteria apply. GPU qualification requires measured accuracy and peak VRAM on the RTX 2050. Rebooting or privileged host changes require separate approval.
+- 2026-12-10: The owner approved only verified integer/boolean shape and attention-mask bookkeeping on CPU, with all learned and floating-point inference on CUDA. Reject any unverified assignment. The pinned FP16 graphs require ORT graph optimizations disabled to avoid observed corruption. The owner will reboot manually once the orchestrator has preserved work and stopped the agents.
 
 - 2026-12-10: Run one implementer at a time. Close settled panes after preserving their handoffs and commits; start independent reviewer and advisor panes only as needed.
 
