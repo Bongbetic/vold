@@ -58,6 +58,10 @@ pub mod capture {
     }
 }
 pub mod supervision {
+    mod breaker;
+    mod launch;
+    pub use breaker::CrashWindow;
+    pub use launch::valid_loader_path;
     use std::time::{Duration, Instant};
     #[derive(Clone, Copy, Debug)]
     pub struct Deadline(pub Instant);
