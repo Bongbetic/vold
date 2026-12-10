@@ -46,6 +46,9 @@ impl<S: CaptureSource, V: SpeechDetector> CaptureController<S, V> {
         if self.active.is_some() {
             return Err(CaptureError::InvalidState);
         }
+        self.store
+            .retry_pending_cleanup()
+            .map_err(CaptureError::Storage)?;
         self.source.start().map_err(CaptureError::Source)?;
         self.active = Some(id);
         Ok(())
@@ -58,6 +61,14 @@ impl<S: CaptureSource, V: SpeechDetector> CaptureController<S, V> {
         } else {
             None
         }
+    }
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.store.has_pending_cleanup()
+    }
+    pub fn retry_pending_cleanup(&self) -> Result<(), CaptureError> {
+        self.store
+            .retry_pending_cleanup()
+            .map_err(CaptureError::Storage)
     }
     pub fn source_mut(&mut self) -> &mut S {
         &mut self.source

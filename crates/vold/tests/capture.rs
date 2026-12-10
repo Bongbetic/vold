@@ -769,3 +769,28 @@ fn partial_pcm_write_is_scrubbed_and_unlinked() {
     assert!(!root.join("vold/pcm-records/89.rec").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cleanup_preserves_replaced_recovery_record_and_retries() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use vold::capture::PcmStore;
+    let root = std::env::temp_dir().join(format!("vold-record-replaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(42, &[5, 6], Duration::from_secs(1)).unwrap();
+    let record = root.join("vold/pcm-records/42.rec");
+    let original = root.join("vold/pcm-records/held");
+    std::fs::rename(&record, &original).unwrap();
+    std::fs::write(&record, [0u8; 32]).unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(lease.cleanup().is_err());
+    assert_eq!(std::fs::read(&record).unwrap(), [0u8; 32]);
+    std::fs::remove_file(&record).unwrap();
+    std::fs::rename(&original, &record).unwrap();
+    lease.cleanup().unwrap();
+    assert!(!record.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

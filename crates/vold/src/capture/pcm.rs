@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 
@@ -35,29 +35,29 @@ fn fault(_: &'static str) -> io::Result<()> {
     Ok(())
 }
 
-/// A failed PCM write whose cleanup also failed; the lease retains retry authority.
+/// A failed PCM write and rollback. The store retains cleanup authority.
 pub struct PcmWriteError {
+    utterance_id: u64,
     write_error: io::Error,
     cleanup_error: io::Error,
-    lease: Option<PcmLease>,
 }
 impl PcmWriteError {
+    pub fn utterance_id(&self) -> u64 {
+        self.utterance_id
+    }
     pub fn write_error(&self) -> &io::Error {
         &self.write_error
     }
     pub fn cleanup_error(&self) -> &io::Error {
         &self.cleanup_error
     }
-    pub fn take_lease(&mut self) -> Option<PcmLease> {
-        self.lease.take()
-    }
 }
 impl std::fmt::Debug for PcmWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PcmWriteError")
+            .field("utterance_id", &self.utterance_id)
             .field("write_error", &self.write_error)
             .field("cleanup_error", &self.cleanup_error)
-            .field("lease_available", &self.lease.is_some())
             .finish()
     }
 }
@@ -65,8 +65,8 @@ impl std::fmt::Display for PcmWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "PCM write failed: {}; cleanup failed: {}",
-            self.write_error, self.cleanup_error
+            "PCM {} write failed: {}; cleanup failed: {}",
+            self.utterance_id, self.write_error, self.cleanup_error
         )
     }
 }
@@ -194,6 +194,7 @@ struct StoreInner {
 pub struct PcmStore {
     directory: PathBuf,
     inner: Arc<StoreInner>,
+    pending: Mutex<Option<Guard>>,
 }
 impl PcmStore {
     pub fn open(runtime: &Path) -> io::Result<Self> {
@@ -235,15 +236,41 @@ impl PcmStore {
                 _lock: lock,
                 started: AtomicU8::new(0),
             }),
+            pending: Mutex::new(None),
         })
     }
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+    pub fn has_pending_cleanup(&self) -> bool {
+        self.pending
+            .lock()
+            .map(|pending| pending.is_some())
+            .unwrap_or(true)
+    }
+    pub fn retry_pending_cleanup(&self) -> io::Result<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("PCM cleanup lock poisoned"))?;
+        Self::retry_slot(&mut pending)
+    }
+    fn retry_slot(pending: &mut Option<Guard>) -> io::Result<()> {
+        if let Some(guard) = pending.as_mut() {
+            guard.cleanup()?;
+            *pending = None;
+        }
+        Ok(())
+    }
     pub fn create(&self, id: u64, samples: &[i16], duration: Duration) -> io::Result<PcmLease> {
         if self.inner.started.load(Ordering::SeqCst) != 2 {
             return Err(invalid("startup sweep required"));
         }
+        let mut pending_slot = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("PCM cleanup lock poisoned"))?;
+        Self::retry_slot(&mut pending_slot)?;
         let filename = format!("{id}.pcm");
         let recordname = format!("{id}.rec");
         let file = openat(
@@ -309,16 +336,11 @@ impl PcmStore {
             return match guard.cleanup() {
                 Ok(()) => Err(write_error),
                 Err(cleanup_error) => {
-                    let lease = PcmLease {
-                        utterance_id: id,
-                        path,
-                        post_vad_duration: duration,
-                        guard: Some(guard),
-                    };
+                    *pending_slot = Some(guard);
                     Err(io::Error::other(PcmWriteError {
+                        utterance_id: id,
                         write_error,
                         cleanup_error,
-                        lease: Some(lease),
                     }))
                 }
             };
@@ -459,6 +481,19 @@ impl Guard {
         if self.stage == CleanupStage::PcmUnlinked {
             fault("tmp_sync")?;
             self.inner.tmp.sync_all()?;
+            let mut record = openat(
+                &self.inner.records,
+                OsStr::new(&self.recordname),
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0,
+            )?;
+            check(&record, false, 0o600)?;
+            let mut proof = [0u8; 32];
+            record.read_exact(&mut proof)?;
+            let mut extra = [0u8; 1];
+            if proof != self.expected || record.read(&mut extra)? != 0 {
+                return Err(invalid("PCM recovery record changed"));
+            }
             fault("record_unlink")?;
             unlinkat(&self.inner.records, OsStr::new(&self.recordname))?;
             self.stage = CleanupStage::RecordUnlinked;
@@ -495,19 +530,19 @@ mod fault_tests {
     fn failed_write_and_failed_scrub_return_retryable_authority() {
         let (path, store) = fixture();
         inject(&["pcm_write", "pcm_sync"]);
-        let mut error = match store.create(20, &[7; 100], Duration::from_secs(1)) {
+        let error = match store.create(20, &[7; 100], Duration::from_secs(1)) {
             Ok(_) => panic!("expected failure"),
             Err(e) => e,
         };
-        let error = error
-            .get_mut()
+        assert!(error
+            .get_ref()
             .unwrap()
-            .downcast_mut::<PcmWriteError>()
-            .unwrap();
-        let mut lease = error.take_lease().unwrap();
-        assert!(lease.worker_path().exists());
-        lease.cleanup().unwrap();
-        assert!(!lease.worker_path().exists());
+            .downcast_ref::<PcmWriteError>()
+            .is_some());
+        assert!(store.has_pending_cleanup());
+        assert!(store.directory().join("20.pcm").exists());
+        store.retry_pending_cleanup().unwrap();
+        assert!(!store.directory().join("20.pcm").exists());
         std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
@@ -563,18 +598,51 @@ mod fault_tests {
         let mut controller = CaptureController::new(Source, Vad, store);
         controller.start(31).unwrap();
         inject(&["pcm_write", "pcm_sync"]);
-        let mut error = match controller.finish(31) {
+        let error = match controller.finish(31) {
             Err(CaptureError::Storage(error)) => error,
             _ => panic!("expected storage failure"),
         };
-        let error = error
-            .get_mut()
+        assert!(error
+            .get_ref()
             .unwrap()
-            .downcast_mut::<PcmWriteError>()
+            .downcast_ref::<PcmWriteError>()
+            .is_some());
+        assert!(controller.has_pending_cleanup());
+        controller.retry_pending_cleanup().unwrap();
+        assert!(!path.join("vold/tmp/31.pcm").exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn store_retains_failed_cleanup_even_if_error_is_dropped() {
+        let (path, store) = fixture();
+        let sentinel = store.directory().join("unrelated");
+        std::fs::write(&sentinel, b"keep").unwrap();
+        let mut live = store
+            .create(98, &[123, 456], Duration::from_secs(1))
             .unwrap();
-        let mut lease = error.take_lease().unwrap();
-        lease.cleanup().unwrap();
-        assert!(!lease.worker_path().exists());
+        inject(&["pcm_write", "pcm_sync", "pcm_sync", "pcm_sync", "pcm_sync"]);
+        let error = match store.create(99, &[7; 100], Duration::from_secs(1)) {
+            Ok(_) => panic!("expected failure"),
+            Err(error) => error,
+        };
+        drop(error);
+        let mut reader = File::open(store.directory().join("99.pcm")).unwrap();
+        assert!(store.has_pending_cleanup());
+        assert!(store.create(100, &[1], Duration::from_secs(1)).is_err());
+        assert!(!store.directory().join("100.pcm").exists());
+        assert!(store.retry_pending_cleanup().is_err());
+        assert!(store.has_pending_cleanup());
+        assert!(store.retry_pending_cleanup().is_err());
+        assert!(store.has_pending_cleanup());
+        store.retry_pending_cleanup().unwrap();
+        assert!(!store.has_pending_cleanup());
+        assert!(!store.directory().join("99.pcm").exists());
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 0]);
+        assert_eq!(std::fs::read(live.worker_path()).unwrap(), [123, 0, 200, 1]);
+        live.cleanup().unwrap();
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
         std::fs::remove_dir_all(path).unwrap();
     }
 }
