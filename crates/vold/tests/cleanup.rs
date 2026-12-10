@@ -1849,13 +1849,13 @@ fn audit_protected_tokens_survive_model_fallback() {
     let result = pipeline
         .clean_dictation(
             1,
-            "um, don’t foo_bar’s 1–3 trillion --flag um. 42 um. no um! echo , um now",
+            "um, don’t foo_bar’s 1–3 trillion --flag um. 42 um. no um! echo , um now then um , wait and , um , continue",
             Deadline(Instant::now() + Duration::from_secs(2)),
         )
         .unwrap();
     assert_eq!(
         result.text(),
-        "don’t foo_bar’s 1–3 trillion --flag . 42 . no ! echo now"
+        "don’t foo_bar’s 1–3 trillion --flag . 42 . no ! echo now then wait and , continue"
     );
     assert_eq!(
         result.first_fallback_reason(),
@@ -2522,6 +2522,10 @@ fn review_filler_punctuation_disabled_and_fallback() {
             ("42 um.", "42 ."),
             ("no um!", "no !"),
             ("echo , um now", "echo now"),
+            ("echo um , now", "echo now"),
+            ("um , now", "now"),
+            ("echo , um , now", "echo , now"),
+            ("--flag um , 42", "--flag 42"),
         ] {
             assert_eq!(
                 pipeline

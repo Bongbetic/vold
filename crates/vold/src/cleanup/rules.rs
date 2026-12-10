@@ -529,7 +529,8 @@ fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String,
     let mut words: Vec<String> = Vec::new();
     let mut previous = String::new();
     let mut previous_protected = false;
-    for word in text.split_whitespace() {
+    let mut input = text.split_whitespace().peekable();
+    while let Some(word) = input.next() {
         let token = normalize(core(word));
         if !is_protected(word) && ["um", "uh", "er", "ah", "mm", "hmm"].contains(&token.as_str()) {
             if let Some((a, b)) = core_bounds(word) {
@@ -539,13 +540,16 @@ fn rule_clean(text: &str, profile: Profile, entries: &[Entry]) -> Result<String,
                     suffix.remove(0);
                 } else if prefix.ends_with(',') {
                     prefix.pop();
-                } else if let Some(last) = words.last_mut() {
-                    if !is_protected(last) && last.ends_with(',') {
-                        last.pop();
-                        if last.is_empty() {
-                            words.pop();
-                        }
+                } else if let Some(last) = words
+                    .last_mut()
+                    .filter(|last| !is_protected(last) && last.ends_with(','))
+                {
+                    last.pop();
+                    if last.is_empty() {
+                        words.pop();
                     }
+                } else if input.peek() == Some(&",") {
+                    input.next();
                 }
                 let punctuation = format!("{prefix}{suffix}");
                 if !punctuation.is_empty() {
