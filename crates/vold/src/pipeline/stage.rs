@@ -1,8 +1,6 @@
 use crate::{
     capture::PcmLease,
-    cleanup::{
-        Cleanup, CleanupPipeline, CommandFailure, CommandRequest, Entry, LlmAvailability, Profile,
-    },
+    cleanup::{CleanupPipeline, CommandFailure, CommandRequest, Entry, LlmAvailability, Profile},
     pipeline::FinalDestination,
     supervision::{AsrControl, AsrOutcome, AsrSession, Deadline, ManagedAsr},
 };
@@ -255,11 +253,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             });
-            let result = cleanup.clean_dictation(
-                id,
-                &text,
-                Deadline(Instant::now() + Duration::from_secs(6)),
-            );
+            let result = cleanup.clean_dictation_managed(id, &text);
             done.store(true, Ordering::Release);
             result
         });
@@ -359,8 +353,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
                     instruction: &instruction,
                 },
             };
-            let result =
-                cleanup.run_command(request, Deadline(Instant::now() + Duration::from_secs(6)));
+            let result = cleanup.run_command_managed(request);
             done.store(true, Ordering::Release);
             result
         });
