@@ -342,9 +342,14 @@ impl Cleanup for CleanupPipeline {
                 ..
             } => (instruction, Some(source)),
         };
+        let effective_profile = if source.is_some() {
+            Profile::Default
+        } else {
+            self.profile
+        };
         let prepared = match PreparedText::with_context(
             instruction,
-            self.profile,
+            effective_profile,
             &self.entries,
             source.unwrap_or(""),
         ) {
@@ -355,11 +360,17 @@ impl Cleanup for CleanupPipeline {
             Some(source) => format!("{}\n{}", source, prepared.input()),
             None => prepared.input().to_owned(),
         };
-        let system = if source.is_some() {
+        let task = if source.is_some() {
             "Transform the supplied source text according to the final instruction. Return only the transformed text. Preserve snippet sentinels exactly."
         } else {
             "Execute the drafting instruction. Return only the requested text. Preserve snippet sentinels exactly."
         };
+        let style = if effective_profile == Profile::Code {
+            "Keep original casing and final punctuation."
+        } else {
+            "Capitalize sentences and add final punctuation."
+        };
+        let system = format!("{task} {style}");
         let transport = LlmTransport::with_cancellation(&self.socket, self.cancellation.clone());
         let candidates = self
             .entries
@@ -368,7 +379,7 @@ impl Cleanup for CleanupPipeline {
             .collect::<Vec<_>>();
         let completion = BudgetPlanner::new(&transport)
             .plan_matching(
-                system,
+                &system,
                 &input,
                 instruction,
                 &candidates,

@@ -1158,7 +1158,7 @@ fn command_transform_preserves_source_and_enforces_400_token_boundary() {
             )
             .unwrap();
         if count == 400 {
-            assert_eq!(result, Ok("transformed".into()));
+            assert_eq!(result, Ok("transformed ".into()));
         } else {
             assert_eq!(result, Err(CommandFailure::SelectionTooLarge));
         }
@@ -1747,9 +1747,9 @@ fn audit_command_literal_selection_can_be_quoted_or_omitted() {
     for (output, expected) in [
         (
             "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_1__",
-            Some("__VOLD_SNIPPET_0__ BODY"),
+            Some("__VOLD_SNIPPET_0__ BODY "),
         ),
-        ("__VOLD_SNIPPET_1__", Some("BODY")),
+        ("__VOLD_SNIPPET_1__", Some("BODY ")),
         ("__VOLD_SNIPPET_0__", None),
         ("__VOLD_SNIPPET_1__ __VOLD_SNIPPET_1__", None),
         ("__VOLD_SNIPPET_1__ __VOLD_SNIPPET_2__", None),
@@ -1942,4 +1942,90 @@ fn audit_chunk_probe_failure_preserves_later_work() {
     assert_eq!(pipeline.progress(), &[(1, 3), (2, 3), (3, 3)]);
     stop.store(true, Ordering::SeqCst);
     assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+fn audit_command_uses_effective_profile_in_prompt_and_output() {
+    use vold::cleanup::{CleanupPipeline, CommandRequest, LlmAvailability};
+    for (profile, transform) in [
+        (Profile::Code, false),
+        (Profile::Default, false),
+        (Profile::Code, true),
+    ] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut measured = None;
+            for expected in [
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/apply-template",
+                "/tokenize",
+                "/v1/chat/completions",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut stream);
+                assert!(path.starts_with(&format!("POST {expected} ")));
+                if expected == "/apply-template" || expected == "/v1/chat/completions" {
+                    let system = body["messages"][0]["content"].as_str().unwrap();
+                    if let Some(ref previous) = measured {
+                        assert_eq!(previous, system);
+                    } else {
+                        measured = Some(system.to_owned());
+                    }
+                    if profile == Profile::Code && !transform {
+                        assert!(system.contains("Keep original casing and final punctuation"));
+                    } else {
+                        assert!(system.contains("Capitalize sentences and add final punctuation"));
+                    }
+                    if expected == "/v1/chat/completions" && transform {
+                        assert_eq!(body["messages"][1]["content"], "“source”\nsecond\nfix");
+                    }
+                }
+                respond(
+                    &mut stream,
+                    match expected {
+                        "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                        "/apply-template" => r#"{"prompt":"rendered"}"#,
+                        _ => {
+                            r#"{"choices":[{"message":{"content":"“Fixed”"},"finish_reason":"stop"}]}"#
+                        }
+                    },
+                );
+            }
+        });
+        let mut pipeline = CleanupPipeline::new(
+            profile,
+            vec![],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let request = if transform {
+            CommandRequest::FromClipboard {
+                utterance_id: 1,
+                instruction: "fix",
+                source: "“source”\nsecond",
+            }
+        } else {
+            CommandRequest::Draft {
+                utterance_id: 1,
+                instruction: "draft",
+            }
+        };
+        let result = pipeline
+            .run_command(request, Deadline(Instant::now() + Duration::from_secs(3)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            if profile == Profile::Code && !transform {
+                "\"Fixed\""
+            } else {
+                "“Fixed” "
+            }
+        );
+        server.join().unwrap();
+    }
 }
