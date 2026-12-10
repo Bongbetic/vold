@@ -6,7 +6,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
 - Active tickets: #4 and #6–#21 open. #2, #3 and #5 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed on `bong/spec-1`. #4 is qualifying the approved English Parakeet v2 checkpoint and a pinned FP16 export. #6 fixture implementation is saved at `c2aa549` on `bong/ticket-6`, with eight tests passing in an isolated network namespace on Void. Production provisioning awaits complete verified pins and trusted per-user config and storage wiring. Pipeline integration #7 depends on #4 and #6.
+- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed on `bong/spec-1`. #4 has transport, PCM proof, TDT, frontend and guarded CUDA graph code saved on `bong/ticket-4` at `cd0560a`. Native Rust qualification still fails at initialization/teardown. #6 fixture code is saved at `c2aa549` on `bong/ticket-6`; it owns the trusted production model/runtime generation required by #4. The candidate inventory has been staged and diagnostic CUDA accuracy recovered with graph optimizations disabled. After the owner's manual reboot, check host driver/NVML and resume #6 before production #4 wiring. Pipeline integration #7 depends on #4 and #6.
 
 ## Architecture Snapshot
 
