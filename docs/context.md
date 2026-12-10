@@ -25,6 +25,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - 2026-12-10: Owner confirmed SRS v3.6 requires the original NVIDIA Parakeet TDT 0.6B English model generation. Exact checkpoint and ONNX export provenance remain open.
 
+- 2026-12-10: Run one implementer at a time. Close settled panes after preserving their handoffs and commits; start independent reviewer and advisor panes only as needed.
+
 ## Known Gotchas
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
