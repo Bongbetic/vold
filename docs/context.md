@@ -5,15 +5,15 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #4 and #7–#21 open. #2, #3, #5 and #6 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, contracts, capture, cleanup and the verified 35-file model/runtime installer landed on `bong/spec-1`. #4’s real CUDA worker passed the trusted-generation smoke on the RTX 2050: 0.53% word error on six public clips, 1796 MiB sampled device peak and 1742 MiB sampled worker peak. The #4 gate passed. NVIDIA accounting measured the standalone worker’s lifetime peak at 1742 MiB. Integrated pipeline #7 follows #4, with M1 acceptance still open.
+- Active tickets: #7–#21 open. #2–#6 closed after checks and independent review.
+- Current milestone / goal: M1 offline pipeline integration in #7. Capture, cleanup, the verified 35-file model store and the CUDA ASR worker landed on `bong/spec-1`. The standalone RTX 2050 worker reached a driver-accounted peak of 1742 MiB and scored 0.53% word error across six public clips. Integrated M1 acceptance remains open.
 
 ## Architecture Snapshot
 
 - Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
 - Planned architecture: Rust daemon and CLI, local ASR/LLM workers, DMS/Quickshell overlay. See SRS §§2–4, 6 and 8.
 - Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. The pinned CUDA ASR worker, graph assignment guard and private runtime passed worker-level qualification; see [Parakeet qualification](research/2026-12-10-parakeet-v2-qualification.md).
-- After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. NVIDIA accounting established the standalone worker peak during a temporary run enabled by the owner.
+- After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. The owner restored the previous disabled NVIDIA accounting setting after the standalone worker measurement.
 
 ## Decision Log (ADRs)
 
@@ -32,5 +32,6 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Known Gotchas
 
 - First-install durability includes new ancestor directory links. [Sync first-install directory entries](learnings/sync-first-install-directory-entries.md)
+- ONNX Runtime must initialize its CUDA provider before the worker verifies its mapping. [Initialize the CUDA provider through ONNX Runtime](learnings/initialize-cuda-provider-through-ort.md)
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
