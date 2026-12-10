@@ -42,6 +42,9 @@ pub mod capture {
                 )),
             }
         }
+        pub(crate) fn is_owned(&self) -> bool {
+            self.guard.is_some()
+        }
         pub fn utterance_id(&self) -> u64 {
             self.utterance_id
         }
@@ -58,6 +61,16 @@ pub mod capture {
     }
 }
 pub mod supervision {
+    mod asr;
+    mod asr_launch;
+    mod breaker;
+    mod launch;
+    mod llama;
+    pub use asr::{AsrControl, AsrOutcome, AsrSession};
+    pub use asr_launch::ManagedAsr;
+    pub use breaker::{CrashWindow, WorkerRecovery};
+    pub use launch::valid_loader_path;
+    pub use llama::ManagedLlama;
     use std::time::{Duration, Instant};
     #[derive(Clone, Copy, Debug)]
     pub struct Deadline(pub Instant);
@@ -271,6 +284,18 @@ pub mod cleanup {
     }
 }
 pub mod pipeline {
+    mod daemon;
+    mod fixture;
+    mod reference;
+    mod result_stream;
+    mod stage;
+    pub use daemon::{DaemonPipeline, PipelineNotice, StartOutcome};
+    pub use fixture::{reference_profile, FixtureCapture};
+    pub use reference::{ReferenceResult, ReferenceRunner};
+    pub use result_stream::private_result_stream;
+    pub use stage::{
+        CancellationResult, StageAsr, StageCancellation, StageOutcome, StagePipeline, StageTiming,
+    };
     pub trait FinalDestination {
         type Error;
         fn deliver(&mut self, utterance_id: u64, text: String) -> Result<(), Self::Error>;
