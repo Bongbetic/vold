@@ -5,3 +5,11 @@ edition = "2021"
 
 [dependencies]
 vold-contract.workspace = true
+libc = "=0.2.186"
+serde_json.workspace = true
+serde.workspace = true
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
+libloading = "=0.8.9"
+rustfft = "=6.4.1"
+sha2 = "=0.10.9"
+vold = { path = "../vold", default-features = false }
