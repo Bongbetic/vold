@@ -139,6 +139,15 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    mod engine;
+    pub use engine::{CleanupPipeline, LlmAvailability};
+    mod budget;
+    pub use budget::{BudgetEntry, BudgetError, BudgetMode, BudgetPlan, BudgetPlanner};
+    mod transport;
+    pub use transport::{CancellationHandle, ChatCompletion, LlmTransport, TransportError};
+    mod rules;
+    pub use rules::{Entry, PreparationError, PreparedText, Profile, RuleCleaner};
+    pub mod validation;
     use crate::supervision::Deadline;
     use vold_contract::FallbackReason;
     pub struct ChunkResult {
@@ -191,6 +200,7 @@ pub mod cleanup {
         Timeout,
         Truncated,
         InvalidOutput,
+        SelectionTooLarge,
         Cancelled,
     }
     pub enum CleanupResult {
