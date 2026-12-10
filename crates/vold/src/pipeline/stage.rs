@@ -53,6 +53,7 @@ pub enum StageOutcome {
         fallback_reason: Option<FallbackReason>,
     },
     Cancelled,
+    NoSpeech,
     AsrTimeout,
     CudaUnavailable,
     AsrCrashed,
@@ -63,6 +64,7 @@ pub enum StageOutcome {
 /// Worker owner used by the stage. Production keeps the managed launch tree;
 /// a session can be supplied by controlled local child fixtures.
 pub trait StageAsr {
+    fn exited(&mut self) -> io::Result<bool>;
     fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl>;
     fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl>;
     fn transcribe(
@@ -74,6 +76,9 @@ pub trait StageAsr {
     fn terminate(&mut self) -> io::Result<()>;
 }
 impl StageAsr for AsrSession {
+    fn exited(&mut self) -> io::Result<bool> {
+        AsrSession::exited(self)
+    }
     fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
         AsrSession::warmup(self, deadline, utterance_id)
     }
@@ -93,6 +98,11 @@ impl StageAsr for AsrSession {
     }
 }
 impl StageAsr for ManagedAsr {
+    fn exited(&mut self) -> io::Result<bool> {
+        self.session()
+            .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
+            .exited()
+    }
     fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
         self.session()
             .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
@@ -131,6 +141,7 @@ pub struct StagePipeline<D, A> {
 
 #[derive(Default, Clone, Copy)]
 pub struct StageTiming {
+    pub post_vad: Duration,
     pub asr: Duration,
     pub cleanup: Duration,
 }
@@ -151,6 +162,9 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             raw_asr: None,
             timing: StageTiming::default(),
         }
+    }
+    pub fn asr_exited(&mut self) -> io::Result<bool> {
+        self.asr.exited()
     }
     pub fn destination(&self) -> &D {
         &self.destination
@@ -202,6 +216,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         self.raw_asr = None;
         self.timing = StageTiming::default();
         let duration = lease.post_vad_duration();
+        self.timing.post_vad = duration;
         let started = Instant::now();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
         self.timing.asr = started.elapsed();
@@ -292,6 +307,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         self.raw_asr = None;
         self.timing = StageTiming::default();
         let duration = lease.post_vad_duration();
+        self.timing.post_vad = duration;
         let started = Instant::now();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
         self.timing.asr = started.elapsed();

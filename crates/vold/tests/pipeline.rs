@@ -1794,14 +1794,179 @@ f.readline()
     )
     .unwrap();
     let mut runner = ReferenceRunner::new(pipeline);
-    for id in [1, 2] {
+    let silence = runner.process(1, vec![0; 100], deadline()).unwrap();
+    assert_eq!(silence.status, "no_speech");
+    assert!(silence.raw_asr.is_none());
+    for id in [2, 3] {
         let result = runner.process(id, vec![1; 2400], deadline()).unwrap();
         assert_eq!(result.utterance_id, id);
         assert_eq!(result.raw_asr.as_deref(), Some("raw words"));
         assert!(result.text.is_some());
         assert_eq!(result.status, "delivered");
+        assert_eq!(result.post_vad_ms, 150);
         assert!(result.fallback_reason.is_some());
     }
     runner.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_recovers_asr_exit_while_idle_without_a_new_trigger() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StageOutcome},
+        supervision::Deadline,
+    };
+    struct Source;
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    let stop = root.join("stop");
+    let restarted = root.join("restarted");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket,time
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+stop={:?};restarted={:?};q=json.loads(f.readline());f.write(b'{{"op":"warmup","status":"ready"}}\n')
+if os.path.exists(stop):
+ open(restarted,'w').close();f.readline()
+else:
+ q=json.loads(f.readline());f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'ok','latency_ms':1}}).encode()+b'\n')
+ while not os.path.exists(stop):time.sleep(.005)
+"##,
+        stop.to_str().unwrap(),
+        restarted.to_str().unwrap()
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    daemon.start(900, deadline()).unwrap();
+    assert!(matches!(
+        daemon
+            .finish_dictation(900, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    std::fs::write(stop, b"go").unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while !restarted.exists() && Instant::now() < until {
+        daemon.tick(Instant::now(), deadline()).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(restarted.exists());
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_unloads_after_idle_and_rewarms_for_next_capture() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StageOutcome},
+        supervision::Deadline,
+    };
+    struct Source;
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    std::fs::write(&script, r##"#!/usr/sbin/python3
+import json,os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+for op in ['warmup','transcribe','unload','warmup','transcribe']:
+ q=json.loads(f.readline());assert q['op']==op
+ if op=='transcribe': f.write(json.dumps({'status':'ok','utterance_id':q['utterance_id'],'text':'ok','latency_ms':1}).encode()+b'\n')
+ else: f.write(json.dumps({'op':op,'status':'ready'}).encode()+b'\n')
+f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    daemon.start(901, deadline()).unwrap();
+    assert!(matches!(
+        daemon
+            .finish_dictation(901, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    daemon
+        .tick(Instant::now() + Duration::from_secs(601), deadline())
+        .unwrap();
+    daemon.start(902, deadline()).unwrap();
+    assert!(matches!(
+        daemon
+            .finish_dictation(902, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    daemon.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -227,6 +227,14 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             self.llama = None;
             self.llama_recovery.record_crash(Instant::now());
         }
+        if self.asr_warm
+            && self
+                .stage
+                .as_mut()
+                .is_some_and(|stage| stage.asr_exited().unwrap_or(false))
+        {
+            self.crash();
+        }
         if self.asr_warm && self.llama.is_some() {
             if let Some(id) = self.cold_notice {
                 self.clear_notice(id);
@@ -370,6 +378,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         self.last_activity = Instant::now();
         let mut lease = match self.capture.as_mut().expect("capture owner").finish(id) {
             Ok(lease) => lease,
+            Err(crate::capture::CaptureError::NoSpeech) => {
+                self.clear_notice(id);
+                return Ok(StageOutcome::NoSpeech);
+            }
             Err(_) => {
                 self.clear_notice(id);
                 return Err(io::Error::other("capture failed"));

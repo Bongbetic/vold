@@ -275,6 +275,12 @@ impl AsrSession {
     pub(crate) fn socket_identity(&self) -> Option<(u64, u64)> {
         self.socket_identity
     }
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        match self.child.as_mut() {
+            Some(child) => Ok(child.try_wait()?.is_some()),
+            None => Ok(true),
+        }
+    }
     pub fn terminate(&mut self) -> io::Result<()> {
         if let Some(child) = self.child.as_mut() {
             if child.try_wait()?.is_none() {

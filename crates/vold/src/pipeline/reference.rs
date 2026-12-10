@@ -11,6 +11,7 @@ pub struct ReferenceResult {
     pub raw_asr: Option<String>,
     pub text: Option<String>,
     pub fallback_reason: Option<FallbackReason>,
+    pub post_vad_ms: u128,
     pub asr_ms: u128,
     pub cleanup_ms: u128,
     pub stop_to_terminal_ms: u128,
@@ -53,10 +54,7 @@ impl<V: SpeechDetector> ReferenceRunner<V> {
             .pipeline
             .finish_dictation(id, &StageCancellation::default())?;
         let terminal = Instant::now();
-        let timing = self
-            .pipeline
-            .stage_timing()
-            .ok_or_else(|| io::Error::other("stage unavailable"))?;
+        let timing = self.pipeline.stage_timing().unwrap_or_default();
         let (status, fallback_reason, raw_asr, text) = match outcome {
             StageOutcome::Delivered {
                 utterance_id,
@@ -76,6 +74,7 @@ impl<V: SpeechDetector> ReferenceRunner<V> {
                 ("delivered", fallback_reason, Some(raw), Some(text))
             }
             StageOutcome::Cancelled => ("cancelled", None, None, None),
+            StageOutcome::NoSpeech => ("no_speech", None, None, None),
             StageOutcome::AsrTimeout => ("asr_timeout", None, None, None),
             StageOutcome::CudaUnavailable => ("cuda_unavailable", None, None, None),
             StageOutcome::AsrCrashed => ("asr_crashed", None, None, None),
@@ -87,6 +86,7 @@ impl<V: SpeechDetector> ReferenceRunner<V> {
             raw_asr,
             text,
             fallback_reason,
+            post_vad_ms: timing.post_vad.as_millis(),
             asr_ms: timing.asr.as_millis(),
             cleanup_ms: timing.cleanup.as_millis(),
             stop_to_terminal_ms: terminal.duration_since(stopped).as_millis(),
