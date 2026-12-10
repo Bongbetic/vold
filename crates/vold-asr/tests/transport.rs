@@ -88,7 +88,22 @@ fn executable_socket_is_private_and_provider_fails_closed() {
     let store = vold::capture::PcmStore::open(&root).unwrap();
     store.sweep().unwrap();
     let mut lease = store.create(3, &[0], Duration::from_millis(1)).unwrap();
+    let launch = root.join("vold/worker-one");
+    for p in [
+        launch.clone(),
+        launch.join("loader"),
+        launch.join("loader/lib"),
+        launch.join("cwd"),
+    ] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"))
+        .env_clear()
+        .env("HOME", &root)
+        .env("VOLD_ASR_LAUNCH_DIR", &launch)
+        .env("LD_LIBRARY_PATH", launch.join("loader/lib"))
+        .current_dir(launch.join("cwd"))
         .env("XDG_RUNTIME_DIR", &root)
         .spawn()
         .unwrap();
@@ -127,6 +142,69 @@ fn executable_socket_is_private_and_provider_fails_closed() {
     child.kill().unwrap();
     child.wait().unwrap();
     lease.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn executable_rejects_untrusted_launch_inputs() {
+    let root = std::env::temp_dir().join(format!("vold-launch-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for p in [
+        root.clone(),
+        root.join("vold"),
+        root.join("vold/tmp"),
+        root.join("vold/worker"),
+        root.join("vold/worker/loader"),
+        root.join("vold/worker/loader/lib"),
+        root.join("vold/worker/cwd"),
+    ] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = root.join("vold/worker");
+    for case in 0..4 {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"));
+        cmd.env_clear()
+            .env("HOME", &root)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("VOLD_ASR_LAUNCH_DIR", &launch)
+            .env(
+                "LD_LIBRARY_PATH",
+                if case == 0 {
+                    format!("{}:", launch.join("loader/lib").display())
+                } else {
+                    launch.join("loader/lib").display().to_string()
+                },
+            )
+            .current_dir(if case == 1 {
+                root.clone()
+            } else {
+                launch.join("cwd")
+            });
+        if case == 2 {
+            cmd.env("ORT_UNEXPECTED", "1");
+        }
+        if case == 3 {
+            std::fs::write(launch.join("loader/lib/unexpected"), b"x").unwrap();
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut status = None;
+        for _ in 0..100 {
+            if let Some(done) = child.try_wait().unwrap() {
+                status = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(
+            status.is_some_and(|s| !s.success()),
+            "case {case} was accepted"
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

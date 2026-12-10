@@ -193,6 +193,72 @@ fn runtime_dirs(root: &Path) -> io::Result<(File, File)> {
     check(&tmp, true, 0o700)?;
     Ok((vold, tmp))
 }
+/// Validate the launch layout supplied by a trusted parent before accepting requests.
+/// This cannot undo loader actions that occurred before the worker entered `main`.
+pub fn validate_launch() -> io::Result<()> {
+    for (key, _) in std::env::vars_os() {
+        if !matches!(
+            key.to_str(),
+            Some("HOME" | "XDG_RUNTIME_DIR" | "VOLD_ASR_LAUNCH_DIR" | "LD_LIBRARY_PATH")
+        ) {
+            return Err(denied());
+        }
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(denied)?;
+    let home = std::env::var_os("HOME").ok_or_else(denied)?;
+    let launch = std::env::var_os("VOLD_ASR_LAUNCH_DIR").ok_or_else(denied)?;
+    let runtime = Path::new(&runtime);
+    let launch = Path::new(&launch);
+    if !Path::new(&home).is_absolute()
+        || !launch.is_absolute()
+        || launch.as_os_str().as_bytes().contains(&b':')
+    {
+        return Err(denied());
+    }
+    let name = launch.file_name().ok_or_else(denied)?;
+    if launch.parent() != Some(runtime.join("vold").as_path()) || name == OsStr::new("tmp") {
+        return Err(denied());
+    }
+    let (vold, _) = runtime_dirs(runtime)?;
+    let tree = child(&vold, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    check(&tree, true, 0o700)?;
+    let loader = child(
+        &tree,
+        OsStr::new("loader"),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
+    let cwd = child(&tree, OsStr::new("cwd"), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    check(&loader, true, 0o700)?;
+    check(&cwd, true, 0o700)?;
+    let lib = child(
+        &loader,
+        OsStr::new("lib"),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
+    check(&lib, true, 0o700)?;
+    fn entries(dir: &File) -> io::Result<Vec<std::ffi::OsString>> {
+        let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+    if entries(&tree)? != [OsStr::new("cwd"), OsStr::new("loader")]
+        || entries(&loader)? != [OsStr::new("lib")]
+        || !entries(&lib)?.is_empty()
+        || !entries(&cwd)?.is_empty()
+        || std::env::var_os("LD_LIBRARY_PATH").as_deref()
+            != Some(launch.join("loader/lib").as_os_str())
+    {
+        return Err(denied());
+    }
+    let current = File::open(".")?.metadata()?;
+    let expected = cwd.metadata()?;
+    if current.dev() != expected.dev() || current.ino() != expected.ino() {
+        return Err(denied());
+    }
+    Ok(())
+}
 // Capture registers device, inode and an xattr nonce in a private 32-byte record.
 fn verify_pcm(vold: &File, tmp: &File, file: &File, id: u64) -> io::Result<()> {
     check(file, false, 0o600)?;
