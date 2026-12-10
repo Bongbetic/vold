@@ -98,3 +98,327 @@ fn crash_breaker_counts_five_exits_within_the_rolling_minute() {
     }
     assert!(!breaker.record_exit(origin + Duration::from_secs(62)));
 }
+
+#[test]
+fn asr_owned_process_transcribes_and_scrubs_pcm() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(42, &[1, 2], Duration::from_secs(5)).unwrap();
+    let pcm_path = lease.worker_path().to_owned();
+    let (parent, child_socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = child_socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = child_socket.into();
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":42,\"text\":\"result\",\"latency_ms\":2}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    let result = session
+        .transcribe(
+            lease,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(matches!(result, AsrOutcome::Text { utterance_id: 42, text } if text == "result"));
+    assert!(!pcm_path.exists());
+    session.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_timeout_reaps_worker_and_scrubs_five_second_lease() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{transcription_timeout, AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(77, &[1, 2], Duration::from_secs(5)).unwrap();
+    let path = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("IFS= read -r request; exec /bin/sleep 30")
+        .stdin(std::process::Stdio::from(input))
+        .stdout(std::process::Stdio::from(output))
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let mut session = AsrSession::new(child, parent);
+    let start = Instant::now();
+    let result = session
+        .transcribe(
+            lease,
+            Deadline(start + transcription_timeout(Duration::from_secs(5))),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(result, AsrOutcome::Timeout);
+    assert!(start.elapsed() >= Duration::from_millis(3500));
+    assert!(start.elapsed() < Duration::from_millis(4300));
+    assert!(!path.exists());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_rejects_valid_looking_late_reply_and_never_publishes_text() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(90, &[1], Duration::from_secs(1)).unwrap();
+    let path = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c")
+        .arg("IFS= read -r request; sleep 0.15; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":90,\"text\":\"late secret\",\"latency_ms\":1}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    let result = session
+        .transcribe(
+            lease,
+            Deadline(Instant::now() + Duration::from_millis(50)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(result, AsrOutcome::Timeout);
+    assert!(!path.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_cancel_revokes_authority_and_reaps_unresponsive_child() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(91, &[1], Duration::from_secs(1)).unwrap();
+    let path = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("IFS= read -r request; exec /bin/sleep 30")
+        .stdin(std::process::Stdio::from(input))
+        .stdout(std::process::Stdio::from(output))
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let mut session = AsrSession::new(child, parent);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        flag.store(true, Ordering::Release);
+    });
+    let start = Instant::now();
+    let result = session
+        .transcribe(lease, Deadline(start + Duration::from_secs(2)), &cancel)
+        .unwrap();
+    trigger.join().unwrap();
+    assert_eq!(result, AsrOutcome::Cancelled);
+    assert!(start.elapsed() < Duration::from_millis(900));
+    assert!(!path.exists());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_rejects_unowned_lease_before_sending_request() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmLease,
+        supervision::{AsrSession, Deadline},
+    };
+    let (parent, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    let lease = PcmLease::new(8, "/tmp/not-owned".into(), Duration::from_secs(1));
+    assert!(session
+        .transcribe(
+            lease,
+            Deadline(Instant::now() + Duration::from_secs(1)),
+            &AtomicBool::new(false)
+        )
+        .is_err());
+    let mut byte = [0u8; 1];
+    assert!(std::io::Read::read(&mut peer, &mut byte).is_err());
+    session.terminate().unwrap();
+}
+
+#[test]
+fn asr_socket_must_belong_to_the_selected_child() {
+    use std::{
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
+    };
+    use vold::supervision::{AsrSession, Deadline};
+    let root = home();
+    let socket = root.join("asr.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = child.id() as libc::pid_t;
+    assert!(AsrSession::connect(
+        child,
+        &socket,
+        Deadline(Instant::now() + Duration::from_secs(1))
+    )
+    .is_err());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_socket_connects_to_the_actual_managed_process() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let socket = root.join("child.sock");
+    let program = r#"import json,os,socket,sys
+s=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);os.chmod(sys.argv[1],0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0);req=json.loads(f.readline())
+f.write(json.dumps({'status':'ok','utterance_id':req['utterance_id'],'text':'child result','latency_ms':1}).encode()+b'\n')
+f.readline()
+"#;
+    let child = Command::new("python3")
+        .arg("-c")
+        .arg(program)
+        .arg(&socket)
+        .spawn()
+        .unwrap();
+    let mut session = AsrSession::connect(
+        child,
+        &socket,
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(55, &[1], Duration::from_secs(1)).unwrap();
+    let result = session
+        .transcribe(
+            lease,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(
+        matches!(result, AsrOutcome::Text { utterance_id: 55, text } if text == "child result")
+    );
+    session.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_full_socket_backlog_obeys_startup_deadline() {
+    use std::{
+        os::{
+            fd::AsRawFd,
+            unix::{
+                fs::PermissionsExt,
+                net::{UnixListener, UnixStream},
+            },
+        },
+        time::{Duration, Instant},
+    };
+    use vold::supervision::{AsrSession, Deadline};
+    let root = home();
+    let socket = root.join("full.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _occupied = UnixStream::connect(&socket).unwrap();
+    let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let start = Instant::now();
+    assert!(
+        AsrSession::connect(child, &socket, Deadline(start + Duration::from_millis(100))).is_err()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_does_not_accept_buffered_success_from_exited_child() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(92, &[1], Duration::from_secs(1)).unwrap();
+    let path = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let mut child = Command::new("/bin/sh").arg("-c").arg("printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":92,\"text\":\"stale\",\"latency_ms\":1}'")
+        .stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut session = AsrSession::new(child, parent);
+    let result = session
+        .transcribe(
+            lease,
+            Deadline(Instant::now() + Duration::from_secs(1)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(result, AsrOutcome::Crashed);
+    assert!(!path.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

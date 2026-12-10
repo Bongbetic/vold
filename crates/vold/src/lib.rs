@@ -42,6 +42,9 @@ pub mod capture {
                 )),
             }
         }
+        pub(crate) fn is_owned(&self) -> bool {
+            self.guard.is_some()
+        }
         pub fn utterance_id(&self) -> u64 {
             self.utterance_id
         }
@@ -58,8 +61,10 @@ pub mod capture {
     }
 }
 pub mod supervision {
+    mod asr;
     mod breaker;
     mod launch;
+    pub use asr::{AsrOutcome, AsrSession};
     pub use breaker::CrashWindow;
     pub use launch::valid_loader_path;
     use std::time::{Duration, Instant};
