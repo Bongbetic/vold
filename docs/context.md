@@ -23,6 +23,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - 2026-12-10: The orchestrator consults the configured advisor for routine scope, dependency and implementation decisions and proceeds under owner delegation. Escalate consequential changes and explicit owner gates.
 
+- 2026-12-10: Owner confirmed SRS v3.6 requires the original NVIDIA Parakeet TDT 0.6B English model generation. Exact checkpoint and ONNX export provenance remain open.
+
 ## Known Gotchas
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
