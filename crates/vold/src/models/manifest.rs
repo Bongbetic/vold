@@ -3,13 +3,9 @@ use super::{validation::validate_artifacts, ModelArtifact};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
     fs::{File, OpenOptions},
     io::Read,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -57,7 +53,7 @@ struct Row {
 }
 
 pub struct Manifest {
-    artifacts: Vec<ModelArtifact>,
+    pub(super) artifacts: Vec<ModelArtifact>,
 }
 impl Manifest {
     /// Parse an independently trusted manifest. This does not establish provenance.
@@ -126,8 +122,8 @@ pub struct ModelStatus<'a> {
     pub verified: bool,
 }
 pub struct ModelStore {
-    root: PathBuf,
-    manifest: Manifest,
+    pub(super) root: PathBuf,
+    pub(super) manifest: Manifest,
 }
 impl ModelStore {
     /// The caller must independently trust the supplied pins. Production callers must use `Manifest::production`.
@@ -138,51 +134,13 @@ impl ModelStore {
         }
     }
     pub fn list(&self) -> Result<Vec<ModelStatus<'_>>, ModelError> {
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&self.root)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    ModelError::Verification
-                } else {
-                    ModelError::Io
-                }
-            })?;
-        self.manifest
-            .artifacts
-            .iter()
-            .map(|artifact| {
-                Ok(ModelStatus {
-                    artifact,
-                    verified: check(&dir, artifact)?,
-                })
-            })
-            .collect()
+        super::transaction::list(self)
     }
     pub fn verify(&self) -> Result<(), ModelError> {
-        if self.list()?.iter().all(|item| item.verified) {
-            Ok(())
-        } else {
-            Err(ModelError::Verification)
-        }
+        super::ModelProvisioner::verify(self, &self.manifest.artifacts)
     }
 }
-fn check(dir: &File, artifact: &ModelArtifact) -> Result<bool, ModelError> {
-    let name =
-        CString::new(artifact.path.as_os_str().as_bytes()).map_err(|_| ModelError::Verification)?;
-    // Open relative to the pinned directory, without following a final symlink or blocking on a FIFO.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Ok(false);
-    }
-    let mut file = unsafe { File::from_raw_fd(fd) };
+pub(super) fn hash_file(mut file: File, artifact: &ModelArtifact) -> Result<bool, ModelError> {
     if !file.metadata().map_err(|_| ModelError::Io)?.is_file() {
         return Ok(false);
     }

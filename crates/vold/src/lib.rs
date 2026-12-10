@@ -120,6 +120,7 @@ pub mod supervision {
 }
 pub mod models {
     mod manifest;
+    mod transaction;
     mod validation;
     pub use manifest::{Manifest, ModelError, ModelStatus, ModelStore};
     use std::path::{Path, PathBuf};
