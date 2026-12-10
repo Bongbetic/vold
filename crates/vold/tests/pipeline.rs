@@ -1517,3 +1517,163 @@ f.write(b'{{"op":"warmup","status":"ready"}}\n');q=json.loads(f.readline());f.wr
     daemon.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn daemon_command_unavailable_never_delivers_text() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::{CommandFailure, Profile},
+        pipeline::{DaemonPipeline, PipelineNotice, StageCancellation, StageOutcome, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source(std::path::PathBuf);
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            std::fs::write(&self.0, b"started").unwrap();
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = root.join("capture-started");
+    let script = root.join("asr");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket,time
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+q=json.loads(f.readline());assert q['op']=='warmup'
+while not os.path.exists({:?}): time.sleep(.005)
+f.write(b'{{"op":"warmup","status":"ready"}}\n')
+q=json.loads(f.readline());assert q['op']=='transcribe';f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'fixture','latency_ms':1}}).encode()+b'\n')
+f.readline()
+"##,
+        marker.to_str().unwrap()
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source(marker),
+        Vad,
+        Profile::Prompt,
+        vec![],
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
+    assert!(matches!(
+        daemon
+            .start(200, Deadline(Instant::now() + Duration::from_secs(2)))
+            .unwrap(),
+        StartOutcome::Recording
+    ));
+    let result = daemon
+        .finish_command(200, None, &StageCancellation::default())
+        .unwrap();
+    assert!(matches!(
+        result,
+        StageOutcome::CommandFailed(CommandFailure::Unavailable)
+    ));
+    assert!(daemon.destination().unwrap().completions.is_empty());
+    assert_eq!(
+        daemon.notices(),
+        [
+            PipelineNotice::ColdWarmup(200),
+            PipelineNotice::Cleared(200)
+        ]
+    );
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fixture_capture_consumes_each_utterance_once_and_can_be_reused() {
+    use vold::{capture::CaptureSource, pipeline::FixtureCapture};
+    let mut source = FixtureCapture::default();
+    source.set_samples(vec![1, -2, 3]).unwrap();
+    source.start().unwrap();
+    assert_eq!(source.finish().unwrap(), vec![1, -2, 3]);
+    assert!(source.start().is_err());
+    source.set_samples(vec![7]).unwrap();
+    source.start().unwrap();
+    source.cancel().unwrap();
+    assert!(source.start().is_err());
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn reference_pipeline_rejects_missing_generation_before_starting_asr() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, FixtureCapture},
+        supervision::Deadline,
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = root.join("executed");
+    let worker = root.join("worker");
+    std::fs::write(
+        &worker,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = DaemonPipeline::open_reference(
+        &root,
+        &runtime,
+        &worker,
+        FixtureCapture::default(),
+        Profile::Default,
+        vec![],
+        Deadline(Instant::now() + Duration::from_secs(2)),
+    );
+    assert!(result.is_err());
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fixture_pipeline_does_not_replace_pending_audio() {
+    use vold::{capture::CaptureSource, pipeline::FixtureCapture};
+    let mut source = FixtureCapture::default();
+    source.set_samples(vec![10, 20]).unwrap();
+    assert!(source.set_samples(vec![30]).is_err());
+    source.start().unwrap();
+    assert_eq!(source.finish().unwrap(), vec![10, 20]);
+}
+
+#[test]
+fn reference_cli_rejects_incomplete_arguments_without_echoing_them() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vold"))
+        .args(["--reference-pcm", "private-test-canary"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-test-canary"));
+    assert!(output.stdout.is_empty());
+}

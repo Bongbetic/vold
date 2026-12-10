@@ -285,8 +285,10 @@ pub mod cleanup {
 }
 pub mod pipeline {
     mod daemon;
+    mod fixture;
     mod stage;
     pub use daemon::{DaemonPipeline, PipelineNotice, StartOutcome};
+    pub use fixture::FixtureCapture;
     pub use stage::{CancellationResult, StageAsr, StageCancellation, StageOutcome, StagePipeline};
     pub trait FinalDestination {
         type Error;

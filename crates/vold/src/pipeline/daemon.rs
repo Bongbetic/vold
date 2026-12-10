@@ -37,7 +37,7 @@ type AsrWarmupResult = (
 /// One daemon owns the capture controller (and its PcmStore lock), worker
 /// lifecycles, output and notice state for all utterances.
 pub struct DaemonPipeline<S, V> {
-    capture: CaptureController<S, V>,
+    capture: Option<CaptureController<S, V>>,
     stage: Option<StagePipeline<MemoryDestination, ManagedAsr>>,
     asr_task: Option<mpsc::Receiver<AsrWarmupResult>>,
     llama_task: Option<mpsc::Receiver<io::Result<ManagedLlama>>>,
@@ -76,6 +76,30 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         }
         let store = PcmStore::open(runtime)?;
         store.sweep()?;
+        Self::open_with_store(
+            home,
+            runtime,
+            asr_executable,
+            source,
+            vad,
+            profile,
+            entries,
+            deadline,
+            store,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_store(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        source: S,
+        vad: V,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+        store: PcmStore,
+    ) -> io::Result<Self> {
         let asr = ManagedAsr::spawn(home, runtime, asr_executable, deadline)?;
         let capture = CaptureController::new(source, vad, store);
         let stage = StagePipeline::new(
@@ -86,7 +110,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             runtime.join("vold/llm.sock"),
         );
         Ok(Self {
-            capture,
+            capture: Some(capture),
             stage: Some(stage),
             asr_task: None,
             llama_task: None,
@@ -105,6 +129,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             last_activity: Instant::now(),
             _vad_generation: None,
         })
+    }
+    pub fn source_mut(&mut self) -> &mut S {
+        self.capture.as_mut().expect("capture owner").source_mut()
     }
     pub fn destination(&self) -> Option<&MemoryDestination> {
         self.stage.as_ref().map(StagePipeline::destination)
@@ -241,7 +268,13 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 let _ = tx.send((stage, result));
             });
         }
-        if self.capture.start(id).is_err() {
+        if self
+            .capture
+            .as_mut()
+            .expect("capture owner")
+            .start(id)
+            .is_err()
+        {
             self.clear_notice(id);
             return Err(io::Error::other("capture start failed"));
         }
@@ -260,6 +293,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         let outcome = cancel.cancel()?;
         if self.active == Some(id) {
             self.capture
+                .as_mut()
+                .expect("capture owner")
                 .cancel(id)
                 .map_err(|_| io::Error::other("capture cancel failed"))?;
             self.active = None;
@@ -272,6 +307,22 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         id: u64,
         cancel: &StageCancellation,
     ) -> io::Result<StageOutcome> {
+        self.finish_stage(id, cancel, None)
+    }
+    pub fn finish_command(
+        &mut self,
+        id: u64,
+        source: Option<&str>,
+        cancel: &StageCancellation,
+    ) -> io::Result<StageOutcome> {
+        self.finish_stage(id, cancel, Some(source))
+    }
+    fn finish_stage(
+        &mut self,
+        id: u64,
+        cancel: &StageCancellation,
+        command: Option<Option<&str>>,
+    ) -> io::Result<StageOutcome> {
         if self.active != Some(id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -280,7 +331,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         }
         self.active = None;
         self.last_activity = Instant::now();
-        let mut lease = match self.capture.finish(id) {
+        let mut lease = match self.capture.as_mut().expect("capture owner").finish(id) {
             Ok(lease) => lease,
             Err(_) => {
                 self.clear_notice(id);
@@ -315,7 +366,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             .ok_or_else(|| io::Error::other("ASR stage unavailable"))?;
         let llama = &mut self.llama;
         let llama_task = &mut self.llama_task;
-        let result = stage.dictate_with(lease, deadline, cancel, || {
+        let availability = || {
             if let Some(receiver) = llama_task.as_ref() {
                 match receiver.try_recv() {
                     Ok(value) => {
@@ -333,7 +384,11 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             } else {
                 LlmAvailability::Unavailable
             }
-        });
+        };
+        let result = match command {
+            Some(source) => stage.command_with(lease, source, deadline, cancel, availability),
+            None => stage.dictate_with(lease, deadline, cancel, availability),
+        };
         if matches!(
             result,
             Ok(StageOutcome::AsrTimeout | StageOutcome::AsrCrashed)
@@ -386,7 +441,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     }
     pub fn shutdown(&mut self) -> io::Result<()> {
         if let Some(id) = self.active.take() {
-            let _ = self.capture.cancel(id);
+            let _ = self.capture.as_mut().expect("capture owner").cancel(id);
             self.clear_notice(id);
         }
         if let Some(receiver) = self.asr_task.take() {
@@ -417,45 +472,61 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
 impl<S, V> Drop for DaemonPipeline<S, V> {
     fn drop(&mut self) {
         if let Some(receiver) = self.asr_task.take() {
-            drop(receiver.recv());
+            if let Ok((stage, _)) = receiver.recv() {
+                self.stage = Some(stage);
+            }
         }
         if let Some(receiver) = self.llama_task.take() {
-            drop(receiver.recv());
+            if let Ok(Ok(worker)) = receiver.recv() {
+                self.llama = Some(worker);
+            }
         }
-        if let Some(stage) = self.stage.as_mut() {
-            let _ = stage.terminate();
-        }
-        if let Some(worker) = self.llama.as_mut() {
-            let _ = worker.terminate();
+        let asr_reaped = self
+            .stage
+            .as_mut()
+            .is_none_or(|stage| stage.terminate().is_ok());
+        let llama_reaped = self
+            .llama
+            .as_mut()
+            .is_none_or(|worker| worker.terminate().is_ok());
+        if !asr_reaped || !llama_reaped {
+            // An uncertain child must never outlive the exclusive runtime lock.
+            if let Some(capture) = self.capture.take() {
+                std::mem::forget(capture);
+            }
+            if let Some(stage) = self.stage.take() {
+                std::mem::forget(stage);
+            }
+            if let Some(worker) = self.llama.take() {
+                std::mem::forget(worker);
+            }
         }
     }
 }
 
 #[cfg(feature = "native-capture")]
-impl
-    DaemonPipeline<
-        crate::capture::pipewire_input::PipeWireSource,
-        crate::capture::silero::SileroVad,
-    >
-{
-    /// Production capture/VAD entry. The verified generation remains held for
-    /// as long as ORT's VAD session can access its model and runtime.
-    pub fn open_native(
+impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
+    /// Use the pinned production VAD with a real or public fixture capture source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_reference(
         home: &Path,
         runtime: &Path,
         asr_executable: &Path,
-        capture_helper: &Path,
+        source: S,
         profile: Profile,
         entries: Vec<Entry>,
         deadline: Deadline,
     ) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
-        if !capture_helper.is_absolute() {
+        if !home.is_absolute() || !runtime.is_absolute() || !asr_executable.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid capture helper",
+                "invalid pipeline path",
             ));
         }
+        // Lock and sweep before loading native code or starting either child.
+        let store = PcmStore::open(runtime)?;
+        store.sweep()?;
         let generation = crate::models::ModelStore::production(home)
             .and_then(|store| store.verified_generation())
             .map_err(|_| io::Error::other("model verification failed"))?;
@@ -469,9 +540,7 @@ impl
         let model = format!("/proc/self/fd/{}", model.as_raw_fd());
         let vad = crate::capture::silero::SileroVad::open(&core, &model)
             .map_err(|_| io::Error::other("VAD initialization failed"))?;
-        let source =
-            crate::capture::pipewire_input::PipeWireSource::with_helper(120, capture_helper);
-        let mut daemon = Self::open(
+        let mut daemon = Self::open_with_store(
             home,
             runtime,
             asr_executable,
@@ -480,8 +549,45 @@ impl
             profile,
             entries,
             deadline,
+            store,
         )?;
         daemon._vad_generation = Some(generation);
         Ok(daemon)
+    }
+}
+
+#[cfg(feature = "native-capture")]
+impl
+    DaemonPipeline<
+        crate::capture::pipewire_input::PipeWireSource,
+        crate::capture::silero::SileroVad,
+    >
+{
+    pub fn open_native(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        capture_helper: &Path,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+    ) -> io::Result<Self> {
+        if !capture_helper.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid capture helper",
+            ));
+        }
+        let source =
+            crate::capture::pipewire_input::PipeWireSource::with_helper(120, capture_helper);
+        Self::open_reference(
+            home,
+            runtime,
+            asr_executable,
+            source,
+            profile,
+            entries,
+            deadline,
+        )
     }
 }
