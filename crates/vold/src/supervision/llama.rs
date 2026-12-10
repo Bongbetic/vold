@@ -676,6 +676,14 @@ mod tests {
         let first = socket_metadata(&path).unwrap();
         assert!(reclaim(&vold, Some(first)).is_err());
         assert!(path.exists());
+        // A concurrent fork may temporarily retain another descriptor. Shut
+        // down the shared socket before closing ours, then keep the duplicate
+        // alive to prove it cannot keep the listener accepting connections.
+        let inherited = listener.try_clone().unwrap();
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
         drop(listener);
         assert!(reclaim(&vold, Some((first.0, first.1 + 1))).is_err());
         assert!(path.exists());
@@ -685,6 +693,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         reclaim(&vold, Some(first)).unwrap();
         assert!(!path.exists());
+        drop(inherited);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
