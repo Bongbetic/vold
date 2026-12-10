@@ -17,6 +17,14 @@ pub struct Entry {
     snippet: bool,
 }
 impl Entry {
+    pub(super) fn budget_entry(&self) -> Option<super::BudgetEntry> {
+        (!self.snippet).then(|| {
+            super::BudgetEntry::new(
+                &self.trigger,
+                &format!("Dictionary: {} → {}", self.trigger, self.value),
+            )
+        })
+    }
     pub fn replacement(trigger: &str, value: &str) -> Self {
         Self {
             trigger: trigger.into(),
@@ -186,6 +194,7 @@ pub struct PreparedText {
     profile: Profile,
     entries: Vec<Entry>,
     bodies: Vec<String>,
+    units: Vec<(String, String)>,
 }
 impl PreparedText {
     pub fn new(text: &str, profile: Profile, entries: &[Entry]) -> Result<Self, PreparationError> {
@@ -199,6 +208,7 @@ impl PreparedText {
         let words: Vec<&str> = text.split_whitespace().collect();
         let mut output = Vec::new();
         let mut bodies = Vec::new();
+        let mut units = Vec::new();
         let mut i = 0;
         while i < words.len() {
             let literal = normalize(core(words[i])) == "literally" && i + 1 < words.len();
@@ -242,6 +252,7 @@ impl PreparedText {
                         })
                         .then_with(|| b.2.cmp(&a.2))
                 });
+            let old = i;
             if let Some((entry, n, _)) = found {
                 if literal {
                     output.push(words[start..start + n].join(" "));
@@ -264,6 +275,7 @@ impl PreparedText {
                 output.push(words[i].to_owned());
                 i += 1;
             }
+            units.push((output.last().unwrap().clone(), words[old..i].join(" ")));
         }
         Ok(Self {
             input: output.join(" "),
@@ -271,10 +283,36 @@ impl PreparedText {
             profile,
             entries: entries.to_vec(),
             bodies,
+            units,
         })
+    }
+    pub(super) fn units_len(&self) -> usize {
+        self.units.len()
+    }
+    pub(super) fn slice(&self, begin: usize, end: usize) -> Self {
+        let units = self.units[begin..end].to_vec();
+        Self {
+            input: units
+                .iter()
+                .map(|p| p.0.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            raw: units
+                .iter()
+                .map(|p| p.1.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            profile: self.profile,
+            entries: self.entries.clone(),
+            bodies: self.bodies.clone(),
+            units,
+        }
     }
     pub fn input(&self) -> &str {
         &self.input
+    }
+    pub(super) fn raw(&self) -> &str {
+        &self.raw
     }
     pub fn finish(
         &self,

@@ -91,6 +91,17 @@ impl<'a> BudgetPlanner<'a> {
         mode: BudgetMode,
         deadline: Deadline,
     ) -> Result<BudgetPlan, BudgetError> {
+        self.plan_matching(base, input, input, entries, mode, deadline)
+    }
+    pub(super) fn plan_matching(
+        &self,
+        base: &str,
+        input: &str,
+        match_text: &str,
+        entries: &[BudgetEntry],
+        mode: BudgetMode,
+        deadline: Deadline,
+    ) -> Result<BudgetPlan, BudgetError> {
         let identity = self.transport.identity()?;
         let input_tokens = self
             .transport
@@ -113,7 +124,7 @@ impl<'a> BudgetPlanner<'a> {
             BudgetMode::Dictation(d) if d <= Duration::from_secs(15) => 250,
             _ => 340,
         };
-        let text = normalized(input);
+        let text = normalized(match_text);
         let mut matches: Vec<(usize, usize, usize, &BudgetEntry)> = entries
             .iter()
             .enumerate()

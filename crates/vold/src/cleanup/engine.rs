@@ -6,7 +6,7 @@ use super::{
 };
 use crate::supervision::Deadline;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use vold_contract::FallbackReason;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub struct CleanupPipeline {
     socket: PathBuf,
     availability: LlmAvailability,
     duration: Duration,
+    progress: Vec<(usize, usize)>,
+    progress_handler: Option<Box<dyn FnMut(usize, usize)>>,
 }
 impl CleanupPipeline {
     pub fn new(
@@ -36,7 +38,15 @@ impl CleanupPipeline {
             socket: socket.into(),
             availability,
             duration,
+            progress: Vec::new(),
+            progress_handler: None,
         }
+    }
+    pub fn progress(&self) -> &[(usize, usize)] {
+        &self.progress
+    }
+    pub fn set_progress_handler(&mut self, handler: impl FnMut(usize, usize) + 'static) {
+        self.progress_handler = Some(Box::new(handler));
     }
     fn prompt(&self) -> &'static str {
         match self.profile {
@@ -58,10 +68,133 @@ impl CleanupPipeline {
             fallback_reason: reason,
         }))
     }
+    fn chunked(
+        &mut self,
+        id: u64,
+        transcript: &str,
+        whole: &PreparedText,
+        transport: &LlmTransport,
+        deadline: Deadline,
+        start: Instant,
+    ) -> Result<UtteranceResult, PreparationError> {
+        let mut spans = Vec::new();
+        let planning_limit = Deadline(
+            start
+                .checked_add(Duration::from_secs(6))
+                .unwrap_or(deadline.0)
+                .min(deadline.0),
+        );
+        let mut begin = 0;
+        while begin < whole.units_len() {
+            let mut end = begin;
+            let mut sentence = None;
+            while end < whole.units_len() {
+                let next = whole.slice(begin, end + 1);
+                match transport.tokenize_with_special(next.input(), false, planning_limit) {
+                    Ok(n) if n <= 300 => {
+                        end += 1;
+                        if next.input().ends_with(['.', '!', '?']) {
+                            sentence = Some(end);
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(e) => {
+                        return self.fallback(
+                            id,
+                            transcript,
+                            deadline,
+                            Some(reason(BudgetError::Transport(e))),
+                        )
+                    }
+                }
+            }
+            if end == begin {
+                end += 1;
+            } else if end < whole.units_len() {
+                if let Some(at) = sentence {
+                    end = at;
+                }
+            }
+            spans.push((begin, end));
+            begin = end;
+        }
+        let total = spans.len();
+        let total_deadline = start
+            .checked_add(Duration::from_secs(6).saturating_mul(total as u32))
+            .unwrap_or(deadline.0)
+            .min(deadline.0);
+        let mut chunks = Vec::with_capacity(total);
+        let mut unavailable = false;
+        for (i, (begin, end)) in spans.into_iter().enumerate() {
+            self.progress.push((i + 1, total));
+            if let Some(handler) = self.progress_handler.as_mut() {
+                handler(i + 1, total);
+            }
+            let part = whole.slice(begin, end);
+            let limit = Instant::now()
+                .checked_add(Duration::from_secs(6))
+                .unwrap_or(total_deadline)
+                .min(total_deadline);
+            let chunk_deadline = Deadline(limit);
+            let completion = if unavailable {
+                Err(BudgetError::WorkerChanged)
+            } else {
+                let candidates = self
+                    .entries
+                    .iter()
+                    .filter_map(Entry::budget_entry)
+                    .collect::<Vec<_>>();
+                BudgetPlanner::new(transport)
+                    .plan_matching(
+                        self.prompt(),
+                        part.input(),
+                        part.raw(),
+                        &candidates,
+                        BudgetMode::Dictation(self.duration),
+                        chunk_deadline,
+                    )
+                    .and_then(|plan| plan.execute(transport, chunk_deadline))
+            };
+            let (mut text, failure) = match completion {
+                Ok(output) => match part.finish(&output.text, &output.finish_reason) {
+                    Ok(text) => (text, None),
+                    Err(e) => (
+                        part.fallback()?,
+                        Some(match e {
+                            CompletionError::Truncated => FallbackReason::Truncated,
+                            CompletionError::Sentinel => FallbackReason::SentinelError,
+                            CompletionError::Invalid => FallbackReason::InvalidOutput,
+                        }),
+                    ),
+                },
+                Err(error) => {
+                    let why = reason(error);
+                    if why == FallbackReason::LlmUnavailable {
+                        unavailable = true;
+                    }
+                    (part.fallback()?, Some(why))
+                }
+            };
+            if i + 1 < total
+                && matches!(self.profile, Profile::Default | Profile::Document)
+                && text.ends_with(' ')
+            {
+                text.pop();
+            }
+            chunks.push(ChunkResult {
+                text,
+                fallback_reason: failure,
+            });
+        }
+        Ok(UtteranceResult::chunks(chunks).expect("chunked input has at least one span"))
+    }
 }
 fn reason(error: BudgetError) -> FallbackReason {
     match error {
         BudgetError::Transport(TransportError::Timeout) => FallbackReason::Timeout,
+        BudgetError::Transport(TransportError::HttpStatus(code)) if (400..500).contains(&code) => {
+            FallbackReason::InvalidOutput
+        }
         BudgetError::Transport(TransportError::InvalidResponse | TransportError::TooLarge)
         | BudgetError::PromptTooLarge
         | BudgetError::NeedsChunking
@@ -77,23 +210,44 @@ impl Cleanup for CleanupPipeline {
         transcript: &str,
         deadline: Deadline,
     ) -> Result<UtteranceResult, Self::Error> {
+        self.progress.clear();
         if self.availability != LlmAvailability::Ready {
             let why = (self.availability == LlmAvailability::Unavailable)
                 .then_some(FallbackReason::LlmUnavailable);
             return self.fallback(id, transcript, deadline, why);
         }
+        let start = Instant::now();
         let prepared = PreparedText::new(transcript, self.profile, &self.entries)?;
         let transport = LlmTransport::new(&self.socket);
         let planner = BudgetPlanner::new(&transport);
+        let candidates = self
+            .entries
+            .iter()
+            .filter_map(Entry::budget_entry)
+            .collect::<Vec<_>>();
+        let band = if self.duration < Duration::from_secs(5) {
+            Duration::from_millis(1500)
+        } else if self.duration <= Duration::from_secs(15) {
+            Duration::from_millis(3500)
+        } else {
+            Duration::from_secs(6)
+        };
+        let initial_deadline = Deadline(
+            start
+                .checked_add(band)
+                .unwrap_or(deadline.0)
+                .min(deadline.0),
+        );
         let completion = planner
-            .plan(
+            .plan_matching(
                 self.prompt(),
                 prepared.input(),
-                &[],
+                transcript,
+                &candidates,
                 BudgetMode::Dictation(self.duration),
-                deadline,
+                initial_deadline,
             )
-            .and_then(|plan| plan.execute(&transport, deadline));
+            .and_then(|plan| plan.execute(&transport, initial_deadline));
         let value = match completion {
             Ok(output) => match prepared.finish(&output.text, &output.finish_reason) {
                 Ok(text) => {
@@ -106,7 +260,9 @@ impl Cleanup for CleanupPipeline {
                 Err(CompletionError::Sentinel) => FallbackReason::SentinelError,
                 Err(CompletionError::Invalid) => FallbackReason::InvalidOutput,
             },
-            Err(BudgetError::NeedsChunking) => return Err(PreparationError::ChunkingRequired),
+            Err(BudgetError::NeedsChunking) => {
+                return self.chunked(id, transcript, &prepared, &transport, deadline, start)
+            }
             Err(e) => reason(e),
         };
         self.fallback(id, transcript, deadline, Some(value))

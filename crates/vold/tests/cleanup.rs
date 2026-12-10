@@ -801,3 +801,249 @@ fn pipeline_discards_length_completion_at_43a() {
     assert_eq!(result.fallback_chunks(), 1);
     server.join().unwrap();
 }
+
+#[test]
+fn pipeline_chunks_301_exact_tokens_and_reports_progress() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == true {
+                    3
+                } else {
+                    body["content"].as_str().unwrap().split_whitespace().count()
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                let content = body["messages"][1]["content"].as_str().unwrap();
+                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string());
+            } else {
+                panic!("unexpected endpoint");
+            }
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let exactly_300 = vec!["word"; 300].join(" ");
+    let single = pipeline
+        .clean_dictation(
+            8,
+            &exactly_300,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+    assert_eq!(single.total_chunks(), 1);
+    assert_eq!(single.text(), exactly_300);
+    let input = vec!["word"; 301].join(" ");
+    let result = pipeline
+        .clean_dictation(
+            9,
+            &input,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), input);
+    assert_eq!(result.total_chunks(), 2);
+    assert_eq!(result.fallback_chunks(), 0);
+    assert_eq!(pipeline.progress(), &[(1, 2), (2, 2)]);
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+}
+
+#[test]
+fn pipeline_keeps_successful_chunks_and_falls_back_in_order() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut chats = 0;
+        while !finished.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == true {
+                    3
+                } else {
+                    body["content"].as_str().unwrap().split_whitespace().count()
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                chats += 1;
+                let (text, finish) = match chats {
+                    1 => ("FIRST", "stop"),
+                    2 => ("TRUNCATED SECRET", "length"),
+                    3 => ("MUTATED", "stop"),
+                    4 => ("LAST", "stop"),
+                    _ => panic!("extra chat"),
+                };
+                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":text},"finish_reason":finish}]}).to_string());
+            } else {
+                panic!("unexpected endpoint");
+            }
+        }
+        chats
+    });
+    let sentence = format!("{}.", vec!["word"; 200].join(" "));
+    let third = format!("{} insert bug.", vec!["word"; 198].join(" "));
+    let input = format!("{sentence} {sentence} {third} {sentence}");
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![Entry::snippet("insert bug", "BODY")],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let result = pipeline
+        .clean_dictation(
+            9,
+            &input,
+            Deadline(Instant::now() + Duration::from_secs(20)),
+        )
+        .unwrap();
+    assert_eq!(
+        result.text(),
+        format!(
+            "FIRST {sentence} {} BODY. LAST",
+            vec!["word"; 198].join(" ")
+        )
+    );
+    assert_eq!(result.total_chunks(), 4);
+    assert_eq!(result.fallback_chunks(), 2);
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::Truncated)
+    );
+    assert_eq!(pipeline.progress(), &[(1, 4), (2, 4), (3, 4), (4, 4)]);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(server.join().unwrap(), 4);
+}
+
+#[test]
+fn pipeline_skips_later_chunks_only_when_worker_unavailable() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut chats = 0;
+        let mut after_failure = 0;
+        while !finished.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            if chats >= 2 {
+                after_failure += 1;
+            }
+            if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == true {
+                    3
+                } else {
+                    body["content"].as_str().unwrap().split_whitespace().count()
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                chats += 1;
+                if chats == 1 {
+                    respond(
+                        &mut stream,
+                        r#"{"choices":[{"message":{"content":"FIRST"},"finish_reason":"stop"}]}"#,
+                    );
+                }
+            } else {
+                panic!("unexpected endpoint");
+            }
+        }
+        (chats, after_failure)
+    });
+    let sentence = format!("{}.", vec!["word"; 200].join(" "));
+    let input = format!("{sentence} {sentence} {sentence}");
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let result = pipeline
+        .clean_dictation(
+            9,
+            &input,
+            Deadline(Instant::now() + Duration::from_secs(20)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), format!("FIRST {sentence} {sentence}"));
+    assert_eq!(result.total_chunks(), 3);
+    assert_eq!(result.fallback_chunks(), 2);
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::LlmUnavailable)
+    );
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(server.join().unwrap(), (2, 0));
+}
