@@ -141,7 +141,7 @@ impl LlmTransport {
         if system.len().saturating_add(input.len()) > MAX_BODY {
             return Err(TransportError::TooLarge);
         }
-        let value = self.request("/apply-template", Some(json!({"messages": [{"role":"system","content":system},{"role":"user","content":input}]})), deadline)?;
+        let value = self.request("/apply-template", Some(json!({"messages": [{"role":"system","content":system},{"role":"user","content":input}]})), deadline).map_err(|error| match error { TransportError::HttpStatus(404 | 405) => TransportError::Unavailable, other => other })?;
         value
             .get("prompt")
             .and_then(Value::as_str)

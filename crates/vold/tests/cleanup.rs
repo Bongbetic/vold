@@ -2029,3 +2029,188 @@ fn audit_command_uses_effective_profile_in_prompt_and_output() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn audit_missing_template_is_unavailable_in_both_modes() {
+    use std::io::Write;
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    use vold_contract::FallbackReason;
+    for (status, command) in [(404, false), (405, true)] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with("POST /tokenize "));
+            respond(&mut stream, r#"{"tokens":[1,2,3]}"#);
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with("POST /apply-template "));
+            write!(
+                stream,
+                "HTTP/1.1 {status} Missing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(listener.accept().is_err());
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        let deadline = Deadline(Instant::now() + Duration::from_secs(2));
+        if command {
+            assert_eq!(
+                pipeline
+                    .run_command(
+                        CommandRequest::Draft {
+                            utterance_id: 1,
+                            instruction: "draft"
+                        },
+                        deadline
+                    )
+                    .unwrap(),
+                Err(CommandFailure::Unavailable)
+            );
+        } else {
+            let result = pipeline.clean_dictation(1, "safe text", deadline).unwrap();
+            assert_eq!(
+                result.first_fallback_reason(),
+                Some(FallbackReason::LlmUnavailable)
+            );
+            assert_eq!(result.text(), "safe text");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn audit_replaced_socket_invalidates_budget_plan_without_chat() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use vold::cleanup::{BudgetError, BudgetMode, BudgetPlanner, LlmTransport};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            respond(
+                &mut stream,
+                if expected == "/tokenize" {
+                    r#"{"tokens":[1,2,3]}"#
+                } else {
+                    r#"{"prompt":"rendered"}"#
+                },
+            );
+        }
+    });
+    let transport = LlmTransport::new(&fixture.path);
+    let deadline = Deadline(Instant::now() + Duration::from_secs(2));
+    let plan = BudgetPlanner::new(&transport)
+        .plan("base", "input", &[], BudgetMode::Command, deadline)
+        .unwrap();
+    server.join().unwrap();
+    std::fs::remove_file(&fixture.path).unwrap();
+    let replacement = UnixListener::bind(&fixture.path).unwrap();
+    std::fs::set_permissions(&fixture.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        plan.execute(&transport, deadline),
+        Err(BudgetError::WorkerChanged)
+    ));
+    assert!(replacement.accept().is_err());
+}
+
+#[test]
+fn audit_missing_template_skips_remaining_chunks() {
+    use std::io::Write;
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream);
+        if path.starts_with("POST /apply-template ") {
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(listener.accept().is_err());
+            break;
+        }
+        assert!(path.starts_with("POST /tokenize "));
+        let count = body["content"].as_str().unwrap().split_whitespace().count() * 200;
+        respond(
+            &mut stream,
+            &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+        );
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "alpha. beta. gamma.",
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "alpha. beta. gamma.");
+    assert_eq!((result.total_chunks(), result.fallback_chunks()), (3, 3));
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::LlmUnavailable)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn audit_malformed_supported_template_is_invalid_output() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        respond(&mut stream, r#"{"tokens":[1,2,3]}"#);
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, _) = read_http_request(&mut stream);
+        assert!(path.starts_with("POST /apply-template "));
+        respond(&mut stream, r#"{"bad":true}"#);
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(1, "safe", Deadline(Instant::now() + Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::InvalidOutput)
+    );
+    server.join().unwrap();
+}
