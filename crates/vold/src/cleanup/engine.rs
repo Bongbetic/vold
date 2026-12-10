@@ -201,6 +201,7 @@ impl CleanupPipeline {
                 .unwrap_or(total_deadline)
                 .min(total_deadline);
             let chunk_deadline = Deadline(limit);
+            let attempted = !unavailable;
             let completion = if unavailable {
                 Err(BudgetError::WorkerChanged)
             } else {
@@ -249,7 +250,9 @@ impl CleanupPipeline {
             {
                 text.pop();
             }
-            self.chunk_durations.push(chunk_started.elapsed());
+            if attempted {
+                self.chunk_durations.push(chunk_started.elapsed());
+            }
             chunks.push(ChunkResult {
                 text,
                 fallback_reason: failure,
