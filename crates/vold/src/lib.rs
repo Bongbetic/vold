@@ -1,12 +1,36 @@
-//! Process boundaries for the offline pipeline; implementations land in later tickets.
+//! Shared M1 interfaces. Runtime adapters and PCM destruction belong to downstream tickets.
 pub mod capture {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
-    /// The daemon owns cleanup; the worker may only read this path.
+
+    /// Owned by the daemon until it has scrubbed and unlinked the file.
+    /// Passing `worker_path` grants only the path; the worker must open it read-only.
     pub struct PcmLease {
-        pub utterance_id: u64,
-        pub path: PathBuf,
-        pub post_vad_duration: Duration,
+        utterance_id: u64,
+        path: PathBuf,
+        post_vad_duration: Duration,
+    }
+    impl PcmLease {
+        pub fn new(utterance_id: u64, path: PathBuf, post_vad_duration: Duration) -> Self {
+            Self {
+                utterance_id,
+                path,
+                post_vad_duration,
+            }
+        }
+        pub fn utterance_id(&self) -> u64 {
+            self.utterance_id
+        }
+        pub fn worker_path(&self) -> &Path {
+            &self.path
+        }
+        pub fn post_vad_duration(&self) -> Duration {
+            self.post_vad_duration
+        }
+    }
+    pub trait Capture {
+        type Error;
+        fn finish(&mut self, utterance_id: u64) -> Result<PcmLease, Self::Error>;
     }
 }
 pub mod supervision {
@@ -20,53 +44,160 @@ pub mod supervision {
     pub fn transcription_timeout(audio: Duration) -> Duration {
         Duration::from_secs(3) + audio / 10
     }
+    pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
+    /// A single request's authority expires on cancel, timeout, or its first accepted reply.
+    pub struct RequestAuthority {
+        utterance_id: u64,
+        deadline: Deadline,
+        closed: bool,
+    }
+    impl RequestAuthority {
+        pub fn new(utterance_id: u64, deadline: Deadline) -> Self {
+            Self {
+                utterance_id,
+                deadline,
+                closed: false,
+            }
+        }
+        pub fn cancel(&mut self, cancel: Cancel) -> bool {
+            if self.utterance_id == cancel.utterance_id && !self.closed {
+                self.closed = true;
+                true
+            } else {
+                false
+            }
+        }
+        pub fn accept(&mut self, utterance_id: u64, now: Instant) -> bool {
+            if self.closed || utterance_id != self.utterance_id {
+                return false;
+            }
+            if now >= self.deadline.0 {
+                self.closed = true;
+                return false;
+            }
+            self.closed = true;
+            true
+        }
+    }
+    pub trait AsrWorker {
+        type Error;
+        fn transcribe(
+            &mut self,
+            pcm: &crate::capture::PcmLease,
+            deadline: Deadline,
+        ) -> Result<Transcription, Self::Error>;
+        fn cancel(&mut self, request: Cancel) -> Result<(), Self::Error>;
+    }
+    pub struct Transcription {
+        pub utterance_id: u64,
+        pub text: String,
+    }
 }
 pub mod models {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     pub struct ModelArtifact {
         pub name: String,
         pub revision: String,
         pub path: PathBuf,
         pub sha256: [u8; 32],
+        pub runtime_version: String,
+    }
+    /// Installation consumes local files only; verification must check all pinned metadata.
+    pub trait ModelProvisioner {
+        type Error;
+        fn install_from_dir(
+            &mut self,
+            source: &Path,
+            artifacts: &[ModelArtifact],
+        ) -> Result<(), Self::Error>;
+        fn verify(&self, artifacts: &[ModelArtifact]) -> Result<(), Self::Error>;
     }
 }
 pub mod cleanup {
+    use crate::supervision::Deadline;
     pub struct ChunkResult {
         pub text: String,
         pub fallback_reason: Option<String>,
     }
-    pub struct UtteranceResult {
-        pub chunks: Vec<ChunkResult>,
+    /// Whole-utterance fallback avoids a dependency on the LLM tokenizer.
+    pub enum UtteranceResult {
+        Whole(ChunkResult),
+        Chunks(NonEmptyChunks),
     }
+    pub struct NonEmptyChunks(Vec<ChunkResult>);
     impl UtteranceResult {
+        pub fn chunks(chunks: Vec<ChunkResult>) -> Option<Self> {
+            if chunks.is_empty() {
+                None
+            } else {
+                Some(Self::Chunks(NonEmptyChunks(chunks)))
+            }
+        }
+        fn parts(&self) -> &[ChunkResult] {
+            match self {
+                Self::Whole(chunk) => std::slice::from_ref(chunk),
+                Self::Chunks(chunks) => &chunks.0,
+            }
+        }
+        pub fn total_chunks(&self) -> usize {
+            self.parts().len()
+        }
         pub fn fallback_chunks(&self) -> usize {
-            self.chunks
+            self.parts()
                 .iter()
                 .filter(|c| c.fallback_reason.is_some())
                 .count()
         }
         pub fn first_fallback_reason(&self) -> Option<&str> {
-            self.chunks
+            self.parts()
                 .iter()
                 .find_map(|c| c.fallback_reason.as_deref())
         }
         pub fn text(&self) -> String {
-            self.chunks
+            self.parts()
                 .iter()
                 .map(|c| c.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ")
         }
     }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CommandFailure {
+        Unavailable,
+        Timeout,
+        Truncated,
+        InvalidOutput,
+        Cancelled,
+    }
+    pub enum CleanupResult {
+        Dictation(UtteranceResult),
+        Command(Result<String, CommandFailure>),
+    }
+    pub trait Cleanup {
+        type Error;
+        fn clean(
+            &mut self,
+            utterance_id: u64,
+            text: &str,
+            deadline: Deadline,
+        ) -> Result<CleanupResult, Self::Error>;
+    }
 }
 pub mod pipeline {
+    pub trait FinalDestination {
+        type Error;
+        fn deliver(&mut self, utterance_id: u64, text: String) -> Result<(), Self::Error>;
+    }
     #[derive(Default)]
     pub struct MemoryDestination {
         pub completions: Vec<(u64, String)>,
     }
-    impl MemoryDestination {
-        pub fn deliver(&mut self, utterance_id: u64, text: String) {
+    impl FinalDestination for MemoryDestination {
+        type Error = std::convert::Infallible;
+        fn deliver(&mut self, utterance_id: u64, text: String) -> Result<(), Self::Error> {
             self.completions.push((utterance_id, text));
+            Ok(())
         }
     }
 }

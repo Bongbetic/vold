@@ -1,25 +1,25 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", deny_unknown_fields)]
-pub enum ControlRequest {
+pub enum ControlRequestWire {
     #[serde(rename = "toggle")]
-    Toggle,
+    Toggle {},
     #[serde(rename = "stop")]
-    Stop,
+    Stop {},
     #[serde(rename = "cancel")]
-    Cancel,
+    Cancel {},
     #[serde(rename = "command")]
     Command { mode: CommandMode },
     #[serde(rename = "status")]
-    Status,
+    Status {},
     #[serde(rename = "attach-session")]
     AttachSession {
         wayland_display: String,
         niri_socket: String,
     },
     #[serde(rename = "doctor")]
-    Doctor,
+    Doctor {},
     #[serde(rename = "models")]
     Models {
         action: ModelAction,
@@ -102,10 +102,10 @@ pub enum ExitCode {
 pub enum AsrRequest {
     Transcribe { utterance_id: u64, pcm_path: String },
     Cancel { utterance_id: u64 },
-    Warmup,
-    Unload,
+    Warmup {},
+    Unload {},
 }
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AsrResponse {
     Ok {
@@ -123,30 +123,38 @@ pub enum AsrResponse {
     },
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Event {
+pub enum EventWire {
     StateSnapshot {
         state: String,
+        #[serde(deserialize_with = "required_option")]
         mode: Option<Mode>,
+        #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
+        #[serde(deserialize_with = "required_option")]
         profile: Option<String>,
+        #[serde(deserialize_with = "required_option")]
         app_id: Option<String>,
         sensitive: bool,
         output: String,
     },
     StateChanged {
         state: String,
+        #[serde(deserialize_with = "required_option")]
         mode: Option<Mode>,
+        #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
+        #[serde(deserialize_with = "required_option")]
         profile: Option<String>,
+        #[serde(deserialize_with = "required_option")]
         app_id: Option<String>,
         sensitive: bool,
         output: String,
     },
     AudioLevel {
         utterance_id: u64,
-        rms: f32,
+        rms: f64,
     },
     ChunkProgress {
         utterance_id: u64,
@@ -155,7 +163,9 @@ pub enum Event {
     },
     TransientNotice {
         code: String,
+        #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
+        #[serde(deserialize_with = "required_option")]
         duration_ms: Option<u64>,
         output: String,
     },
@@ -164,10 +174,12 @@ pub enum Event {
         utterance_id: u64,
     },
     UtteranceCompleted {
-        utterance_id: u64,
+        #[serde(deserialize_with = "required_option")]
+        utterance_id: Option<u64>,
         outcome: String,
         destination: Destination,
         fallback_used: bool,
+        #[serde(deserialize_with = "required_option")]
         fallback_reason: Option<String>,
         fallback_chunks: u32,
         total_chunks: u32,
@@ -177,9 +189,9 @@ pub enum Event {
 }
 
 /// The common response envelope; command-specific fields remain owned by their adapters.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
-pub enum ControlResponse {
+pub enum ControlResponseWire {
     Success {
         ok: bool,
         state: String,
@@ -191,4 +203,187 @@ pub enum ControlResponse {
         exit_code: u8,
         message: String,
     },
+}
+
+// Validated wrappers cannot be constructed without checking the wire invariants.
+macro_rules! validated {
+    ($name:ident, $wire:ident) => {
+        #[derive(Clone, PartialEq)]
+        pub struct $name($wire);
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.serialize(serializer)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::try_from($wire::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+            }
+        }
+        impl TryFrom<$wire> for $name {
+            type Error = &'static str;
+            fn try_from(value: $wire) -> Result<Self, Self::Error> {
+                value.validate()?;
+                Ok(Self(value))
+            }
+        }
+        impl From<$name> for $wire {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+        impl $name {
+            pub fn as_wire(&self) -> &$wire {
+                &self.0
+            }
+        }
+    };
+}
+validated!(ControlRequest, ControlRequestWire);
+validated!(ControlResponse, ControlResponseWire);
+validated!(Event, EventWire);
+
+impl ControlRequestWire {
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Models {
+                action: ModelAction::Install,
+                from_dir: None,
+            } => Err("models install requires from_dir"),
+            Self::Dict {
+                action: DictAction::Add,
+                spoken,
+                canonical,
+            } if spoken.is_none() || canonical.is_none() => {
+                Err("dict add requires spoken and canonical")
+            }
+            Self::Dict {
+                action: DictAction::Remove,
+                spoken: None,
+                ..
+            } => Err("dict remove requires spoken"),
+            Self::Snippet {
+                action: SnippetAction::Add,
+                trigger,
+                body,
+            } if trigger.is_none() || body.is_none() => {
+                Err("snippet add requires trigger and body")
+            }
+            Self::Snippet {
+                action: SnippetAction::Remove | SnippetAction::Enable | SnippetAction::Disable,
+                trigger: None,
+                ..
+            } => Err("snippet action requires trigger"),
+            _ => Ok(()),
+        }
+    }
+}
+impl ControlResponseWire {
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Success { ok: true, .. } => Ok(()),
+            Self::Error {
+                ok: false,
+                exit_code: 1..=8,
+                ..
+            } => Ok(()),
+            _ => Err("inconsistent response status or exit code"),
+        }
+    }
+}
+impl EventWire {
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::StateSnapshot {
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                ..
+            }
+            | Self::StateChanged {
+                state,
+                mode,
+                utterance_id,
+                profile,
+                app_id,
+                sensitive,
+                ..
+            } => {
+                if *sensitive && app_id.is_some() {
+                    return Err("sensitive event exposes app_id");
+                }
+                if state == "IDLE"
+                    && (mode.is_some()
+                        || utterance_id.is_some()
+                        || profile.is_some()
+                        || app_id.is_some())
+                {
+                    return Err("IDLE event has active fields");
+                }
+                Ok(())
+            }
+            Self::ChunkProgress {
+                current_chunk,
+                total_chunks,
+                ..
+            } if *current_chunk == 0 || *current_chunk > *total_chunks => {
+                Err("invalid chunk progress")
+            }
+            Self::UtteranceCompleted {
+                utterance_id,
+                outcome,
+                fallback_used,
+                fallback_reason,
+                fallback_chunks,
+                total_chunks,
+                ..
+            } => {
+                if (utterance_id.is_none() && outcome != "NO_TARGET_WINDOW")
+                    || (outcome == "NO_TARGET_WINDOW" && utterance_id.is_some())
+                {
+                    return Err("invalid outcome correlation");
+                }
+                if *total_chunks == 0
+                    || *fallback_chunks > *total_chunks
+                    || *fallback_used != (*fallback_chunks > 0)
+                    || fallback_reason.is_some() != *fallback_used
+                {
+                    return Err("invalid fallback summary");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+impl Event {
+    /// Build a public event, removing application identity from sensitive state events.
+    pub fn redacted(mut event: EventWire) -> Result<Self, &'static str> {
+        match &mut event {
+            EventWire::StateSnapshot {
+                app_id,
+                sensitive: true,
+                ..
+            }
+            | EventWire::StateChanged {
+                app_id,
+                sensitive: true,
+                ..
+            } => *app_id = None,
+            _ => {}
+        }
+        Self::try_from(event)
+    }
 }
