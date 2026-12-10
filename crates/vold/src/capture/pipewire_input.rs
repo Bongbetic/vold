@@ -46,8 +46,69 @@ struct State {
     limit: usize,
     streaming: bool,
     failed: Option<CaptureFailure>,
+    started: Instant,
+    max_seconds: u32,
+    warned: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClockEvent {
+    Continue,
+    Warning,
+    Submit,
+    Failure(CaptureFailure),
+}
+impl State {
+    fn on_clock(&mut self, now: Instant) -> ClockEvent {
+        if let Some(error) = self.failed {
+            return ClockEvent::Failure(error);
+        }
+        let elapsed = now.saturating_duration_since(self.started);
+        if !self.streaming && elapsed >= Duration::from_millis(500) {
+            return ClockEvent::Failure(CaptureFailure::Unavailable);
+        }
+        if self.samples.len() == self.limit
+            || elapsed >= Duration::from_secs(self.max_seconds as u64)
+        {
+            return ClockEvent::Submit;
+        }
+        if !self.warned
+            && elapsed >= Duration::from_secs(self.max_seconds.saturating_sub(15).max(1) as u64)
+        {
+            self.warned = true;
+            return ClockEvent::Warning;
+        }
+        ClockEvent::Continue
+    }
+    fn on_frames(&mut self, now: Instant, frames: &[[u8; 2]]) {
+        if self.failed.is_some() {
+            return;
+        }
+        if !self.streaming
+            && now.saturating_duration_since(self.started) >= Duration::from_millis(500)
+        {
+            self.failed = Some(CaptureFailure::Unavailable);
+            return;
+        }
+        if !frames.is_empty() {
+            self.streaming = true;
+        }
+        let remaining = self.limit.saturating_sub(self.samples.len());
+        self.samples.extend(
+            frames
+                .iter()
+                .take(remaining)
+                .map(|frame| i16::from_le_bytes(*frame)),
+        );
+    }
+    fn on_loss(&mut self) {
+        self.failed = Some(if self.streaming {
+            CaptureFailure::Disconnected
+        } else {
+            CaptureFailure::Unavailable
+        });
+    }
+}
 impl Drop for State {
     fn drop(&mut self) {
         self.samples.fill(0);
@@ -83,6 +144,9 @@ pub fn record(
         limit,
         streaming: false,
         failed: None,
+        started,
+        max_seconds,
+        warned: false,
     }));
     let _listener = stream
         .add_local_listener_with_user_data(state.clone())
@@ -90,12 +154,10 @@ pub fn record(
             let mut s = shared.borrow_mut();
             match new {
                 pw::stream::StreamState::Streaming => (),
-                pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
-                    if s.streaming =>
-                {
-                    s.failed = Some(CaptureFailure::Disconnected)
+                pw::stream::StreamState::Paused if s.streaming => s.on_loss(),
+                pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected => {
+                    s.on_loss()
                 }
-                pw::stream::StreamState::Error(_) => s.failed = Some(CaptureFailure::Unavailable),
                 _ => (),
             }
         })
@@ -104,6 +166,10 @@ pub fn record(
                 return;
             }
             let Some(param) = param else {
+                let mut state = shared.borrow_mut();
+                if state.streaming {
+                    state.on_loss();
+                }
                 return;
             };
             let mut format = spa::param::audio::AudioInfoRaw::new();
@@ -144,16 +210,7 @@ pub fn record(
                 return;
             }
             let (frames, _) = bytes[offset..end].as_chunks::<2>();
-            if !frames.is_empty() {
-                s.streaming = true;
-            }
-            let remaining = s.limit.saturating_sub(s.samples.len());
-            s.samples.extend(
-                frames
-                    .iter()
-                    .take(remaining)
-                    .map(|frame| i16::from_le_bytes(*frame)),
-            );
+            s.on_frames(Instant::now(), frames);
         })
         .register()
         .map_err(|_| CaptureFailure::Unavailable)?;
@@ -182,18 +239,15 @@ pub fn record(
             &mut params,
         )
         .map_err(|_| CaptureFailure::Unavailable)?;
-    let mut warned = false;
     loop {
-        let elapsed = started.elapsed();
-        let s = state.borrow();
-        if let Some(error) = s.failed {
-            return Err(error);
+        match state.borrow_mut().on_clock(Instant::now()) {
+            ClockEvent::Failure(error) => return Err(error),
+            ClockEvent::Submit => break,
+            ClockEvent::Warning => {
+                let _ = notices.send(Notice::Warning);
+            }
+            ClockEvent::Continue => (),
         }
-        if !s.streaming && elapsed >= Duration::from_millis(500) {
-            return Err(CaptureFailure::Unavailable);
-        }
-        let full = s.samples.len() == s.limit;
-        drop(s);
         match control.try_recv() {
             Ok(Control::Cancel) | Err(TryRecvError::Disconnected) => {
                 return Err(CaptureFailure::Cancelled)
@@ -205,13 +259,6 @@ pub fn record(
                 break;
             }
             Err(TryRecvError::Empty) => (),
-        }
-        if full || elapsed >= Duration::from_secs(max_seconds as u64) {
-            break;
-        }
-        if !warned && elapsed >= Duration::from_secs(max_seconds.saturating_sub(15).max(1) as u64) {
-            let _ = notices.send(Notice::Warning);
-            warned = true;
         }
         if mainloop.loop_().iterate(Duration::from_millis(10)) < 0 {
             return Err(CaptureFailure::Disconnected);
@@ -297,7 +344,55 @@ impl super::CaptureSource for PipeWireSource {
 impl Drop for PipeWireSource {
     fn drop(&mut self) {
         if self.worker.is_some() {
-            let _ = self.stop(Control::Cancel);
+            if let Ok(mut samples) = self.stop(Control::Cancel) {
+                samples.fill(0);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state(started: Instant) -> State {
+        State {
+            samples: Vec::new(),
+            limit: 16000,
+            streaming: false,
+            failed: None,
+            started,
+            max_seconds: 20,
+            warned: false,
+        }
+    }
+    #[test]
+    fn production_transition_rejects_late_first_frame_and_source_loss() {
+        let start = Instant::now();
+        let mut late = state(start);
+        late.on_frames(start + Duration::from_millis(500), &[[1, 0]]);
+        assert_eq!(late.failed, Some(CaptureFailure::Unavailable));
+        assert!(late.samples.is_empty());
+        let mut active = state(start);
+        active.on_frames(start + Duration::from_millis(499), &[[1, 0]]);
+        assert!(active.streaming);
+        assert_eq!(
+            active.on_clock(start + Duration::from_secs(5)),
+            ClockEvent::Warning
+        );
+        assert_eq!(
+            active.on_clock(start + Duration::from_secs(6)),
+            ClockEvent::Continue
+        );
+        assert_eq!(
+            active.on_clock(start + Duration::from_secs(20)),
+            ClockEvent::Submit
+        );
+        active.on_loss();
+        assert_eq!(active.failed, Some(CaptureFailure::Disconnected));
+        active.on_frames(start + Duration::from_millis(501), &[[2, 0]]);
+        assert_eq!(active.samples, [1]);
+        let mut retry = state(start + Duration::from_secs(1));
+        retry.on_frames(start + Duration::from_millis(1499), &[[3, 0]]);
+        assert_eq!(retry.samples, [3]);
     }
 }

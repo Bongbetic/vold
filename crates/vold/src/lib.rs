@@ -33,9 +33,9 @@ pub mod capture {
                 guard: None,
             }
         }
-        pub fn cleanup(mut self) -> std::io::Result<()> {
-            match self.guard.take() {
-                Some(mut guard) => guard.cleanup(),
+        pub fn cleanup(&mut self) -> std::io::Result<()> {
+            match self.guard.as_mut() {
+                Some(guard) => guard.cleanup(),
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "lease is not owned by PCM store",

@@ -141,7 +141,7 @@ fn lease_cleanup_refuses_replaced_path() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = PcmStore::open(&root).unwrap();
     store.sweep().unwrap();
-    let lease = store.create(8, &[4], Duration::from_secs(1)).unwrap();
+    let mut lease = store.create(8, &[4], Duration::from_secs(1)).unwrap();
     let path = lease.worker_path().to_owned();
     let mut original = std::fs::File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -191,7 +191,7 @@ fn hard_linked_lease_is_not_overwritten() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = PcmStore::open(&root).unwrap();
     store.sweep().unwrap();
-    let lease = store.create(12, &[1234], Duration::from_secs(1)).unwrap();
+    let mut lease = store.create(12, &[1234], Duration::from_secs(1)).unwrap();
     let alias = root.join("alias");
     std::fs::hard_link(lease.worker_path(), &alias).unwrap();
     assert!(lease.cleanup().is_err());
@@ -281,7 +281,7 @@ fn controller_submits_only_post_vad_speech_and_recovers_from_source_failure() {
         Err(CaptureError::Source(SourceError::Unavailable))
     ));
     controller.start(2).unwrap();
-    let lease = controller.finish(2).unwrap();
+    let mut lease = controller.finish(2).unwrap();
     assert_eq!(lease.post_vad_duration(), Duration::from_millis(150));
     assert_eq!(std::fs::read(lease.worker_path()).unwrap().len(), 4800);
     let path = lease.worker_path().to_owned();
@@ -436,7 +436,8 @@ fn isolated_pipewire_missing_source_times_out() {
         let (notice, _rx) = std::sync::mpsc::channel();
         let now = Instant::now();
         assert_eq!(record(5, rx, notice), Err(CaptureFailure::Unavailable));
-        assert!(now.elapsed() < Duration::from_secs(2));
+        assert!(now.elapsed() >= Duration::from_millis(500));
+        assert!(now.elapsed() < Duration::from_millis(750));
         return;
     }
     let root = std::env::temp_dir().join(format!("vold-pw-isolated-{}", std::process::id()));
@@ -464,4 +465,307 @@ fn isolated_pipewire_missing_source_times_out() {
     let _ = server.wait();
     std::fs::remove_dir_all(root).unwrap();
     assert!(status.unwrap().success());
+}
+
+#[test]
+fn cleanup_retry_retains_authority_after_pcm_unlink() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use vold::capture::PcmStore;
+    let root = std::env::temp_dir().join(format!("vold-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let mut lease = store.create(71, &[123], Duration::from_secs(1)).unwrap();
+    let record = root.join("vold/pcm-records/71.rec");
+    let parked = root.join("vold/pcm-records/parked");
+    std::fs::rename(&record, &parked).unwrap();
+    assert!(lease.cleanup().is_err());
+    assert!(!lease.worker_path().exists());
+    std::fs::rename(&parked, &record).unwrap();
+    lease.cleanup().unwrap();
+    assert!(!record.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_record_write_does_not_block_restart() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use vold::capture::PcmStore;
+    if let Ok(root) = std::env::var("VOLD_PARTIAL_RECORD_CHILD") {
+        let store = PcmStore::open(std::path::Path::new(&root)).unwrap();
+        store.sweep().unwrap();
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: 8,
+                rlim_max: 8,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(store.create(88, &[7; 100], Duration::from_secs(1)).is_err());
+        std::process::exit(0);
+    }
+    let root = std::env::temp_dir().join(format!("vold-partial-record-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "partial_record_write_does_not_block_restart"])
+        .env("VOLD_PARTIAL_RECORD_CHILD", &root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!root.join("vold/pcm-records/88.rec").exists());
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    assert_eq!(
+        std::fs::metadata(root.join("vold/tmp/88.pcm"))
+            .unwrap()
+            .len(),
+        0
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn store_rejects_wrong_owner_and_mode() {
+    use std::{
+        ffi::CString,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+    use vold::capture::PcmStore;
+    if let Ok(path) = std::env::var("VOLD_OWNER_TEST_CHILD") {
+        let root = std::path::Path::new(&path);
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(runtime.join("sentinel"), b"keep").unwrap();
+        let cpath = CString::new(runtime.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(cpath.as_ptr(), 1, 0) }, 0);
+        assert_eq!(std::fs::metadata(&runtime).unwrap().uid(), 1);
+        assert!(PcmStore::open(&runtime).is_err());
+        assert_eq!(std::fs::read(runtime.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(unsafe { libc::chown(cpath.as_ptr(), 0, 0) }, 0);
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(PcmStore::open(&runtime).is_err());
+        assert_eq!(std::fs::read(runtime.join("sentinel")).unwrap(), b"keep");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("vold-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--map-auto"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "store_rejects_wrong_owner_and_mode"])
+        .env("VOLD_OWNER_TEST_CHILD", &root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn private_pipewire_virtual_source_capture_disconnect_and_retry() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    use vold::capture::{
+        pipewire_input::PipeWireSource, Capture, CaptureController, CaptureError, PcmStore,
+        SourceError, SpeechDetector,
+    };
+    const NODE: &str = "{ factory.name = audiotestsrc node.name = vold-test-source media.class = Audio/Source object.linger = true audio.position = [ MONO ] audio.rate = 16000 }";
+    if let Ok(root) = std::env::var("VOLD_VIRTUAL_CHILD") {
+        struct Vad;
+        impl SpeechDetector for Vad {
+            fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+                Ok(samples.to_vec())
+            }
+        }
+        fn create() {
+            let output = Command::new("pw-cli")
+                .args(["-r", "vold-fixture", "create-node", "adapter", NODE])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        fn node_id() -> String {
+            let output = Command::new("pw-cli")
+                .args(["-r", "vold-fixture", "ls", "Node"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            for block in text.split("\tid ").skip(1) {
+                if block.contains("node.name = \"vold-test-source\"") {
+                    return block.split(',').next().unwrap().trim().to_owned();
+                }
+            }
+            panic!("virtual source missing: {text}")
+        }
+        create();
+        let runtime = std::path::Path::new(&root).join("pcm-runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = PcmStore::open(&runtime).unwrap();
+        store.sweep().unwrap();
+        let mut capture = CaptureController::new(PipeWireSource::new(2), Vad, store);
+        capture.start(501).unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        let mut lease = capture.finish(501).unwrap();
+        assert!(lease.post_vad_duration() >= Duration::from_millis(150));
+        assert_eq!(
+            std::fs::metadata(lease.worker_path()).unwrap().len() as u128,
+            lease.post_vad_duration().as_nanos() * 32000 / 1_000_000_000
+        );
+        lease.cleanup().unwrap();
+        capture.start(502).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let id = node_id();
+        let output = Command::new("pw-cli")
+            .args(["-r", "vold-fixture", "destroy", &id])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let start = Instant::now();
+        let result = loop {
+            if let Some(result) = capture.poll() {
+                break result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            matches!(result, Err(CaptureError::Source(SourceError::Disconnected))),
+            "expected source disconnect"
+        );
+        create();
+        let (release_warmup, held_warmup) = std::sync::mpsc::channel::<()>();
+        let warm = std::thread::spawn(move || held_warmup.recv().unwrap());
+        capture.start(503).unwrap();
+        let started = Instant::now();
+        let mut warnings = 0;
+        let mut lease = loop {
+            while capture.source_mut().try_notice().is_some() {
+                warnings += 1;
+            }
+            if let Some(result) = capture.poll() {
+                break result.unwrap();
+            }
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        while capture.source_mut().try_notice().is_some() {
+            warnings += 1;
+        }
+        assert_eq!(warnings, 1);
+        assert!(lease.post_vad_duration() >= Duration::from_millis(150));
+        assert_eq!(
+            std::fs::metadata(lease.worker_path()).unwrap().len() as u128,
+            lease.post_vad_duration().as_nanos() * 32000 / 1_000_000_000
+        );
+        assert!(!warm.is_finished());
+        release_warmup.send(()).unwrap();
+        warm.join().unwrap();
+        lease.cleanup().unwrap();
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("vold-virtual-pw-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let config = std::fs::read_to_string("/usr/share/pipewire/pipewire.conf")
+        .unwrap()
+        .replace("core.name   = pipewire-0", "core.name   = vold-fixture")
+        .replace(
+            "#audiotestsrc   = audiotestsrc/libspa-audiotestsrc",
+            "audiotestsrc   = audiotestsrc/libspa-audiotestsrc",
+        );
+    std::fs::write(root.join("vold-fixture.conf"), config).unwrap();
+    let envs = [
+        ("PIPEWIRE_RUNTIME_DIR", root.as_os_str()),
+        ("XDG_RUNTIME_DIR", root.as_os_str()),
+        ("XDG_STATE_HOME", root.as_os_str()),
+    ];
+    let mut server = Command::new("pipewire")
+        .args(["-c", "vold-fixture.conf"])
+        .envs(envs)
+        .env("PIPEWIRE_CONFIG_DIR", &root)
+        .env("PIPEWIRE_REMOTE", "vold-fixture")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !root.join("vold-fixture").exists() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut policy = Command::new("wireplumber")
+        .args(["-p", "policy"])
+        .envs(envs)
+        .env("PIPEWIRE_REMOTE", "vold-fixture")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "private_pipewire_virtual_source_capture_disconnect_and_retry",
+            "--nocapture",
+        ])
+        .envs(envs)
+        .env("PIPEWIRE_REMOTE", "vold-fixture")
+        .env("VOLD_VIRTUAL_CHILD", &root)
+        .status();
+    let _ = policy.kill();
+    let _ = policy.wait();
+    let _ = server.kill();
+    let _ = server.wait();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(result.unwrap().success());
+}
+
+#[test]
+fn partial_pcm_write_is_scrubbed_and_unlinked() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use vold::capture::PcmStore;
+    if let Ok(root) = std::env::var("VOLD_PARTIAL_PCM_CHILD") {
+        let store = PcmStore::open(std::path::Path::new(&root)).unwrap();
+        store.sweep().unwrap();
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: 40,
+                rlim_max: 40,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(store.create(89, &[7; 100], Duration::from_secs(1)).is_err());
+        assert!(!store.directory().join("89.pcm").exists());
+        std::process::exit(0);
+    }
+    let root = std::env::temp_dir().join(format!("vold-partial-pcm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "partial_pcm_write_is_scrubbed_and_unlinked"])
+        .env("VOLD_PARTIAL_PCM_CHILD", &root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    assert!(!root.join("vold/pcm-records/89.rec").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }

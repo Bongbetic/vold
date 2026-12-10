@@ -199,15 +199,33 @@ impl PcmStore {
         file.sync_all()?;
         self.inner.tmp.sync_all()?;
         let expected = proof(&file, nonce)?;
+        let pending = format!(
+            ".pending-{id}-{}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let mut record = openat(
             &self.inner.records,
-            OsStr::new(&recordname),
+            OsStr::new(&pending),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )?;
         check(&record, false, 0o600)?;
         record.write_all(&expected)?;
         record.sync_all()?;
+        let from = name(OsStr::new(&pending))?;
+        let to = name(OsStr::new(&recordname))?;
+        if unsafe {
+            libc::renameat2(
+                self.inner.records.as_raw_fd(),
+                from.as_ptr(),
+                self.inner.records.as_raw_fd(),
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         self.inner.records.sync_all()?;
         verify(&self.inner.tmp, OsStr::new(&filename), &file, &expected)?;
         let path = self.directory.join(&filename);
@@ -216,6 +234,7 @@ impl PcmStore {
             filename,
             recordname,
             expected,
+            stage: CleanupStage::PcmPresent,
             file: Some(file),
         };
         let result = (|| {
@@ -299,6 +318,7 @@ impl PcmStore {
                         filename,
                         recordname: text.to_owned(),
                         expected,
+                        stage: CleanupStage::PcmPresent,
                         file: Some(file),
                     };
                     guard.cleanup()
@@ -321,42 +341,53 @@ impl PcmStore {
         result
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupStage {
+    PcmPresent,
+    PcmUnlinked,
+    RecordUnlinked,
+}
 pub(super) struct Guard {
     inner: Arc<StoreInner>,
     filename: String,
     recordname: String,
     expected: [u8; 32],
+    stage: CleanupStage,
     file: Option<File>,
 }
 impl Guard {
     pub(super) fn cleanup(&mut self) -> io::Result<()> {
-        let Some(file) = self.file.as_mut() else {
-            return Ok(());
-        };
-        verify(
-            &self.inner.tmp,
-            OsStr::new(&self.filename),
-            file,
-            &self.expected,
-        )?;
-        let mut remaining = file.metadata()?.len();
-        file.seek(SeekFrom::Start(0))?;
-        let zeros = [0; 8192];
-        while remaining > 0 {
-            let n = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..n])?;
-            remaining -= n as u64;
+        if self.stage == CleanupStage::PcmPresent {
+            let file = self.file.as_mut().expect("PCM file held while linked");
+            verify(
+                &self.inner.tmp,
+                OsStr::new(&self.filename),
+                file,
+                &self.expected,
+            )?;
+            let mut remaining = file.metadata()?.len();
+            file.seek(SeekFrom::Start(0))?;
+            let zeros = [0; 8192];
+            while remaining > 0 {
+                let n = remaining.min(zeros.len() as u64) as usize;
+                file.write_all(&zeros[..n])?;
+                remaining -= n as u64;
+            }
+            file.sync_data()?;
+            verify(
+                &self.inner.tmp,
+                OsStr::new(&self.filename),
+                file,
+                &self.expected,
+            )?;
+            unlinkat(&self.inner.tmp, OsStr::new(&self.filename))?;
+            self.stage = CleanupStage::PcmUnlinked;
         }
-        file.sync_data()?;
-        verify(
-            &self.inner.tmp,
-            OsStr::new(&self.filename),
-            file,
-            &self.expected,
-        )?;
-        unlinkat(&self.inner.tmp, OsStr::new(&self.filename))?;
-        self.inner.tmp.sync_all()?;
-        unlinkat(&self.inner.records, OsStr::new(&self.recordname))?;
+        if self.stage == CleanupStage::PcmUnlinked {
+            self.inner.tmp.sync_all()?;
+            unlinkat(&self.inner.records, OsStr::new(&self.recordname))?;
+            self.stage = CleanupStage::RecordUnlinked;
+        }
         self.inner.records.sync_all()?;
         self.file = None;
         Ok(())
