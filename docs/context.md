@@ -6,7 +6,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
 - Active tickets: #4 and #6–#21 open. #2, #3 and #5 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed on `bong/spec-1`. #4 awaits a verified original-generation checkpoint. #6 fixture implementation is saved at `c2aa549` on `bong/ticket-6`, with eight tests passing in an isolated network namespace on Void. Production provisioning awaits the complete verified model and runtime inventory plus trusted per-user config and storage wiring. Pipeline integration #7 depends on #4 and #6.
+- Current milestone / goal: M1, core offline pipeline. Workspace, M1 contracts, capture and cleanup landed on `bong/spec-1`. #4 is qualifying the approved English Parakeet v2 checkpoint and a pinned FP16 export. #6 fixture implementation is saved at `c2aa549` on `bong/ticket-6`, with eight tests passing in an isolated network namespace on Void. Production provisioning awaits complete verified pins and trusted per-user config and storage wiring. Pipeline integration #7 depends on #4 and #6.
 
 ## Architecture Snapshot
 
@@ -24,7 +24,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - 2026-12-10: The orchestrator consults the configured advisor for routine scope, dependency and implementation decisions and proceeds under owner delegation. Escalate consequential changes and explicit owner gates.
 
-- 2026-12-10: Owner confirmed SRS v3.6 requires the original NVIDIA Parakeet TDT 0.6B English model generation. Exact checkpoint and ONNX export provenance remain open.
+- 2026-12-10: The owner approved qualification of NVIDIA Parakeet TDT 0.6B English v2 at `9101a7459da6186ac917a875916081d0e1189232` for T3/#4 and T5/#6, superseding the original-generation requirement for these tickets. Checkpoint SHA-256 is `d99e39955c9d3d0350d8fb7c75e40c64a2b2eaeb003883d7c941fd2e8747b28c`. Evaluate the Sherpa FP16 export at `a6cc4e24ed264a93a17575dad416dacc4238497a`. CUDA-first behavior and all original SRS acceptance criteria apply. GPU qualification requires measured accuracy and peak VRAM on the RTX 2050. Rebooting or privileged host changes require separate approval.
 
 - 2026-12-10: Run one implementer at a time. Close settled panes after preserving their handoffs and commits; start independent reviewer and advisor panes only as needed.
 

@@ -1,5 +1,7 @@
 # Original Parakeet TDT 0.6B checkpoint availability
 
+Historical research. The owner subsequently approved qualifying English v2 for #4 and #6. The current decision is recorded in [project context](../context.md).
+
 The owner confirmed that SRS v3.6 requires the original NVIDIA TDT 0.6B English generation. Research on 2026-12-10 found no publicly verifiable checkpoint or ONNX export for that generation.
 
 - NVIDIA’s original public Parakeet family announcement lists 0.6B and 1.1B models with CTC and RNNT decoders. [NVIDIA Parakeet family announcement](https://developer.nvidia.com/blog/pushing-the-boundaries-of-speech-recognition-with-nemo-parakeet-asr-models/)
