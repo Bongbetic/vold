@@ -319,6 +319,12 @@ impl ManagedLlama {
         if !home.is_absolute() {
             return Err(invalid());
         }
+        if Instant::now() >= deadline.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "llama startup deadline",
+            ));
+        }
         let generation = ModelStore::production(home)
             .and_then(|s| s.verified_generation())
             .map_err(|_| invalid())?;
@@ -329,6 +335,12 @@ impl ManagedLlama {
         runtime: &Path,
         deadline: Deadline,
     ) -> io::Result<Self> {
+        if Instant::now() >= deadline.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "llama startup deadline",
+            ));
+        }
         let fds = held_fds(&generation)?;
         let mut tree = LlamaTree::reserve(runtime)?;
         let view = tree.path.join("view");
@@ -399,6 +411,13 @@ impl ManagedLlama {
                 }
                 Ok(())
             });
+        }
+        if Instant::now() >= deadline.0 {
+            let _ = tree.cleanup();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "llama startup deadline",
+            ));
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -700,8 +719,10 @@ mod tests {
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
+#include <signal.h>
 int main(int argc,char**argv) {
  const char *names[]={"libggml-base.so.0","libggml-cpu.so.0","libggml.so.0","libllama-common.so.0","libllama-server-impl.so","libllama.so.0","libmtmd.so.0"};
+ signal(SIGTERM,SIG_IGN);
  const char *path=0,*model=0; int offline=0,ctx=0,gpu=0,parallel=0;
  if(fcntl(PROBE_FD,F_GETFD)!=-1) return 8;
  for(int i=1;i<argc;i++) { if(!strcmp(argv[i],"--offline")) offline=1; else if(!strcmp(argv[i],"--host") && i+1<argc) path=argv[++i]; else if(!strcmp(argv[i],"-m") && i+1<argc) model=argv[++i]; else if(!strcmp(argv[i],"-c") && i+1<argc) ctx=!strcmp(argv[++i],"1024"); else if(!strcmp(argv[i],"-ngl") && i+1<argc) gpu=!strcmp(argv[++i],"0"); else if(!strcmp(argv[i],"-np") && i+1<argc) parallel=!strcmp(argv[++i],"1"); }
@@ -733,6 +754,14 @@ int main(int argc,char**argv) {
             manifest.push_str(&format!("[[artifacts]]\nname = \"fixture-{index}\"\nrevision = \"r1\"\nfilename = \"{name}\"\nruntime_version = \"1\"\nsha256 = \"{hash}\"\n"));
         }
         let model_store = ModelStore::new(&models, Manifest::parse(&manifest).unwrap());
+        let expired = model_store.verified_generation().unwrap();
+        assert!(ManagedLlama::spawn_verified(
+            expired,
+            &runtime,
+            Deadline(Instant::now() - Duration::from_millis(1))
+        )
+        .is_err());
+        assert!(!runtime.join("vold/llama-supervisor.lock").exists());
         let generation = model_store.verified_generation().unwrap();
         let mut worker = ManagedLlama::spawn_verified(
             generation,
@@ -757,7 +786,10 @@ int main(int argc,char**argv) {
                 & 0o7777,
             0o600
         );
+        let shutdown = Instant::now();
         worker.terminate().unwrap();
+        assert!(shutdown.elapsed() >= Duration::from_secs(2));
+        assert!(shutdown.elapsed() < Duration::from_secs(3));
         worker.terminate().unwrap();
         assert!(!runtime.join("vold/llm.sock").exists());
         drop(worker);

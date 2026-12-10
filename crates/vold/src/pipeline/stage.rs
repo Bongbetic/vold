@@ -4,7 +4,7 @@ use crate::{
         Cleanup, CleanupPipeline, CommandFailure, CommandRequest, Entry, LlmAvailability, Profile,
     },
     pipeline::FinalDestination,
-    supervision::{AsrOutcome, AsrSession, Deadline, ManagedAsr},
+    supervision::{AsrControl, AsrOutcome, AsrSession, Deadline, ManagedAsr},
 };
 use std::{
     io,
@@ -31,6 +31,9 @@ pub struct StageCancellation {
     gate: Mutex<bool>,
 }
 impl StageCancellation {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
     pub fn cancel(&self) -> io::Result<CancellationResult> {
         let guard = self
             .gate
@@ -60,6 +63,8 @@ pub enum StageOutcome {
 /// Worker owner used by the stage. Production keeps the managed launch tree;
 /// a session can be supplied by controlled local child fixtures.
 pub trait StageAsr {
+    fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl>;
+    fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl>;
     fn transcribe(
         &mut self,
         lease: PcmLease,
@@ -69,6 +74,12 @@ pub trait StageAsr {
     fn terminate(&mut self) -> io::Result<()>;
 }
 impl StageAsr for AsrSession {
+    fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
+        AsrSession::warmup(self, deadline, utterance_id)
+    }
+    fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
+        AsrSession::unload(self, deadline)
+    }
     fn transcribe(
         &mut self,
         lease: PcmLease,
@@ -82,6 +93,16 @@ impl StageAsr for AsrSession {
     }
 }
 impl StageAsr for ManagedAsr {
+    fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
+        self.session()
+            .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
+            .warmup(deadline, utterance_id)
+    }
+    fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
+        self.session()
+            .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
+            .unload(deadline)
+    }
     fn transcribe(
         &mut self,
         lease: PcmLease,
@@ -124,6 +145,12 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn destination(&self) -> &D {
         &self.destination
     }
+    pub fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
+        self.asr.warmup(deadline, utterance_id)
+    }
+    pub fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
+        self.asr.unload(deadline)
+    }
     pub fn terminate(&mut self) -> io::Result<()> {
         self.asr.terminate()
     }
@@ -139,6 +166,15 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         availability: LlmAvailability,
         deadline: Deadline,
         cancel: &StageCancellation,
+    ) -> io::Result<StageOutcome> {
+        self.dictate_with(lease, deadline, cancel, || availability)
+    }
+    pub fn dictate_with(
+        &mut self,
+        lease: PcmLease,
+        deadline: Deadline,
+        cancel: &StageCancellation,
+        availability: impl FnOnce() -> LlmAvailability,
     ) -> io::Result<StageOutcome> {
         let duration = lease.post_vad_duration();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled)?;
@@ -157,7 +193,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             self.profile,
             self.entries.clone(),
             &self.llm_socket,
-            availability,
+            availability(),
             duration,
         );
         let handle = cleanup.cancellation_handle();
@@ -212,6 +248,16 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         deadline: Deadline,
         cancel: &StageCancellation,
     ) -> io::Result<StageOutcome> {
+        self.command_with(lease, source, deadline, cancel, || availability)
+    }
+    pub fn command_with(
+        &mut self,
+        lease: PcmLease,
+        source: Option<&str>,
+        deadline: Deadline,
+        cancel: &StageCancellation,
+        availability: impl FnOnce() -> LlmAvailability,
+    ) -> io::Result<StageOutcome> {
         let duration = lease.post_vad_duration();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled)?;
         let (id, instruction) = match result {
@@ -229,7 +275,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             self.profile,
             self.entries.clone(),
             &self.llm_socket,
-            availability,
+            availability(),
             duration,
         );
         let handle = cleanup.cancellation_handle();
