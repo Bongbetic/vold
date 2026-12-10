@@ -69,3 +69,26 @@ The recovered six-clip diagnostic observed 1,594,425,344 bytes (1,594.4 MB) at t
 | `libnvrtc-builtins.so.12.8` | 12.8.93 | `eccaa824230ee7858a94a3055cb01f1cb634df05d313880d0bdcf195161fcb4e` |
 | `libnvrtc.alt.so.12` | 12.8.93 | `d8260dbfdba5820d0e710dd00f4370285d5ebe18c7d98ba2a6737deedf48d3eb` |
 | `libnvrtc.so.12` | 12.8.93 | `43731e24cd89e3749826304f304e8aa11fbecf1188715271b1f5018d6212b5e6` |
+
+## Native placement guard evidence
+
+Using the exact native ORT 1.22.0 C API 22 build with optimizations disabled, all three sessions initialized and reported the same partition observed in the diagnostic binding. Predictor and joiner were all CUDA, respectively 20 and 15 nodes. Encoder had 706 CPU and 2,177 CUDA nodes. Every CPU node identity matched the pinned original graph and its ordered observed tensor types were exclusively `int64` and `bool`. Static ancestry traversal of the CPU inputs reached only shape extraction, fixed constants or valid lengths, and rejected learned initializers and data-derived signal ancestors. This validates the scope of the owner's bookkeeping exception. The complete sorted native provider/op/name partition digest is `b83af563169b722988c3cd7fdcb3ca6f54b34dae36ab1aff33a11e2f9580042c`; the reviewed CPU port/provenance evidence digest is `3cee896e769b0fceef0f2fd4ae158f6d4f7613de33bb7d74fb10a3ae3d47b768`. The native probe established the partition during session creation. Rust worker execution and placement-policy enforcement remain subject to its own tests.
+
+The existing native Silero silence and synthetic speech tests passed using this same GPU-capable ORT core, with `CUDA_VISIBLE_DEVICES` empty and explicit CPU VAD session. This permits a single pinned native ORT core across the two isolated processes.
+
+## CPU cleanup runtime relocation
+
+The existing local `llama-server` build used source commit `e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d`, CPU AVX2 without accelerator offload. Its eight executable/library files initially embedded a build-directory RUNPATH. A private copy of every file was relocated with `patchelf 0.19.1 --set-rpath '$ORIGIN'`, resolving all private dependencies within the copied directory and system libraries from Void. The two existing optional real-Qwen tests both passed against the relocated worker on a mode 0600 UDS in a 0700 directory, in a network namespace with zero received/transmitted packets. The weights were unchanged. [llama.cpp source](https://github.com/ggml-org/llama.cpp/tree/e2d2c0d6aa9b996d5d3a3c1d5e24c8c19728bb3d)
+
+| Relocated file | SHA-256 |
+|---|---|
+| `libggml-base.so.0` | `3b20fdd1c70762744bbdaad5c3b1bc2023d423846c22e5e86a27a61efdf96089` |
+| `libggml-cpu.so.0` | `754175822950c1667fd48278d8428eb5feccc842a1eb47930ed8d0d3ae276378` |
+| `libggml.so.0` | `0ee9ead6ad2c29a8f05e3bf22c2e0f33d20ed62fbc267b33136258ecad255b1b` |
+| `libllama-common.so.0` | `8ab2f9f7ae7515712f092eeaf6f511768a178d56c8e5854646a713fd1a1c745e` |
+| `libllama-server-impl.so` | `65d828e673711bab83b10bcfd14006a276aec164c3ac78c39bd22701b0b5108e` |
+| `libllama.so.0` | `fc7961ce7be9ebd192f57149e63768a4063e2bafa27e718653c9e6450b01e67c` |
+| `libmtmd.so.0` | `5df76c0f2177d05d03306d8315fd1bfda05f0d383e74de6557594ce0656c611c` |
+| `llama-server` | `e307a96ff4d51728b0073424827a720c9c4955e48a3abac727051b850b4bd3ea` |
+
+The 35-entry candidate model/runtime inventory and local installation source were staged under `.bong/handoffs/parakeet-qualification/`, independently of production user paths. Candidate manifest digest `0da1b4860db4a56641ff333a43121d385756429d5b059d1a4917c7b9e9f6087b`. Installation into the trusted generation, exact production profile and reference acceptance are pending.
