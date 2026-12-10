@@ -1,8 +1,7 @@
-//! Bounded mono sample accounting. Wiring and VAD are separate integration work.
+//! Bounded mono sample storage. Deadlines are handled by the monotonic session clock.
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PushResult {
-    pub warning: bool,
     pub full: bool,
 }
 
@@ -16,8 +15,6 @@ pub struct CaptureBuffer {
     samples: Vec<i16>,
     sample_rate: usize,
     limit: usize,
-    warning_at: usize,
-    warned: bool,
 }
 
 impl CaptureBuffer {
@@ -26,13 +23,10 @@ impl CaptureBuffer {
             return None;
         }
         let limit = sample_rate.checked_mul(max_seconds)?;
-        let warning_at = sample_rate.checked_mul(max_seconds.saturating_sub(15).max(1))?;
         Some(Self {
             samples: Vec::new(),
             sample_rate,
             limit,
-            warning_at,
-            warned: false,
         })
     }
 
@@ -40,10 +34,7 @@ impl CaptureBuffer {
         let remaining = self.limit - self.samples.len();
         self.samples
             .extend_from_slice(&samples[..samples.len().min(remaining)]);
-        let warning = !self.warned && self.samples.len() >= self.warning_at;
-        self.warned |= warning;
         PushResult {
-            warning,
             full: self.samples.len() == self.limit,
         }
     }

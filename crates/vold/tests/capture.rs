@@ -1,41 +1,13 @@
-// This tests the isolated capture core. Production wiring requires a module-root change.
-#[path = "../src/capture/accounting.rs"]
-mod accounting;
-
-use accounting::{CaptureBuffer, PushResult, Submission};
+use vold::capture::accounting::{CaptureBuffer, PushResult, Submission};
 
 #[test]
-fn limits_audio_and_warns_once_at_the_elapsed_threshold() {
+fn limits_audio_to_the_configured_sample_cap() {
     let mut capture = CaptureBuffer::new(10, 20).unwrap();
-    assert_eq!(
-        capture.push(&[1; 49]),
-        PushResult {
-            warning: false,
-            full: false
-        }
-    );
-    assert_eq!(
-        capture.push(&[2]),
-        PushResult {
-            warning: true,
-            full: false
-        }
-    );
-    assert_eq!(
-        capture.push(&[3; 200]),
-        PushResult {
-            warning: false,
-            full: true
-        }
-    );
+    assert_eq!(capture.push(&[1; 49]), PushResult { full: false });
+    assert_eq!(capture.push(&[2]), PushResult { full: false });
+    assert_eq!(capture.push(&[3; 200]), PushResult { full: true });
     assert_eq!(capture.samples().len(), 200);
-    assert_eq!(
-        capture.push(&[4]),
-        PushResult {
-            warning: false,
-            full: true
-        }
-    );
+    assert_eq!(capture.push(&[4]), PushResult { full: true });
 }
 
 #[test]
@@ -47,10 +19,132 @@ fn post_vad_threshold_uses_speech_samples_not_recording_length() {
 }
 
 #[test]
-fn short_limits_warn_at_one_second_and_invalid_limits_fail() {
+fn invalid_limits_fail() {
     assert!(CaptureBuffer::new(0, 1).is_none());
     assert!(CaptureBuffer::new(10, 0).is_none());
-    let mut capture = CaptureBuffer::new(10, 2).unwrap();
-    assert!(!capture.push(&[0; 9]).warning);
-    assert!(capture.push(&[0]).warning);
+}
+
+#[test]
+fn device_deadline_disconnect_and_recovery() {
+    use std::time::{Duration, Instant};
+    use vold::capture::{CaptureEvent, CaptureSession, DeviceEvent};
+    let start = Instant::now();
+    let mut session = CaptureSession::new(Duration::from_secs(20));
+    assert_eq!(
+        session.begin(start, false),
+        Err(CaptureEvent::MicUnavailable)
+    );
+    session.begin(start, true).unwrap();
+    assert_eq!(
+        session.tick(start + Duration::from_millis(500)),
+        Some(CaptureEvent::MicUnavailable)
+    );
+    session.begin(start, true).unwrap();
+    assert_eq!(
+        session.device(DeviceEvent::Started, start + Duration::from_millis(499)),
+        None
+    );
+    assert_eq!(
+        session.device(
+            DeviceEvent::Disconnected,
+            start + Duration::from_millis(500)
+        ),
+        Some(CaptureEvent::DeviceDisconnected)
+    );
+    session.begin(start, true).unwrap();
+    assert_eq!(session.device(DeviceEvent::Started, start), None);
+    assert_eq!(
+        session.tick(start + Duration::from_secs(5)),
+        Some(CaptureEvent::Warning)
+    );
+    assert_eq!(session.tick(start + Duration::from_secs(6)), None);
+    assert_eq!(
+        session.tick(start + Duration::from_secs(20)),
+        Some(CaptureEvent::AutoSubmit)
+    );
+}
+
+#[test]
+fn owned_pcm_is_private_and_cleans_up_without_touching_other_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use vold::capture::PcmStore;
+    let root = std::env::temp_dir().join(format!("vold-pcm-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    let other = store.directory().join("notes.txt");
+    std::fs::write(&other, b"keep").unwrap();
+    let lease = store
+        .create(42, &[1, 2, 3], Duration::from_millis(150))
+        .unwrap();
+    let path = lease.worker_path().to_owned();
+    assert_eq!(
+        std::fs::metadata(store.directory())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(lease);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sweep_scrubs_owned_files_and_refuses_symlinks() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use vold::capture::PcmStore;
+    let root = std::env::temp_dir().join(format!("vold-sweep-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    let owned = store.directory().join("9.pcm");
+    let mut opts = std::fs::OpenOptions::new();
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&owned)
+        .unwrap()
+        .write_all(b"audio")
+        .unwrap();
+    let unrelated = root.join("outside");
+    std::fs::write(&unrelated, b"preserve").unwrap();
+    symlink(&unrelated, store.directory().join("10.pcm")).unwrap();
+    assert!(store.sweep().is_err());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"preserve");
+    std::fs::remove_file(store.directory().join("10.pcm")).unwrap();
+    store.sweep().unwrap();
+    assert!(!owned.exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"preserve");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lease_cleanup_refuses_replaced_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use vold::capture::PcmStore;
+    let root = std::env::temp_dir().join(format!("vold-replace-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&root).unwrap();
+    let lease = store.create(8, &[4], Duration::from_secs(1)).unwrap();
+    let path = lease.worker_path().to_owned();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"other").unwrap();
+    assert!(lease.cleanup().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    std::fs::remove_dir_all(root).unwrap();
 }
