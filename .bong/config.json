@@ -1,0 +1,65 @@
+{
+  "remote": {
+    "platform": "github",
+    "cli": "gh",
+    "repo": "Bongbetic/vold",
+    "url": "https://github.com/Bongbetic/vold.git",
+    "branch": "main"
+  },
+  "context7": {
+    "enabled": true,
+    "cmd": "npx ctx7@latest"
+  },
+  "runtime": {
+    "mode": "herdr",
+    "max_parallel_workers": 3,
+    "worker_timeout_ms": 1800000,
+    "check_timeout_s": 1800
+  },
+  "roles": {
+    "orchestrator": {
+      "agent": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "extra_args": []
+    },
+    "worker": {
+      "agent": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "extra_args": []
+    },
+    "reviewer": {
+      "agent": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low",
+      "extra_args": []
+    },
+    "researcher": {
+      "agent": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "extra_args": []
+    },
+    "advisor": {
+      "enabled": true,
+      "agent": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "trigger_after_failures": 3,
+      "max_post_advisor_retries": 2,
+      "extra_args": []
+    }
+  },
+  "checks": {
+    "format": "cargo fmt --all -- --check",
+    "lint": "cargo clippy --workspace --all-targets",
+    "typecheck": "none",
+    "test": "cargo test --workspace",
+    "build": "cargo build --workspace",
+    "e2e": "none"
+  },
+  "review": {
+    "deep_paths": []
+  }
+}

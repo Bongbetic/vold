@@ -1,0 +1,7 @@
+.bong/state.json
+.bong/state.lock
+.bong/handoffs/
+.bong/worktrees/
+.bong/prototypes/
+__pycache__/
+*.pyc
