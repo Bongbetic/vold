@@ -63,6 +63,61 @@ use vold::cleanup::validation::{validate_completion, CompletionError};
 use vold::cleanup::{Cleanup, Entry, Profile, RuleCleaner};
 
 #[test]
+fn pipeline_unavailable_uses_whole_transcript_without_socket_requests_at_34c() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    let transcript = vec!["word"; 450].join(" ");
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Unavailable,
+        Duration::from_secs(70),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            &transcript,
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), transcript);
+    assert_eq!(result.total_chunks(), 1);
+    assert_eq!(result.fallback_chunks(), 1);
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::LlmUnavailable)
+    );
+    assert!(fixture.listener.accept().is_err());
+}
+
+#[test]
+fn pipeline_disabled_does_not_count_as_fallback_or_connect() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    fixture.listener.set_nonblocking(true).unwrap();
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Disabled,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "um, safe text",
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "safe text");
+    assert_eq!(result.fallback_chunks(), 0);
+    assert!(fixture.listener.accept().is_err());
+}
+
+#[test]
 fn prepared_snippets_validate_before_expansion_and_fallback() {
     use vold::cleanup::PreparedText;
     let entries = vec![Entry::snippet("insert bug", "“Bug”\nSteps:")];
@@ -694,4 +749,55 @@ fn real_qwen_rendered_prompt_count_matches_fixture() {
         )
         .unwrap();
     assert_eq!(plan.full_tokens, 18);
+}
+
+#[test]
+fn pipeline_discards_length_completion_at_43a() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/v1/chat/completions",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            let body = match expected {
+                "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                "/apply-template" => r#"{"prompt":"rendered"}"#,
+                _ => {
+                    r#"{"choices":[{"message":{"content":"DO NOT DELIVER"},"finish_reason":"length"}]}"#
+                }
+            };
+            respond(&mut stream, body);
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "um, safe text",
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "safe text");
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::Truncated)
+    );
+    assert_eq!(result.fallback_chunks(), 1);
+    server.join().unwrap();
 }

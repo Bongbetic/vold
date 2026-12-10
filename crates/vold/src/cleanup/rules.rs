@@ -176,6 +176,7 @@ fn core(word: &str) -> &str {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreparationError {
     ReservedSentinel,
+    ChunkingRequired,
 }
 
 /// The sentinel-bearing text is suitable for Stage 2. Expansion is always checked.

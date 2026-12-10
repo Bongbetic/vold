@@ -139,6 +139,8 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    mod engine;
+    pub use engine::{CleanupPipeline, LlmAvailability};
     mod budget;
     pub use budget::{BudgetEntry, BudgetError, BudgetMode, BudgetPlan, BudgetPlanner};
     mod transport;
