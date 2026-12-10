@@ -233,7 +233,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             self.llama = None;
             self.llama_recovery.record_crash(Instant::now());
         }
-        if self.asr_warm
+        if self.asr_retry.is_none()
+            && !self.asr_breaker.is_open()
             && self
                 .stage
                 .as_mut()
@@ -333,11 +334,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     }
     fn settle_warmup_fault(&mut self) -> io::Result<()> {
         if let (Some(id), Some(fault)) = (self.active, self.asr_fault) {
-            self.capture
-                .as_mut()
-                .expect("capture owner")
-                .cancel(id)
-                .map_err(|_| io::Error::other("capture cancel failed"))?;
+            // CaptureController revokes its active state before asking the
+            // source to stop; a source error must not suppress the terminal.
+            let _ = self.capture.as_mut().expect("capture owner").cancel(id);
             self.active = None;
             self.asr_fault = None;
             self.clear_notice(id);

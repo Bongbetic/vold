@@ -117,7 +117,9 @@ pub(super) fn connect_socket(path: &Path, deadline: Instant) -> io::Result<UnixS
 
 fn grace_end(deadline: Instant, noticed: Instant, timed_out: bool) -> Instant {
     if timed_out {
-        deadline + CANCEL_GRACE
+        // Reserve the final 50 ms of the 500 ms allowance for kill, reap,
+        // PCM destruction and terminal reporting. A later ACK may lose to kill.
+        deadline + CANCEL_GRACE - Duration::from_millis(50)
     } else {
         noticed + CANCEL_GRACE
     }
@@ -335,7 +337,7 @@ impl AsrSession {
             let now = Instant::now();
             if now >= deadline.0 {
                 if let Some(id) = warmup_id {
-                    let end = deadline.0 + CANCEL_GRACE;
+                    let end = grace_end(deadline.0, now, true);
                     if now < end {
                         let _ = self.send(&AsrRequest::Cancel { utterance_id: id }, end);
                         while Instant::now() < end {
@@ -707,7 +709,7 @@ mod tests {
         let recognized = deadline + Duration::from_millis(180);
         assert_eq!(
             grace_end(deadline, recognized, true),
-            deadline + CANCEL_GRACE
+            deadline + Duration::from_millis(450)
         );
         assert_eq!(
             grace_end(deadline, recognized, false),
