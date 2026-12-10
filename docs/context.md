@@ -6,13 +6,13 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
 - Active tickets: #4 and #7–#21 open. #2, #3, #5 and #6 closed after checks and independent review.
-- Current milestone / goal: M1, core offline pipeline. Workspace, contracts, capture, cleanup and the verified 35-file model/runtime installer landed on `bong/spec-1`. #4 is correcting Rust CUDA initialization and integrating the trusted generation. The post-reboot RTX 2050 diagnostic sampled a maximum of 1698 MiB while decoding the 120-second fixture. Exact peak and native Rust qualification remain open. Pipeline integration #7 follows #4.
+- Current milestone / goal: M1, core offline pipeline. Workspace, contracts, capture, cleanup and the verified 35-file model/runtime installer landed on `bong/spec-1`. #4’s real CUDA worker passed the trusted-generation smoke on the RTX 2050: 0.53% word error on six public clips, 1796 MiB sampled device peak and 1742 MiB sampled worker peak. The #4 gate and independent verdict are pending. Integrated pipeline #7 follows #4; exact high-water and M1 acceptance remain open.
 
 ## Architecture Snapshot
 
 - Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
 - Planned architecture: Rust daemon and CLI, local ASR/LLM workers, DMS/Quickshell overlay. See SRS §§2–4, 6 and 8.
-- Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. CUDA ASR and production runtime pins await qualification.
+- Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. The pinned CUDA ASR worker, graph assignment guard and private runtime passed worker-level qualification; see [Parakeet qualification](research/2026-12-10-parakeet-v2-qualification.md).
 - After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. Accounting is disabled. Exact peak qualification remains open.
 
 ## Decision Log (ADRs)
