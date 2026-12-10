@@ -268,6 +268,24 @@ pub struct CudaGraphs {
     _generation: VerifiedGeneration,
 }
 impl CudaGraphs {
+    pub(crate) fn open_production(
+        runtime: &crate::native::NativeRuntime,
+        view: &Path,
+    ) -> Result<Self, ProviderError> {
+        let generation = runtime
+            .generation
+            .as_ref()
+            .ok_or(ProviderError::CudaInitFailed)?;
+        let paths = VerifiedGeneration {
+            core: view.join("libonnxruntime.so.1.22.0"),
+            encoder: generation.path("encoder.fp16.onnx")?,
+            decoder: generation.path("decoder.fp16.onnx")?,
+            joiner: generation.path("joiner.fp16.onnx")?,
+        };
+        let graphs = Self::open(paths)?;
+        runtime.verify()?;
+        Ok(graphs)
+    }
     /// Only trusted provisioning can supply the opaque generation; no public
     /// constructor exists yet. Global ORT initialization must be exclusive.
     pub fn open(generation: VerifiedGeneration) -> Result<Self, ProviderError> {
@@ -452,6 +470,20 @@ fn get_array<const N: usize>(
     }
     data.try_into()
         .map_err(|_| DecoderError::InvalidGraphOutput)
+}
+impl crate::pipeline::FeatureEngine for CudaGraphs {
+    fn warmup(&mut self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn decode(
+        &mut self,
+        data: &[f32],
+        frames: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<i32>, DecoderError> {
+        self.decode_features(data, frames, cancel)
+    }
 }
 impl Graph for CudaGraphs {
     fn predict(

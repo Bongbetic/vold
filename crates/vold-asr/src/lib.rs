@@ -2,8 +2,10 @@
 pub mod cuda;
 pub mod frontend;
 pub mod generation;
+mod native;
 pub mod pipeline;
 pub mod placement;
+pub mod production;
 pub mod tdt;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr};

@@ -363,3 +363,162 @@ fn controls_queued_during_inference_are_acknowledged_in_order() {
     lease.cleanup().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The trusted test parent launches the actual worker using the #7 exec contract.
+/// The caller supplies an already provisioned pinned home and a public PCM WAV.
+#[test]
+#[ignore = "requires an isolated GPU qualification environment and pinned production generation"]
+fn production_worker_qualification() {
+    use std::os::unix::fs::PermissionsExt;
+    let home =
+        std::path::PathBuf::from(std::env::var_os("VOLD_PROD_HOME").expect("VOLD_PROD_HOME"));
+    let wav = std::fs::read(std::env::var_os("VOLD_PROD_WAV").expect("VOLD_PROD_WAV"))
+        .expect("fixture unavailable");
+    use sha2::{Digest, Sha256};
+    assert!(
+        format!("{:x}", Sha256::digest(&wav))
+            == "7c28d5a3bea3240509f8e5f4510d53e04fa30589eb5852b099fdbf4b98e4f567",
+        "fixture digest mismatch"
+    );
+    assert!(
+        wav.len() >= 44 && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE",
+        "invalid fixture"
+    );
+    let mut offset = 12usize;
+    let mut audio = None;
+    let mut format_ok = false;
+    while offset + 8 <= wav.len() {
+        let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start = offset + 8;
+        let end = start.checked_add(size).expect("fixture size");
+        assert!(end <= wav.len(), "fixture size");
+        if &wav[offset..offset + 4] == b"fmt " && size >= 16 {
+            let f = &wav[start..end];
+            format_ok = u16::from_le_bytes([f[0], f[1]]) == 1
+                && u16::from_le_bytes([f[2], f[3]]) == 1
+                && u32::from_le_bytes(f[4..8].try_into().unwrap()) == 16000
+                && u16::from_le_bytes([f[14], f[15]]) == 16;
+        }
+        if &wav[offset..offset + 4] == b"data" {
+            audio = Some(&wav[start..end]);
+        }
+        offset = end + size % 2;
+    }
+    let pcm = audio.expect("missing fixture PCM");
+    assert!(format_ok && pcm.len() % 2 == 0, "fixture format");
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| i16::from_le_bytes(*v))
+        .collect();
+    let root = std::env::temp_dir().join(format!(
+        "vold-production-qualification-{}",
+        std::process::id()
+    ));
+    assert!(!root.exists(), "fixture runtime already exists");
+    for p in [
+        root.clone(),
+        root.join("vold"),
+        root.join("vold/tmp"),
+        root.join("vold/worker"),
+        root.join("vold/worker/loader"),
+        root.join("vold/worker/loader/lib"),
+        root.join("vold/worker/cwd"),
+    ] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = vold::capture::PcmStore::open(&root).unwrap();
+    let mut lease = store
+        .create(42, &samples, Duration::from_secs(120))
+        .unwrap();
+    let launch = root.join("vold/worker");
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = ChildGuard(
+        std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("VOLD_ASR_LAUNCH_DIR", &launch)
+            .env("LD_LIBRARY_PATH", launch.join("loader/lib"))
+            .current_dir(launch.join("cwd"))
+            .spawn()
+            .unwrap(),
+    );
+    let socket = root.join("vold/asr.sock");
+    let mut stream = None;
+    for _ in 0..400 {
+        if let Ok(s) = UnixStream::connect(&socket) {
+            stream = Some(s);
+            break;
+        }
+        if child.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stream = stream.expect("worker did not start");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(300)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    writeln!(stream, "{{\"op\":\"warmup\"}}").unwrap();
+    reader.read_line(&mut line).unwrap();
+    assert!(
+        line == "{\"op\":\"warmup\",\"status\":\"ready\"}\n",
+        "warmup failed"
+    );
+    line.clear();
+    writeln!(
+        stream,
+        "{{\"op\":\"transcribe\",\"utterance_id\":42,\"pcm_path\":\"{}\"}}",
+        root.join("vold/tmp/42.pcm").display()
+    )
+    .unwrap();
+    reader.read_line(&mut line).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        response["status"] == "ok" && response["utterance_id"] == 42,
+        "transcription failed"
+    );
+    let normalized = response["text"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() || c == '\'' {
+                c.to_ascii_uppercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        normalized == "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+        "public fixture transcription mismatch"
+    );
+    for (request, expected) in [
+        ("unload", "{\"op\":\"unload\",\"status\":\"ok\"}\n"),
+        ("warmup", "{\"op\":\"warmup\",\"status\":\"ready\"}\n"),
+    ] {
+        line.clear();
+        writeln!(stream, "{{\"op\":\"{request}\"}}").unwrap();
+        reader.read_line(&mut line).unwrap();
+        assert!(line == expected, "lifecycle failed");
+    }
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    lease.cleanup().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

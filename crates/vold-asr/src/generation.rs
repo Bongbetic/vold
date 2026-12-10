@@ -8,7 +8,7 @@ use std::{
 };
 use vold::models::{ModelStore, VerifiedGeneration};
 
-const NATIVE_LIBRARIES: &[&str] = &[
+pub(crate) const NATIVE_LIBRARIES: &[&str] = &[
     "libonnxruntime.so.1.22.0",
     "libonnxruntime_providers_shared.so",
     "libonnxruntime_providers_cuda.so",
@@ -137,6 +137,21 @@ filename = "tokens.txt"
 runtime_version = "1"
 sha256 = "cb8379ac2098aa165029e3938a51da0bcecfc008fd6795f401178647f96c5b34"
 "#;
+    #[test]
+    fn production_rejects_incorrect_manifest() {
+        let root =
+            std::env::temp_dir().join(format!("vold-asr-wrong-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for path in [&root, &root.join(".config"), &root.join(".config/vold")] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manifest = root.join(".config/vold/models.toml");
+        std::fs::write(&manifest, FIXTURE).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(ProductionGeneration::production(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn loader_view_uses_held_descriptors_and_preflights_inventory() {
         let root = std::env::temp_dir().join(format!("vold-asr-view-{}", std::process::id()));
