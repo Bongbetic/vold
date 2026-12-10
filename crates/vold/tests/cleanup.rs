@@ -61,6 +61,104 @@ fn protected_words_and_literal_before_non_snippet_remain_intact() {
 }
 use vold::cleanup::validation::{validate_completion, CompletionError};
 use vold::cleanup::{Cleanup, Entry, Profile, RuleCleaner};
+
+#[test]
+fn prepared_snippets_validate_before_expansion_and_fallback() {
+    use vold::cleanup::PreparedText;
+    let entries = vec![Entry::snippet("insert bug", "“Bug”\nSteps:")];
+    let prepared = PreparedText::new("um, insert bug", Profile::Prompt, &entries).unwrap();
+    assert_eq!(prepared.input(), "um, __VOLD_SNIPPET_0__");
+    assert_eq!(
+        prepared.finish("OK __VOLD_SNIPPET_0__", "stop").unwrap(),
+        "OK “Bug” Steps:"
+    );
+    for bad in [
+        "OK",
+        "OK __VOLD_SNIPPET_1__",
+        "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_0__",
+        "__VOLD_SNIPPET_x__",
+    ] {
+        assert_eq!(prepared.finish(bad, "stop"), Err(CompletionError::Sentinel));
+    }
+    assert_eq!(
+        prepared.finish("partial __VOLD_SNIPPET_0__", "length"),
+        Err(CompletionError::Truncated)
+    );
+    assert_eq!(prepared.fallback().unwrap(), "“Bug” Steps:");
+}
+
+#[test]
+fn rules_keep_punctuation_and_match_decomposed_accents_by_original_spans() {
+    let mut cleaner = RuleCleaner::new(Profile::Prompt, vec![Entry::replacement("café", "coffee")]);
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        cleaner
+            .clean_dictation(1, "start um. next uh, done", deadline())
+            .unwrap()
+            .text(),
+        "start. next done"
+    );
+    assert_eq!(
+        cleaner
+            .clean_dictation(1, "(cafe\u{301})!", deadline())
+            .unwrap()
+            .text(),
+        "(coffee)!"
+    );
+    assert_eq!(
+        cleaner
+            .clean_dictation(1, "the the. next", deadline())
+            .unwrap()
+            .text(),
+        "the. next"
+    );
+}
+
+#[test]
+fn document_newline_phrases_at_edges_and_adjacent() {
+    let mut cleaner = RuleCleaner::new(Profile::Document, vec![]);
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        cleaner
+            .clean_dictation(1, "new line café new paragraph", deadline())
+            .unwrap()
+            .text(),
+        "\ncafé\n\n "
+    );
+    assert_eq!(
+        cleaner
+            .clean_dictation(1, "a new line new line b", deadline())
+            .unwrap()
+            .text(),
+        "a\n\nb "
+    );
+}
+
+#[test]
+fn preparation_rejects_reserved_sentinels_and_protects_contractions() {
+    use vold::cleanup::{PreparationError, PreparedText};
+    assert!(matches!(
+        PreparedText::new("__VOLD_SNIPPET_0__", Profile::Code, &[]),
+        Err(PreparationError::ReservedSentinel)
+    ));
+    let entries = vec![
+        Entry::replacement("can't", "can"),
+        Entry::replacement("first", "second"),
+        Entry::replacement("--safe", "unsafe"),
+    ];
+    let mut cleaner = RuleCleaner::new(Profile::Code, entries);
+    assert_eq!(
+        cleaner
+            .clean_dictation(
+                1,
+                "can't first --safe",
+                Deadline(Instant::now() + Duration::from_secs(1))
+            )
+            .unwrap()
+            .text(),
+        "can't first --safe"
+    );
+}
 use vold::supervision::Deadline;
 
 #[test]
