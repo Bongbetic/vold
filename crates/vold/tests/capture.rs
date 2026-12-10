@@ -980,3 +980,91 @@ fn automatic_cap_retires_a_stalled_helper_without_another_trigger() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn complete_helper_audio_requires_timely_successful_exit_before_a_lease() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{
+        pipewire_input::PipeWireSource, CaptureController, CaptureError, PcmStore, SourceError,
+        SpeechDetector,
+    };
+
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("vold-terminal-proof-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for (index, delay, exit, passes) in
+        [(0, "0", 0, true), (1, "1.6", 0, false), (2, "0", 7, false)]
+    {
+        let scratch = root.join(index.to_string());
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let helper = scratch.join("helper");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import pathlib, sys, time
+out = sys.stdout.buffer
+out.write(bytes([1]) + int(sys.argv[2]).to_bytes(8, 'little'))
+out.flush()
+time.sleep({delay})
+audio = bytes([1, 0]) * 2400
+out.write(bytes([3]) + len(audio).to_bytes(8, 'little') + audio)
+out.flush()
+pathlib.Path(__file__).with_name('sent').touch()
+sys.exit({exit})
+"#
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = PcmStore::open(&scratch).unwrap();
+        store.sweep().unwrap();
+        let mut controller =
+            CaptureController::new(PipeWireSource::with_helper(1, helper), Vad, store);
+        let start = Instant::now();
+        controller.start(1).unwrap();
+        if index == 1 {
+            // Deliberately leave valid audio and successful exit pending at the late poll.
+            while !scratch.join("sent").exists() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(start.elapsed() > Duration::from_millis(1500));
+        }
+        let outcome = loop {
+            if let Some(outcome) = controller.poll() {
+                break outcome;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if passes {
+            let mut lease = outcome.unwrap();
+            assert_eq!(lease.post_vad_duration(), Duration::from_millis(150));
+            lease.cleanup().unwrap();
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(CaptureError::Source(SourceError::Disconnected))
+                ),
+                "case {index}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(scratch.join("vold/tmp")).unwrap().count(),
+            0
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
