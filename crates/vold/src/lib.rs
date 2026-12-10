@@ -119,6 +119,9 @@ pub mod supervision {
     }
 }
 pub mod models {
+    mod manifest;
+    mod validation;
+    pub use manifest::{Manifest, ModelError, ModelStatus, ModelStore};
     use std::path::{Path, PathBuf};
     pub struct ModelArtifact {
         pub name: String,

@@ -14,7 +14,8 @@ pub fn validate_artifacts(artifacts: &[ModelArtifact]) -> Result<(), &'static st
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
     for artifact in artifacts {
-        if artifact.name.trim().is_empty()
+        if artifact.path.as_os_str().as_encoded_bytes().contains(&0)
+            || artifact.name.trim().is_empty()
             || artifact.revision.trim().is_empty()
             || artifact.runtime_version.trim().is_empty()
         {
