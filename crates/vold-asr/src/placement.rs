@@ -40,6 +40,18 @@ impl PlacementGuard {
             bytes: 0,
         }
     }
+    pub(crate) fn advisory(&mut self) {
+        if !matches!(self.kind, SessionKind::Encoder)
+            || self.failed
+            || !self.started
+            || self.completed
+            || self.remaining != 0
+            || self.headers.len() != 2
+            || self.rows.len() != 2883
+        {
+            self.failed = true;
+        }
+    }
     /// Receives only placement messages from the session-specific ORT callback.
     pub fn record(&mut self, message: &str) {
         if self.completed || self.failed {

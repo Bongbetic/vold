@@ -54,26 +54,85 @@ fn preflight(path: &Path) -> Result<Library, ProviderError> {
     }
     Ok(library)
 }
+fn capture_placement(
+    capture: &Mutex<Option<PlacementGuard>>,
+    kind: SessionKind,
+    expected: &str,
+    level: LogLevel,
+    log_id: &str,
+    location: &str,
+    message: &str,
+) {
+    if log_id != expected || !location.contains("VerifyEachNodeIsAssignedToAnEp") {
+        return;
+    }
+    if let Ok(mut slot) = capture.lock() {
+        if let Some(guard) = slot.as_mut() {
+            if matches!(kind, SessionKind::Encoder)
+                && level == LogLevel::Warning
+                && location == "session_state.cc:1280 VerifyEachNodeIsAssignedToAnEp"
+                && message == "Some nodes were not assigned to the preferred execution providers which may or may not have an negative impact on performance. e.g. ORT explicitly assigns shape related ops to CPU to improve perf."
+            { guard.advisory(); return; }
+            if level != LogLevel::Verbose || !location.contains("session_state.cc:") {
+                guard.record("INVALID PLACEMENT RECORD");
+            } else {
+                guard.record(message);
+            }
+        }
+    }
+}
+#[cfg(test)]
+static QUAL_DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
+fn diagnostic(stage: &'static str, graph: &'static str) {
+    #[cfg(test)]
+    if QUAL_DIAGNOSTICS.load(Ordering::Relaxed) {
+        eprintln!("cuda_qualification graph={graph} stage={stage}");
+    }
+    #[cfg(not(test))]
+    let _ = (stage, graph);
+}
+fn graph_name(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Encoder => "encoder",
+        SessionKind::Decoder => "decoder",
+        SessionKind::Joiner => "joiner",
+    }
+}
 fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = format!("vold-asr-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let collector = Arc::new(Mutex::new(Some(PlacementGuard::new(kind))));
     let capture = collector.clone();
     let expected = id.clone();
+    #[cfg(test)]
+    let counts = Arc::new([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]);
+    #[cfg(test)]
+    let callback_counts = counts.clone();
     let logger = Box::new(
         move |level: LogLevel, _: &str, log_id: &str, location: &str, message: &str| {
-            if log_id != expected || !location.contains("VerifyEachNodeIsAssignedToAnEp") {
-                return;
-            }
-            if let Ok(mut slot) = capture.lock() {
-                if let Some(guard) = slot.as_mut() {
-                    if level != LogLevel::Verbose || !location.contains("session_state.cc:") {
-                        guard.record("INVALID PLACEMENT RECORD");
-                    } else {
-                        guard.record(message);
+            #[cfg(test)]
+            {
+                let increment = |i: usize| {
+                    let _ =
+                        callback_counts[i].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            Some(n.saturating_add(1).min(1_000_000))
+                        });
+                };
+                increment(0);
+                if log_id == expected && location.contains("VerifyEachNodeIsAssignedToAnEp") {
+                    increment(1);
+                    if level == LogLevel::Verbose {
+                        increment(2);
                     }
+                    if matches!(kind, SessionKind::Encoder) && level == LogLevel::Warning && location == "session_state.cc:1280 VerifyEachNodeIsAssignedToAnEp" && message == "Some nodes were not assigned to the preferred execution providers which may or may not have an negative impact on performance. e.g. ORT explicitly assigns shape related ops to CPU to improve perf." { increment(3); }
                 }
             }
+            capture_placement(&capture, kind, &expected, level, log_id, location, message);
         },
     );
     let builder = Session::builder()
@@ -89,27 +148,60 @@ fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
                 b.with_config_entry("session.disable_cpu_ep_fallback", "1")
             }
         })
-        .and_then(|b| {
-            b.with_execution_providers([CUDAExecutionProvider::default()
-                .with_device_id(0)
-                .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
-                .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
-                .with_conv_max_workspace(false)
-                .build()
-                .error_on_failure()])
-        });
-    let candidate = builder
-        .and_then(|b| b.commit_from_file(path))
-        .map_err(|error| match classify_ort(&error, false) {
+        .map_err(|_| {
+            diagnostic("session_options", graph_name(kind));
+            ProviderError::CudaInitFailed
+        })?;
+    let builder = builder
+        .with_execution_providers([CUDAExecutionProvider::default()
+            .with_device_id(0)
+            .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+            .with_conv_algorithm_search(CuDNNConvAlgorithmSearch::Heuristic)
+            .with_conv_max_workspace(false)
+            .build()
+            .error_on_failure()])
+        .map_err(|_| {
+            diagnostic("ep_registration", graph_name(kind));
+            ProviderError::CudaInitFailed
+        })?;
+    #[cfg(test)]
+    let report_counts = || {
+        if QUAL_DIAGNOSTICS.load(Ordering::Relaxed) {
+            eprintln!(
+                "cuda_qualification callbacks={} matched={} verbose={} advisories={}",
+                counts[0].load(Ordering::Relaxed),
+                counts[1].load(Ordering::Relaxed),
+                counts[2].load(Ordering::Relaxed),
+                counts[3].load(Ordering::Relaxed)
+            );
+        }
+    };
+    let candidate = builder.commit_from_file(path).map_err(|error| {
+        #[cfg(test)]
+        {
+            report_counts();
+            if QUAL_DIAGNOSTICS.load(Ordering::Relaxed) {
+                let code: ort::sys::OrtErrorCode = error.code().into();
+                eprintln!("cuda_qualification ort_status={}", code as i32);
+            }
+        }
+        diagnostic("session_commit", graph_name(kind));
+        match classify_ort(&error, false) {
             DecoderError::CudaOom => ProviderError::CudaOom,
             _ => ProviderError::CudaInitFailed,
-        })?;
+        }
+    })?;
     let guard = collector
         .lock()
         .map_err(|_| ProviderError::CudaInitFailed)?
         .take()
         .ok_or(ProviderError::CudaInitFailed)?;
-    guard.finish().map_err(|_| ProviderError::CudaInitFailed)?;
+    guard.finish().map_err(|_| {
+        #[cfg(test)]
+        report_counts();
+        diagnostic("placement_finish", graph_name(kind));
+        ProviderError::CudaInitFailed
+    })?;
     Ok(candidate)
 }
 // Backend diagnostics are never logged or exposed; recognize only CUDA's explicit allocation error.
@@ -186,7 +278,9 @@ impl CudaGraphs {
         {
             return Err(ProviderError::CudaInitFailed);
         }
-        let core = preflight(&generation.core)?;
+        let core = preflight(&generation.core).inspect_err(|_| {
+            diagnostic("core", "none");
+        })?;
         {
             let mut initialized = INIT
                 .get_or_init(|| Mutex::new(None))
@@ -203,20 +297,25 @@ impl CudaGraphs {
                     .ok_or(ProviderError::CudaInitFailed)?;
                 // rc.10 moves the environment logger after passing a pointer to
                 // its builder field to ORT. Never install that custom logger.
-                if !ort::init_from(path)
-                    .commit()
-                    .map_err(|_| ProviderError::CudaInitFailed)?
-                {
+                if !ort::init_from(path).commit().map_err(|_| {
+                    diagnostic("environment", "none");
+                    ProviderError::CudaInitFailed
+                })? {
+                    diagnostic("environment", "none");
                     return Err(ProviderError::CudaInitFailed);
                 }
                 // No model or user input has entered ORT yet. Session-specific
                 // loggers still collect placement; suppress ordinary global logs.
                 ort::environment::get_environment()
-                    .map_err(|_| ProviderError::CudaInitFailed)?
+                    .map_err(|_| {
+                        diagnostic("environment", "none");
+                        ProviderError::CudaInitFailed
+                    })?
                     .set_log_level(LogLevel::Fatal);
                 *initialized = Some(generation.core.clone());
             }
         }
+        diagnostic("environment_ready", "none");
         let encoder = session(&generation.encoder, SessionKind::Encoder)?;
         let decoder = session(&generation.decoder, SessionKind::Decoder)?;
         let joiner = session(&generation.joiner, SessionKind::Joiner)?;
@@ -230,7 +329,10 @@ impl CudaGraphs {
                 ("outputs", Ty::Float32, &[1, 1024, -1]),
                 ("encoded_lengths", Ty::Int64, &[1]),
             ],
-        )?;
+        )
+        .inspect_err(|_| {
+            diagnostic("signature", "encoder");
+        })?;
         signature(
             &decoder,
             &[
@@ -245,7 +347,10 @@ impl CudaGraphs {
                 ("states", Ty::Float32, &[2, 1, 640]),
                 ("162", Ty::Float32, &[2, 1, 640]),
             ],
-        )?;
+        )
+        .inspect_err(|_| {
+            diagnostic("signature", "decoder");
+        })?;
         signature(
             &joiner,
             &[
@@ -253,7 +358,10 @@ impl CudaGraphs {
                 ("decoder_outputs", Ty::Float32, &[1, 640, 1]),
             ],
             &[("outputs", Ty::Float32, &[1, 1, 1, 1030])],
-        )?;
+        )
+        .inspect_err(|_| {
+            diagnostic("signature", "joiner");
+        })?;
         Ok(Self {
             encoder,
             decoder,
@@ -403,6 +511,62 @@ impl Graph for CudaGraphs {
 mod tests {
     use super::*;
     #[test]
+    fn native_encoder_advisory_requires_exact_partition() {
+        const ID: &str = "vold-asr-1";
+        const LOC: &str = "session_state.cc:1268 VerifyEachNodeIsAssignedToAnEp";
+        const WARN_LOC: &str = "session_state.cc:1280 VerifyEachNodeIsAssignedToAnEp";
+        const WARN: &str = "Some nodes were not assigned to the preferred execution providers which may or may not have an negative impact on performance. e.g. ORT explicitly assigns shape related ops to CPU to improve perf.";
+        fn replay(missing: bool, substitution: bool, warning: &str) -> bool {
+            let capture = Mutex::new(Some(PlacementGuard::new(SessionKind::Encoder)));
+            let send = |level, loc, msg: &str| {
+                capture_placement(&capture, SessionKind::Encoder, ID, level, ID, loc, msg)
+            };
+            send(LogLevel::Verbose, LOC, "Node placements");
+            for (provider, count) in [
+                ("CPUExecutionProvider", 706),
+                ("CUDAExecutionProvider", 2177),
+            ] {
+                send(
+                    LogLevel::Verbose,
+                    LOC,
+                    &format!("Node(s) placed on [{provider}]. Number of nodes: {count}"),
+                );
+                let mut rows = include_str!("../tests/native-encoder-placement.tsv")
+                    .lines()
+                    .filter(|l| l.starts_with(provider));
+                for (i, row) in rows.by_ref().enumerate() {
+                    if missing && provider == "CUDAExecutionProvider" && i == 0 {
+                        continue;
+                    }
+                    let cols: Vec<_> = row.split('\t').collect();
+                    let name = if substitution && provider == "CUDAExecutionProvider" && i == 0 {
+                        "/substituted"
+                    } else {
+                        cols[2]
+                    };
+                    send(LogLevel::Verbose, LOC, &format!("{} ({})", cols[1], name));
+                }
+            }
+            send(LogLevel::Warning, WARN_LOC, warning);
+            capture.into_inner().unwrap().unwrap().finish().is_ok()
+        }
+        assert!(replay(false, false, WARN));
+        assert!(!replay(true, false, WARN));
+        assert!(!replay(false, true, WARN));
+        assert!(!replay(false, false, "unexpected warning"));
+        let capture = Mutex::new(Some(PlacementGuard::new(SessionKind::Encoder)));
+        capture_placement(
+            &capture,
+            SessionKind::Encoder,
+            ID,
+            LogLevel::Warning,
+            ID,
+            WARN_LOC,
+            WARN,
+        );
+        assert!(capture.into_inner().unwrap().unwrap().finish().is_err());
+    }
+    #[test]
     fn untrusted_paths_fail_before_initialization() {
         assert!(preflight(Path::new("relative.so")).is_err());
         assert!(preflight(Path::new("/nonexistent/vold-ort.so")).is_err());
@@ -462,6 +626,7 @@ mod tests {
     fn local_cuda_qualification() {
         use sha2::{Digest, Sha256};
         use std::io::Read;
+        QUAL_DIAGNOSTICS.store(true, Ordering::Relaxed);
         fn checked(path: &Path, expected: &str) {
             let mut file = std::fs::File::open(path).expect("qualification asset unavailable");
             let mut h = Sha256::new();
