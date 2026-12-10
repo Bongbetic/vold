@@ -1,6 +1,7 @@
 //! Private ASR transport. Provider implementations must cooperate with cancellation.
 pub mod cuda;
 pub mod frontend;
+pub mod generation;
 pub mod pipeline;
 pub mod placement;
 pub mod tdt;

@@ -12,6 +12,4 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 libloading = "=0.8.9"
 rustfft = "=6.4.1"
 sha2 = "=0.10.9"
-
-[dev-dependencies]
-vold = { path = "../vold" }
+vold = { path = "../vold", default-features = false }
