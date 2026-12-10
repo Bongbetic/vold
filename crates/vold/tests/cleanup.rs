@@ -2426,3 +2426,78 @@ fn real_qwen_effective_command_prompts_fit_budget() {
         assert!(plan.full_tokens + 340 + 64 <= 1024);
     }
 }
+
+#[test]
+fn audit_at39_pipeline_retains_longest_entries_in_measured_chat() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut measured = String::new();
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body) = read_http_request(&mut stream);
+            if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == false {
+                    60
+                } else {
+                    body["content"].as_str().unwrap().parse::<usize>().unwrap()
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            } else if path.starts_with("POST /apply-template ") {
+                let system = body["messages"][0]["content"].as_str().unwrap();
+                let n = 200 + system.matches("Dictionary:").count();
+                let full = !body["messages"][1]["content"].as_str().unwrap().is_empty();
+                if full {
+                    measured = system.to_owned();
+                }
+                respond(
+                    &mut stream,
+                    &serde_json::json!({"prompt":(n + if full {60} else {0}).to_string()})
+                        .to_string(),
+                );
+            } else {
+                assert!(path.starts_with("POST /v1/chat/completions "));
+                let system = body["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(system, measured);
+                assert_eq!(system.matches("Dictionary:").count(), 20);
+                for n in 1..=60 {
+                    let line = format!("Dictionary: term{} → value", "a".repeat(n));
+                    assert_eq!(system.lines().any(|s| s == line), n >= 41);
+                }
+                respond(
+                    &mut stream,
+                    r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"#,
+                );
+                break;
+            }
+        }
+    });
+    let entries = (1..=60)
+        .map(|n| Entry::replacement(&format!("term{}", "a".repeat(n)), "value"))
+        .collect();
+    let transcript = (1..=60)
+        .map(|n| format!("term{}", "a".repeat(n)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        entries,
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            &transcript,
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "done");
+    assert_eq!(result.fallback_chunks(), 0);
+    server.join().unwrap();
+}
