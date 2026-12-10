@@ -1,5 +1,18 @@
 //! Shared M1 interfaces. Runtime adapters and PCM destruction belong to downstream tickets.
 pub mod capture {
+    pub mod accounting;
+    mod controller;
+    pub use controller::{
+        CaptureController, CaptureError, CaptureSource, SourceError, SpeechDetector,
+    };
+    mod pcm;
+    #[cfg(feature = "native-capture")]
+    pub mod pipewire_input;
+    mod session;
+    #[cfg(feature = "native-capture")]
+    pub mod silero;
+    pub use pcm::{PcmStore, PcmWriteError};
+    pub use session::{CaptureEvent, CaptureSession, DeviceEvent};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -9,6 +22,7 @@ pub mod capture {
         utterance_id: u64,
         path: PathBuf,
         post_vad_duration: Duration,
+        guard: Option<pcm::Guard>,
     }
     impl PcmLease {
         pub fn new(utterance_id: u64, path: PathBuf, post_vad_duration: Duration) -> Self {
@@ -16,6 +30,16 @@ pub mod capture {
                 utterance_id,
                 path,
                 post_vad_duration,
+                guard: None,
+            }
+        }
+        pub fn cleanup(&mut self) -> std::io::Result<()> {
+            match self.guard.as_mut() {
+                Some(guard) => guard.cleanup(),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "lease is not owned by PCM store",
+                )),
             }
         }
         pub fn utterance_id(&self) -> u64 {
