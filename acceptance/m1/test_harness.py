@@ -141,6 +141,11 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             harness.completion([{'status': 'delivered', 'post_vad_ms': 1000,
                                  'total_chunks': 0, 'fallback_chunks': 0, 'fallback_reason': None}])
+        never_captured = {'status':'cuda_unavailable', 'post_vad_ms':0, 'fallback_chunks':0,
+                          'total_chunks':0, 'fallback_reason':None, 'capture_observed':False}
+        self.assertEqual(harness.completion([never_captured]), (0, 0))
+        with self.assertRaises(ValueError):
+            harness.completion([{**never_captured, 'status':'delivered'}])
 
     def test_disabled_and_unavailable_use_real_cleanup_api(self):
         request = {'id': 1, 'mode': 'disabled', 'profile': 'prompt',
@@ -153,6 +158,36 @@ class CorpusTests(unittest.TestCase):
         result, = harness.run_driver([dict(request, mode='unavailable', text=long_text, duration_ms=70000)])
         self.assertEqual(result['text'], long_text)
         self.assertEqual((result['total_chunks'], result['fallback_chunks'], result['fallback_reason']), (1, 1, 'llm_unavailable'))
+
+    def test_disabled_stage_uses_public_pipeline_and_is_deterministic(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            root = pathlib.Path(temp)
+            request = {'id': 1, 'mode': 'stage_disabled', 'profile': 'default', 'runtime': str(root),
+                       'socket': str(root / 'absent.sock'), 'duration_ms': 1000,
+                       'text': 'do not delete like you know --force'}
+            first, second = harness.run_driver([request, dict(request, id=2)])
+            self.assertEqual(first['text'], second['text'])
+            self.assertEqual(first['text'].strip(), request['text'])
+            self.assertEqual(first['fallback_chunks'], 0)
+            self.assertEqual(first['asr_adapter'], 'injected')
+
+    def test_rule_safety_compares_actual_input_and_detects_corruption(self):
+        original = 'do not remove two files with --force like you know'
+        self.assertTrue(harness.rule_safety(original, original))
+        for bad in ('do remove two files with --force like you know',
+                    'do not remove three files with --force like you know',
+                    'do not remove two files with --Force like you know',
+                    'do not remove two files with --force you know',
+                    'do not remove two files with --force like'):
+            self.assertFalse(harness.rule_safety(original, bad))
+
+    def test_at33_public_stage_full_suite(self):
+        runs = [{'case_id': case['id'], 'raw_asr': case['oracle']} for case in self.corpus['clips']]
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            result = harness.collect_rule_runs(self.corpus, runs, pathlib.Path(temp))
+        self.assertTrue(harness.verify_rule_runs(self.corpus, result))
+        result[0]['second'] += ' changed'
+        self.assertFalse(harness.verify_rule_runs(self.corpus, result))
 
     def test_materialized_pcm_matches_pinned_digest_and_rejects_tampering(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
@@ -193,6 +228,28 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError): harness.parse_netdev('lo: 1 2')
         with self.assertRaises(ValueError): harness.parse_netdev('')
 
+    def test_gpu_xml_requires_one_exact_device_and_numeric_allocations(self):
+        xml = '<nvidia_smi_log><gpu><uuid>GPU-test</uuid><product_name>NVIDIA GeForce RTX 2050</product_name><fb_memory_usage><used>17 MiB</used></fb_memory_usage><processes><process_info><pid>12</pid><used_memory>8 MiB</used_memory></process_info></processes></gpu></nvidia_smi_log>'
+        self.assertEqual(harness.parse_gpu_xml(xml, 'GPU-test'), {'device_bytes': 17 * 1048576, 'process_bytes': {'12': 8 * 1048576}, 'product_name':'NVIDIA GeForce RTX 2050'})
+        for broken in (xml.replace('GPU-test', 'GPU-other'), xml.replace('8 MiB', 'N/A'), xml.replace('</nvidia_smi_log>', '<gpu/></nvidia_smi_log>')):
+            with self.assertRaises(ValueError): harness.parse_gpu_xml(broken, 'GPU-test')
+
+    def test_process_sampler_includes_children_spawned_from_other_threads(self):
+        import subprocess, sys, threading
+        ready, release = threading.Event(), threading.Event()
+        child = []
+        def spawn():
+            child.append(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']))
+            ready.set(); release.wait(5)
+        thread = threading.Thread(target=spawn); thread.start()
+        self.assertTrue(ready.wait(5))
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                sample = harness._process_sample(os.getpid(), pathlib.Path(temp))
+            self.assertIn(child[0].pid, [entry['pid'] for entry in sample['processes']])
+        finally:
+            child[0].terminate(); child[0].wait(timeout=5); release.set(); thread.join(timeout=5)
+
     def test_paced_collector_preserves_command_and_idle_cohort(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
             base = pathlib.Path(temp); exe = base / 'runner'; dictionary = base / 'dictionary.json'
@@ -206,6 +263,43 @@ class CorpusTests(unittest.TestCase):
             requests[0]['cohort'] = 'invented'
             with self.assertRaises(ValueError):
                 harness.collect_stream(exe, base, base, exe, 'code', requests, base, 'controlled', runner='paced', dictionary=dictionary)
+
+    def test_warm_prime_must_be_successful_and_in_same_session(self):
+        sock = {'socket': True, 'mode': 0o600, 'uid': 123, 'dev': 1, 'ino': 5}
+        workers = {'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10}, 'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
+        prime = {'utterance_id': 1, 'cohort': 'prime', 'status': 'delivered', 'fallback_reason': None,
+                 'terminal_sockets':{'asr':sock,'llm':sock}, 'terminal_workers':workers}
+        warm = {'utterance_id': 2, 'cohort': 'warm', 'status': 'delivered',
+                'warm_observation': {'prime_id': 1, 'cold_notice': False, 'sockets': {'asr': sock, 'llm': sock}, 'workers':workers}}
+        self.assertTrue(harness.validate_paced_sequence([prime, warm], 123))
+        for altered in ([warm], [{**prime, 'fallback_reason': 'llm_unavailable'}, warm],
+                        [prime, {'utterance_id': 3, 'cohort': 'controlled_cold'}, warm],
+                        [prime, {**warm, 'warm_observation': {**warm['warm_observation'], 'workers':{**workers, 'llm':{**workers['llm'], 'pid':13}}}}],
+                        [prime, {**warm, 'warm_observation': {**warm['warm_observation'], 'sockets':{'asr':sock,'llm':{**sock,'ino':9}}}}],
+                        [prime, {**warm, 'warm_observation': {**warm['warm_observation'], 'cold_notice': True}}],
+                        [prime, {**warm, 'warm_observation': {**warm['warm_observation'], 'prime_id': 99}}]):
+            with self.assertRaises(ValueError): harness.validate_paced_sequence(altered, 123)
+
+    def test_cold_unload_requires_retained_asr_reaped_llama_and_real_policy(self):
+        sock = {'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
+        workers = {'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10}, 'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
+        previous = {'utterance_id':1,'status':'delivered','fallback_reason':None,'terminal_sockets':{'asr':sock,'llm':sock},'terminal_workers':workers,'terminal_monotonic_ns':1_000_000_000}
+        observation = {'kind':'controlled_cold','prior':{k:previous[k] for k in ('utterance_id','status','fallback_reason','terminal_sockets','terminal_workers')},
+                       'before':{'sockets':previous['terminal_sockets'],'workers':workers},
+                       'after':{'sockets':{'asr':sock,'llm':None},'workers':{'asr':workers['asr'],'llm':None}},
+                       'cold_notice':True,'elapsed_before_ms':100,'before_monotonic_ns':1_100_000_000,'explicit_returned':True}
+        result = {'cohort':'controlled_cold','pretrigger_monotonic_ns':1_200_000_000,'unload_api_called':True,'unload_observation':observation}
+        self.assertTrue(harness.validate_cold_observation(result, previous, 123))
+        for key, value in [('cold_notice',False), ('explicit_returned',False), ('elapsed_before_ms',600000)]:
+            changed=copy.deepcopy(result); changed['unload_observation'][key]=value
+            with self.assertRaises(ValueError): harness.validate_cold_observation(changed,previous,123)
+        changed=copy.deepcopy(result); changed['unload_observation']['after']['workers']['asr']['pid']=99
+        with self.assertRaises(ValueError): harness.validate_cold_observation(changed,previous,123)
+        idle=copy.deepcopy(result); idle.update(cohort='actual_idle',idle_elapsed_ms=600000,pretrigger_monotonic_ns=601_000_000_000)
+        idle['unload_observation'].update(kind='actual_idle',idle_elapsed_ms=600000,explicit_returned=False)
+        self.assertTrue(harness.validate_cold_observation(idle, previous, 123))
+        idle['pretrigger_monotonic_ns']-=1
+        with self.assertRaises(ValueError): harness.validate_cold_observation(idle, previous, 123)
 
     def test_controlled_replay_is_bound_but_not_reference_eligible(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
@@ -233,23 +327,27 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError): harness.validate_namespace_baseline(base, isolated)
 
     def test_benchmark_requires_complete_typed_samples_and_separates_cold_cohorts(self):
+        socket_state = {'socket': True, 'mode': 0o600, 'uid': 123, 'dev': 1, 'ino': 2}
+        workers = {'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10}, 'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
+        warm_observation = {'prime_id': 1, 'cold_notice': False, 'sockets': {'asr': socket_state, 'llm': socket_state}, 'workers':workers}
         records = []
         for band, ms in [('short', 1000), ('medium', 5000), ('long', 16000), ('command', 1000)]:
             for i in range(50):
                 records.append({'id': f'{band}-{i}', 'band': band, 'cohort': 'warm', 'status': 'delivered',
                                 'post_vad_ms': ms, 'stop_to_stage2_done_us': 100000 + i, 'total_chunks': 0 if band == 'command' else 1,
-                                'fallback_chunks': 0, 'chunk_durations_us': [90000] if band == 'long' else None})
+                                'fallback_chunks': 0, 'chunk_durations_us': [90000] if band == 'long' else None,
+                                'uid': 123, 'warm_observation': warm_observation, 'stop_to_terminal_ms': 200})
         for i in range(50):
             records.append({'id': f'cold-{i}', 'band': 'short', 'cohort': 'controlled_cold', 'status': 'delivered',
                             'post_vad_ms': 1000, 'stop_to_stage2_done_us': 200000, 'total_chunks': 1,
-                            'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True})
+                            'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True, 'stop_to_terminal_ms':200})
         records.append({'id': 'actual-1', 'band': 'short', 'cohort': 'actual_idle', 'status': 'delivered',
                         'post_vad_ms': 1000, 'stop_to_stage2_done_us': 300000, 'total_chunks': 1,
-                        'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True, 'idle_elapsed_ms': 600000})
+                        'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True, 'idle_elapsed_ms': 600000, 'stop_to_terminal_ms':300})
         metrics = harness.benchmark(records)
         extra = {'id': 'short-failed', 'band': 'short', 'cohort': 'warm', 'status': 'asr_timeout',
                  'post_vad_ms': 1000, 'stop_to_stage2_done_us': None, 'total_chunks': 0,
-                 'fallback_chunks': 0, 'chunk_durations_us': None}
+                 'fallback_chunks': 0, 'chunk_durations_us': None, 'uid':123, 'warm_observation':warm_observation}
         with_failure = harness.benchmark(records + [extra])
         self.assertEqual(with_failure['warm']['short']['eligible'], 51)
         self.assertEqual(with_failure['warm']['short']['unobserved'], 1)
@@ -276,6 +374,18 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(with_missing['warm']['long']['cleanup_failed'], 1)
         self.assertEqual(metrics['warm']['short']['p95_us'], 100047)
         with self.assertRaises(ValueError): harness.benchmark(records[1:])
+        for replacement in ({'status':'asr_timeout'}, {'stop_to_stage2_done_us':0}, {'stop_to_stage2_done_us':300000}):
+            invalid_endpoint = copy.deepcopy(records); invalid_endpoint[0].update(replacement)
+            with self.assertRaises(ValueError): harness.benchmark(invalid_endpoint)
+        invalid_warm = copy.deepcopy(records)
+        invalid_warm[0]['warm_observation']['sockets']['llm'] = None
+        with self.assertRaises(ValueError): harness.benchmark(invalid_warm)
+        invalid_warm = copy.deepcopy(records)
+        invalid_warm[0]['warm_observation']['cold_notice'] = True
+        with self.assertRaises(ValueError): harness.benchmark(invalid_warm)
+        invalid_warm = copy.deepcopy(records)
+        invalid_warm[0]['warm_observation']['prime_id'] = None
+        with self.assertRaises(ValueError): harness.benchmark(invalid_warm)
         corrupted = copy.deepcopy(records); corrupted[100]['chunk_durations_us'] = None
         with self.assertRaises(ValueError): harness.benchmark(corrupted)
 

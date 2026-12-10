@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline M1 evidence validation primitives. No model output is logged."""
 import collections
+import bisect
 import hashlib
 import importlib.util
 import json
@@ -11,9 +12,12 @@ import re
 import subprocess
 import stat
 import signal
+import socket
 import tempfile
 import threading
 import time
+import tomllib
+import xml.etree.ElementTree as ET
 
 CATEGORIES = ('negation', 'number', 'identifier', 'literal_like', 'self_correction')
 PROFILES = ('code', 'prompt', 'document')
@@ -147,6 +151,10 @@ def completion(runs, replay_pins=None):
         fallback = run['fallback_chunks']
         if type(duration) is not int or duration < 0 or type(fallback) is not int or fallback < 0:
             raise ValueError('invalid result counts')
+        if run.get('capture_observed') is False:
+            if duration != 0 or status == 'delivered' or 'eligibility_replay' in run:
+                raise ValueError('invalid uncaptured result')
+            continue
         if 'total_chunks' in run:
             total = run['total_chunks']
             reason = run.get('fallback_reason')
@@ -176,6 +184,21 @@ def completion(runs, replay_pins=None):
             if status == 'delivered' and fallback == 0:
                 completed += 1
     return completed, eligible
+
+
+def completion_report(keyed_runs, replay_pins=None):
+    """Count each observed dictation once; caller keys by collection and ID."""
+    if not isinstance(keyed_runs, dict):
+        raise ValueError('invalid completion observations')
+    rows = [row for row in keyed_runs.values() if row.get('band') != 'command' and row.get('cohort') != 'prime']
+    completed, eligible = completion(rows, replay_pins)
+    cohorts = {}
+    for cohort in ('warm', 'controlled_cold', 'actual_idle', 'golden'):
+        subset = [row for row in rows if (row.get('cohort') or 'golden') == cohort]
+        c, n = completion(subset, replay_pins)
+        cohorts[cohort] = {'completed': c, 'eligible': n}
+    return {'completed': completed, 'eligible': eligible, 'pass': eligible > 0 and completed * 10 >= eligible * 9,
+            'per_cohort': cohorts}
 
 
 def file_digest(path):
@@ -231,6 +254,17 @@ def namespace_observation():
             'netns_inode': os.stat('/proc/self/ns/net').st_ino}
 
 
+def host_identity():
+    cpuinfo = pathlib.Path('/proc/cpuinfo').read_text()
+    models = [line.partition(':')[2].strip() for line in cpuinfo.splitlines() if line.startswith('model name')]
+    if not models or any(model != models[0] for model in models):
+        raise ValueError('CPU identity unavailable')
+    boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f-]{36}', boot_id):
+        raise ValueError('boot identity unavailable')
+    return {'cpu_model': models[0], 'boot_id': boot_id}
+
+
 def namespace_baseline():
     baseline = {'schema': 1, **namespace_observation()}
     baseline['digest'] = record_digest(baseline)
@@ -271,6 +305,43 @@ def _packet_snapshot():
     return parse_netdev(pathlib.Path('/proc/net/dev').read_text())
 
 
+def parse_gpu_xml(text, gpu_uuid):
+    try:
+        root = ET.fromstring(text)
+        devices = root.findall('gpu')
+        if len(devices) != 1 or devices[0].findtext('uuid') != gpu_uuid:
+            raise ValueError('GPU identity mismatch')
+        gpu = devices[0]
+        def size(value):
+            match = re.fullmatch(r'\s*(\d+)\s+MiB\s*', value or '')
+            if not match: raise ValueError('missing GPU memory')
+            return int(match.group(1)) * 1048576
+        device_bytes = size(gpu.findtext('fb_memory_usage/used'))
+        processes = {}
+        for process in gpu.findall('processes/process_info'):
+            pid = process.findtext('pid')
+            if not pid or not pid.isdecimal() or int(pid) <= 0 or pid in processes:
+                raise ValueError('invalid GPU process')
+            processes[pid] = size(process.findtext('used_memory'))
+        if gpu.find('processes') is None:
+            raise ValueError('missing GPU process list')
+        product = gpu.findtext('product_name')
+        if not product: raise ValueError('missing GPU product')
+        return {'device_bytes': device_bytes, 'process_bytes': processes, 'product_name': product}
+    except ET.ParseError as error:
+        raise ValueError('invalid GPU observation') from error
+
+
+def sample_gpu(binary, gpu_uuid):
+    start = time.monotonic_ns()
+    result = subprocess.run([str(binary), '-i', gpu_uuid, '-q', '-x'], env={},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    end = time.monotonic_ns()
+    if result.returncode != 0 or len(result.stdout) > 2_000_000:
+        raise ValueError('GPU observation failed')
+    return {'start_ns': start, 'end_ns': end, **parse_gpu_xml(result.stdout, gpu_uuid)}
+
+
 def _process_sample(root_pid, runtime):
     """A sampled tree snapshot; transient exits make this sample incomplete."""
     pending, seen, processes = [root_pid], set(), []
@@ -291,8 +362,11 @@ def _process_sample(root_pid, runtime):
             rss = int(values['VmRSS'][0]) * 1024
             netns = (base / 'ns/net').stat().st_ino
             userns = (base / 'ns/user').stat().st_ino
-            children = (base / 'task' / str(pid) / 'children').read_text().split()
-            pending.extend(int(child) for child in children)
+            for task in (base / 'task').iterdir():
+                try:
+                    pending.extend(int(child) for child in (task / 'children').read_text().split())
+                except (OSError, ValueError):
+                    complete = False
             processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns})
         except (OSError, KeyError, ValueError, IndexError):
             complete = False
@@ -349,12 +423,88 @@ def collect_replay(binary, home, pcm, private_dir, pins, mode, baseline=None):
     return result
 
 
-def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None, *, runner='stream', dictionary=None):
+def collect_at49(binary, home, runtime, worker, pcm, private_dir, baseline):
+    """Run the prescribed stalled first ASR followed by the real worker."""
+    private = _private_directory(private_dir)
+    runtime = _private_directory(runtime)
+    if any(not pathlib.Path(p).is_absolute() for p in (binary, home, worker, pcm)) or any(runtime.iterdir()):
+        raise ValueError('AT-49 requires absolute paths and an empty private runtime')
+    validate_namespace_baseline(baseline, namespace_observation())
+    source = pathlib.Path(__file__).parent / 'driver/src/bin/at49.rs'
+    template = pathlib.Path(__file__).parent / 'at49_switch.py.in'
+    hashes = {key: file_digest(path) for key, path in
+              (('binary_sha256', binary), ('worker_sha256', worker), ('pcm_sha256', pcm),
+               ('source_sha256', source), ('switch_template_sha256', template))}
+    switch = runtime / 'switch'
+    text = template.read_text().replace('@REAL_BINARY@', repr(str(worker)))
+    fd = os.open(switch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(fd, 'w') as stream:
+        stream.write(text)
+    packet_before = _packet_snapshot()
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        fd = os.open(pathlib.Path(temp) / 'at49.json', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            process = subprocess.Popen([str(binary), str(home), str(runtime), str(switch), str(pcm), str(fd)],
+                                       pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env={}, start_new_session=True)
+            try:
+                process.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise ValueError('AT-49 execution timed out')
+            if process.returncode != 0 or os.fstat(fd).st_size > 10000:
+                raise ValueError('AT-49 execution failed')
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), 'r') as stream:
+                result = json.load(stream)
+        finally:
+            os.close(fd)
+    if any(file_digest(path) != hashes[key] for key, path in
+           (('binary_sha256', binary), ('worker_sha256', worker), ('pcm_sha256', pcm),
+            ('source_sha256', source), ('switch_template_sha256', template))):
+        raise ValueError('AT-49 inputs changed')
+    result.update(hashes, packet_before=packet_before, packet_after=_packet_snapshot(), namespace_baseline_digest=baseline['digest'], uid=os.geteuid(),
+                  userns_inode=os.stat('/proc/self/ns/user').st_ino, netns_inode=os.stat('/proc/self/ns/net').st_ino, **host_identity())
+    result['digest'] = record_digest(result)
+    return result
+
+
+def collect_offline_models(voldctl, home, artifacts, baseline):
+    """Install and verify via the actual offline production CLI in a fresh home."""
+    home = _private_directory(home)
+    if any(home.iterdir()) or not pathlib.Path(voldctl).is_absolute() or not pathlib.Path(artifacts).is_absolute():
+        raise ValueError('fresh private model home required')
+    validate_namespace_baseline(baseline, namespace_observation())
+    cli_hash = file_digest(voldctl)
+    pins = pathlib.Path(__file__).resolve().parents[2] / 'models/reference-models.toml'
+    before = _packet_snapshot()
+    exits = []
+    for args in (['models', 'install', '--from-dir', str(artifacts)], ['models', 'verify']):
+        result = subprocess.run([str(voldctl), *args], env={'HOME': str(home)},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+        exits.append(result.returncode)
+        if result.returncode != 0:
+            break
+    after = _packet_snapshot()
+    if file_digest(voldctl) != cli_hash:
+        raise ValueError('model CLI changed')
+    result = {'kind': 'offline_models', 'install_exit': exits[0], 'verify_exit': exits[1] if len(exits) == 2 else None,
+              'binary_sha256': cli_hash, 'pins_sha256': file_digest(pins), 'packet_before': before,
+              'packet_after': after, 'uid': os.geteuid(), 'userns_inode': os.stat('/proc/self/ns/user').st_ino,
+              'netns_inode': os.stat('/proc/self/ns/net').st_ino, 'namespace_baseline_digest': baseline['digest'], **host_identity()}
+    result['digest'] = record_digest(result)
+    return result
+
+
+def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None, *, runner='stream', dictionary=None, gpu_binary=None, gpu_uuid=None):
     """Run one persistent production stream; controlled fixtures are labelled separately."""
     if mode not in ('reference', 'controlled') or profile not in ('default', *PROFILES):
         raise ValueError('invalid collector mode')
     if runner not in ('stream', 'paced') or (runner == 'paced' and (dictionary is None or not pathlib.Path(dictionary).is_absolute())):
         raise ValueError('invalid runner')
+    if (gpu_binary is None) != (gpu_uuid is None) or (gpu_binary is not None and (not pathlib.Path(gpu_binary).is_absolute() or not re.fullmatch(r'GPU-[0-9A-Fa-f-]+', gpu_uuid))):
+        raise ValueError('invalid GPU monitor')
     private = _private_directory(private_dir)
     for path in (binary, home, runtime, asr):
         if not pathlib.Path(path).is_absolute():
@@ -363,18 +513,23 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
         validate_namespace_baseline(baseline, namespace_observation())
     if not isinstance(requests, list) or not requests or len(requests) > 5000:
         raise ValueError('invalid request count')
+    requests = [dict(request) for request in requests]
     ids = []
     for request in requests:
         ident, path = request.get('id'), pathlib.Path(request.get('pcm_path', ''))
         if type(ident) is not int or ident < 0 or not path.is_absolute() or not path.is_file() or file_digest(path) != request.get('pcm_sha256'):
             raise ValueError('invalid or altered fixture')
+        request['pcm_bytes'] = path.stat().st_size
+        if request['pcm_bytes'] > 3_840_000 or request['pcm_bytes'] % 2:
+            raise ValueError('invalid fixture length')
         ids.append(ident)
-        if runner == 'paced' and (request.get('mode') not in ('dictation', 'command') or request.get('cohort') not in ('warm', 'controlled_cold', 'actual_idle')):
+        if runner == 'paced' and (request.get('mode') not in ('dictation', 'command') or request.get('cohort') not in ('prime', 'warm', 'controlled_cold', 'actual_idle')):
             raise ValueError('invalid paced request')
     if ids != sorted(set(ids)):
         raise ValueError('request IDs must be unique and increasing')
     binary_hash, asr_hash = file_digest(binary), file_digest(asr)
     dictionary_hash = file_digest(dictionary) if runner == 'paced' else None
+    gpu_hash = file_digest(gpu_binary) if gpu_binary is not None else None
     keys = ('id', 'pcm_path', 'mode', 'cohort', 'source') if runner == 'paced' else ('id', 'pcm_path')
     payload = ''.join(json.dumps({key: item[key] for key in keys if key in item}) + '\n' for item in requests).encode()
     if len(payload) > 4_000_000:
@@ -388,7 +543,8 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                        [str(binary), '--reference-stream', str(home), str(runtime), str(asr), str(fd), profile])
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        pass_fds=(fd,), env={}, start_new_session=True)
-            samples, stop_sampling = [], threading.Event()
+            started_ns = time.monotonic_ns()
+            samples, gpu_samples, monitor_errors, stop_sampling = [], [], [], threading.Event()
             def sample():
                 while not stop_sampling.is_set():
                     samples.append(_process_sample(process.pid, runtime))
@@ -397,6 +553,17 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                     stop_sampling.wait(0.05)
             monitor = threading.Thread(target=sample)
             monitor.start()
+            def sample_device():
+                while not stop_sampling.is_set():
+                    try:
+                        gpu_samples.append(sample_gpu(gpu_binary, gpu_uuid))
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        monitor_errors.append('gpu_monitor_failed'); break
+                    if len(gpu_samples) >= 100_000:
+                        monitor_errors.append('gpu_sample_limit'); break
+                    stop_sampling.wait(1)
+            gpu_monitor = threading.Thread(target=sample_device) if gpu_binary is not None else None
+            if gpu_monitor: gpu_monitor.start()
             try:
                 process.communicate(payload, timeout=max(30, len(requests) * 160 + sum(620 for item in requests if item.get('cohort') == 'actual_idle')))
             except subprocess.TimeoutExpired:
@@ -404,8 +571,12 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                 process.communicate()
                 raise ValueError('reference stream timed out')
             finally:
+                finished_ns = time.monotonic_ns()
                 stop_sampling.set()
                 monitor.join()
+                if gpu_monitor: gpu_monitor.join()
+            if monitor_errors:
+                raise ValueError('GPU monitoring incomplete')
             if process.returncode != 0:
                 raise ValueError('reference stream failed')
             if os.fstat(fd).st_size > 50_000_000:
@@ -418,17 +589,21 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
     packet_after = _packet_snapshot()
     if len(results) != len(requests) or [x.get('utterance_id') for x in results] != ids:
         raise ValueError('reference result correlation failed')
-    if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or (runner == 'paced' and file_digest(dictionary) != dictionary_hash) or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
+    if runner == 'paced':
+        if any(result.get('cohort') != request['cohort'] or result.get('mode') != request['mode'] for result, request in zip(results, requests)):
+            raise ValueError('paced result mismatch')
+        validate_paced_sequence(results, os.geteuid())
+    if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or (runner == 'paced' and file_digest(dictionary) != dictionary_hash) or (gpu_binary is not None and file_digest(gpu_binary) != gpu_hash) or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
         raise ValueError('reference inputs changed during collection')
     return {'provenance': {'mode': mode, 'binary_sha256': binary_hash, 'asr_sha256': asr_hash,
-                           'profile': profile, 'runner': runner, 'dictionary_sha256': dictionary_hash, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
-                           'userns_inode': os.stat('/proc/self/ns/user').st_ino, 'uid': os.geteuid()},
+                           'profile': profile, 'runner': runner, 'dictionary_sha256': dictionary_hash, 'gpu_monitor_sha256': gpu_hash, 'gpu_uuid': gpu_uuid, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
+                           'userns_inode': os.stat('/proc/self/ns/user').st_ino, 'uid': os.geteuid(), **host_identity()},
             'packet_before': packet_before, 'packet_after': packet_after,
-            'sample_interval_ms': 50, 'process_samples': samples,
+            'sample_interval_ms': 50, 'started_ns': started_ns, 'finished_ns': finished_ns, 'process_samples': samples, 'gpu_samples': gpu_samples,
             'requests': requests, 'results': results}
 
 
-def run_driver(requests):
+def run_driver(requests, *, with_identity=False):
     """Execute production cleanup APIs with private pipes and a 0600 result file."""
     root = pathlib.Path(__file__).resolve().parent
     if not isinstance(requests, list) or not requests or len(requests) > 1000:
@@ -436,12 +611,21 @@ def run_driver(requests):
     payload = ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in requests).encode()
     if len(payload) > 8_000_000:
         raise ValueError('driver input too large')
+    build = subprocess.run(['cargo', 'build', '--quiet', '--offline', '--locked', '--bin', 'vold-m1-driver',
+                            '--manifest-path', str(root / 'driver' / 'Cargo.toml'), '--message-format=json'],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    if build.returncode != 0 or len(build.stdout) > 20_000_000:
+        raise ValueError('production stage driver build failed')
+    artifacts = [item.get('executable') for item in (json.loads(line) for line in build.stdout.splitlines())
+                 if item.get('reason') == 'compiler-artifact' and item.get('target', {}).get('name') == 'vold-m1-driver' and item.get('executable')]
+    if len(artifacts) != 1 or not pathlib.Path(artifacts[0]).is_absolute():
+        raise ValueError('missing production stage driver')
+    binary = pathlib.Path(artifacts[0]); binary_sha256 = file_digest(binary)
     with tempfile.TemporaryDirectory(dir=root) as temp:
         result_path = pathlib.Path(temp) / 'result.ndjson'
         fd = os.open(result_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            command = ['cargo', 'run', '--quiet', '--offline', '--locked', '--bin', 'vold-m1-driver', '--manifest-path',
-                       str(root / 'driver' / 'Cargo.toml'), '--', str(fd)]
+            command = [str(binary), str(fd)]
             process = subprocess.run(command, input=payload, pass_fds=(fd,),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
             if process.returncode != 0:
@@ -455,7 +639,157 @@ def run_driver(requests):
             os.close(fd)
     if len(results) != len(requests) or any(result.get('id') != request.get('id') for result, request in zip(results, requests)):
         raise ValueError('driver result correlation failed')
-    return results
+    if file_digest(binary) != binary_sha256:
+        raise ValueError('stage driver changed')
+    return (results, binary_sha256) if with_identity else results
+
+
+def rule_safety(input_text, output):
+    """Compare protected Stage 2 input fields; never substitute the ASR oracle."""
+    if not isinstance(input_text, str) or not isinstance(output, str):
+        return False
+    before, after = words(input_text), words(output)
+    numerals = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split())
+    numbers = lambda items: [x for x in items if x.isdecimal() or x in numerals]
+    flags = lambda text: re.findall(r'(?<![\w-])--[A-Za-z0-9][A-Za-z0-9_-]*(?![\w-])', text)
+    if numbers(before) != numbers(after) or flags(input_text) != flags(output):
+        return False
+    if any(before.count(token) != after.count(token) for token in ('not', 'no', 'never', 'cannot', "don't", 'dont')) or before.count('like') != after.count('like'):
+        return False
+    if sum(before[i:i+2] == ['you', 'know'] for i in range(len(before))) != sum(after[i:i+2] == ['you', 'know'] for i in range(len(after))):
+        return False
+    for i, token in enumerate(before):
+        if token == 'not' and i + 2 < len(before) and not _contains_sequence(after, ' '.join(before[i:i+3])):
+            return False
+    return True
+
+
+def verify_rule_runs(corpus, runs):
+    validate_corpus(corpus)
+    if not isinstance(runs, list) or len(runs) != len(corpus['clips']):
+        raise ValueError('incomplete disabled cleanup suite')
+    by_id = {item.get('case_id'): item for item in runs if isinstance(item, dict)}
+    if len(by_id) != len(runs) or set(by_id) != {case['id'] for case in corpus['clips']}:
+        raise ValueError('invalid disabled cleanup coverage')
+    for run in runs:
+        if (run.get('asr_adapter') != 'injected' or run.get('fallback_chunks') != 0 or
+            run.get('requests') != 0 or run.get('first') != run.get('second') or
+            not rule_safety(run.get('input'), run.get('first'))):
+            return False
+    return True
+
+
+def collect_rule_runs(corpus, golden_runs, private_dir, *, with_identity=False):
+    """Run disabled StagePipeline twice per actual ASR input with a socket trap."""
+    validate_corpus(corpus)
+    _private_directory(private_dir)
+    if not isinstance(golden_runs, list) or len(golden_runs) != len(corpus['clips']):
+        raise ValueError('missing actual ASR inputs')
+    by_id = {item.get('case_id'): item for item in golden_runs if isinstance(item, dict)}
+    if len(by_id) != len(golden_runs) or set(by_id) != {case['id'] for case in corpus['clips']}:
+        raise ValueError('invalid actual ASR inputs')
+    with tempfile.TemporaryDirectory(prefix='vold-m1-rule-') as temp:
+        runtime = pathlib.Path(temp)
+        path = runtime / 'trap.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as trap:
+            trap.bind(str(path)); trap.listen(512); trap.setblocking(False)
+            requests = []
+            for index, case in enumerate(corpus['clips']):
+                raw = by_id[case['id']].get('raw_asr')
+                if not isinstance(raw, str) or not raw:
+                    raise ValueError('missing actual ASR input')
+                for repeat in range(2):
+                    requests.append({'id': index * 2 + repeat + 1, 'mode': 'stage_disabled',
+                                     'profile': case['profile'], 'runtime': str(runtime), 'socket': str(path),
+                                     'duration_ms': 1000, 'text': raw})
+            results, driver_sha256 = run_driver(requests, with_identity=True)
+            connections = 0
+            while True:
+                try:
+                    conn, _ = trap.accept()
+                except BlockingIOError:
+                    break
+                conn.close(); connections += 1
+        rows = []
+        for index, case in enumerate(corpus['clips']):
+            first, second = results[index * 2:index * 2 + 2]
+            rows.append({'case_id': case['id'], 'input': by_id[case['id']]['raw_asr'],
+                         'first': first['text'], 'second': second['text'],
+                         'fallback_chunks': max(first['fallback_chunks'], second['fallback_chunks']),
+                         'asr_adapter': first['asr_adapter'] if first['asr_adapter'] == second['asr_adapter'] else None,
+                         'requests': connections})
+        return (rows, driver_sha256) if with_identity else rows
+
+
+def collect_fault_runs(*, with_identity=False):
+    """Exercise both specified fault cases through the public StagePipeline."""
+    with tempfile.TemporaryDirectory(prefix='vold-m1-fault-') as temp:
+        root = pathlib.Path(temp); path = root / 'llm.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path)); server.listen(16); server.setblocking(False)
+            text = ' '.join(['word'] * 450)
+            unavailable_results, driver_sha256 = run_driver([{'id': 34, 'mode': 'stage_unavailable', 'profile': 'default',
+                                        'text': text, 'duration_ms': 70000,
+                                        'runtime': str(root), 'socket': str(path)}], with_identity=True)
+            unavailable, = unavailable_results
+            try:
+                peer, _ = server.accept()
+            except BlockingIOError:
+                count = 0
+            else:
+                peer.close(); count = 1
+        path.unlink()
+        calls, errors = [], []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path)); os.chmod(path, 0o600); server.listen(8); server.settimeout(10)
+            def serve():
+                try:
+                    while True:
+                        peer, _ = server.accept()
+                        with peer:
+                            data = b''
+                            while b'\r\n\r\n' not in data:
+                                chunk = peer.recv(4096)
+                                if not chunk or len(data) > 1_000_000: raise ValueError('invalid request')
+                                data += chunk
+                            head, body = data.split(b'\r\n\r\n', 1)
+                            length = next(int(line.split(b':', 1)[1]) for line in head.split(b'\r\n') if line.lower().startswith(b'content-length:'))
+                            if length > 1_000_000: raise ValueError('oversized request')
+                            while len(body) < length:
+                                chunk = peer.recv(4096)
+                                if not chunk: raise ValueError('short request')
+                                body += chunk
+                            route = head.split(b' ')[1].decode('ascii'); calls.append(route)
+                            if route == '/tokenize': answer = {'tokens': [1, 2, 3]}
+                            elif route == '/apply-template': answer = {'prompt': 'rendered'}
+                            elif route == '/v1/chat/completions': answer = {'choices': [{'message': {'content': 'REJECTED_CANARY'}, 'finish_reason': 'length'}]}
+                            else: raise ValueError('unexpected route')
+                            payload = json.dumps(answer).encode()
+                            peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ' + str(len(payload)).encode() + b'\r\nConnection: close\r\n\r\n' + payload)
+                            if route == '/v1/chat/completions': break
+                except (OSError, ValueError, StopIteration) as error:
+                    errors.append(type(error).__name__)
+            thread = threading.Thread(target=serve); thread.start()
+            try:
+                prompt = {'profile': 'prompt', 'text': 'um, safe text', 'duration_ms': 2000,
+                          'runtime': str(root), 'socket': str(path)}
+                results, second_hash = run_driver([{**prompt, 'id': 42, 'mode': 'stage_disabled'},
+                                                   {**prompt, 'id': 43, 'mode': 'stage_ready'}], with_identity=True)
+                expected, actual = results
+            finally:
+                thread.join(timeout=11)
+            if thread.is_alive() or errors:
+                raise ValueError('controlled server incomplete: ' + ','.join(errors) + ' / ' + str(calls) + ' / ' + str(actual.get('fallback_reason')))
+            if second_hash != driver_sha256:
+                raise ValueError('stage driver changed between checks')
+    evidence = {'at34c': {'input': text, 'output': unavailable['text'], 'requests': count,
+                      'fallback_reason': unavailable['fallback_reason'], 'fallback_chunks': unavailable['fallback_chunks'],
+                      'total_chunks': unavailable['total_chunks'], 'duration_ms': 70000, 'asr_adapter': unavailable['asr_adapter']},
+            'at43a': {'output': actual['text'], 'rule_output': expected['text'],
+                      'fallback_reason': actual['fallback_reason'], 'fallback_chunks': actual['fallback_chunks'],
+                      'total_chunks': actual['total_chunks'], 'completion_requests': calls.count('/v1/chat/completions'),
+                      'asr_adapter': actual['asr_adapter']}}
+    return (evidence, driver_sha256) if with_identity else evidence
 
 
 def score_golden(corpus, runs, replay_pins=None):
@@ -500,6 +834,110 @@ def score_golden(corpus, runs, replay_pins=None):
             'completion_pass': eligible > 0 and completed * 10 >= eligible * 9}
 
 
+def validate_warm_observation(warm, uid):
+    if not isinstance(warm, dict) or type(warm.get('prime_id')) is not int or warm['prime_id'] < 0 or warm.get('cold_notice') is not False or type(uid) is not int:
+        raise ValueError('warm start not observed')
+    sockets = warm.get('sockets')
+    if not isinstance(sockets, dict):
+        raise ValueError('warm sockets not observed')
+    for name in ('asr', 'llm'):
+        entry = sockets.get(name)
+        if not isinstance(entry, dict) or entry.get('socket') is not True or entry.get('mode') != 0o600 or entry.get('uid') != uid or type(entry.get('dev')) is not int or type(entry.get('ino')) is not int or entry['ino'] <= 0:
+            raise ValueError('warm socket identity invalid')
+    workers = warm.get('workers')
+    if not isinstance(workers, dict): raise ValueError('warm worker identity missing')
+    for name in ('asr', 'llm'):
+        worker = workers.get(name)
+        if not isinstance(worker, dict) or any(type(worker.get(key)) is not int or worker[key] <= 0 for key in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')):
+            raise ValueError('warm worker identity invalid')
+    if workers['asr']['pid'] == workers['llm']['pid']:
+        raise ValueError('worker identities overlap')
+    return True
+
+
+def validate_endpoint(result):
+    endpoint = result.get('stop_to_stage2_done_us')
+    if result.get('status') != 'delivered':
+        if endpoint is not None: raise ValueError('failed result has a completion endpoint')
+        return
+    if type(endpoint) is not int or endpoint <= 0:
+        raise ValueError('missing successful stage endpoint')
+    start, end = result.get('stop_monotonic_ns'), result.get('terminal_monotonic_ns')
+    if start is not None or end is not None:
+        if type(start) is not int or type(end) is not int or start >= end or endpoint * 1000 > end - start:
+            raise ValueError('stage endpoint outside stop-to-terminal interval')
+    else:
+        elapsed = result.get('stop_to_terminal_ms')
+        if type(elapsed) is not int or elapsed < 0 or endpoint >= (elapsed + 1) * 1000:
+            raise ValueError('missing monotonic terminal interval')
+
+
+def validate_paced_sequence(results, uid):
+    prime = None
+    previous = None
+    for result in results:
+        cohort = result.get('cohort')
+        if cohort == 'prime':
+            prime = None
+            if result.get('status') == 'delivered' and result.get('fallback_reason') is None:
+                observed = {'prime_id':result.get('utterance_id'), 'cold_notice':False,
+                            'sockets':result.get('terminal_sockets'), 'workers':result.get('terminal_workers')}
+                try:
+                    validate_warm_observation(observed, uid)
+                    prime = observed
+                except ValueError:
+                    pass
+        elif cohort in ('controlled_cold', 'actual_idle'):
+            prime = None
+            if result.get('unload_confirmed') is True:
+                validate_cold_observation(result, previous, uid)
+        elif cohort == 'warm':
+            if result.get('capture_observed') is False:
+                prime = None
+                continue
+            observation = result.get('warm_observation')
+            validate_warm_observation(observation, uid)
+            if prime is None or any(observation[key] != prime[key] for key in ('prime_id', 'sockets', 'workers')):
+                raise ValueError('missing same-session prime')
+        else:
+            raise ValueError('invalid paced cohort')
+        previous = result
+    return True
+
+
+def validate_cold_observation(result, previous, uid):
+    """Infer acknowledged unload only from the retained verified worker and policy path."""
+    obs = result.get('unload_observation')
+    if not isinstance(obs, dict) or not isinstance(previous, dict) or obs.get('kind') != result.get('cohort'):
+        raise ValueError('cold observation missing')
+    prior = {key: previous.get(key) for key in ('utterance_id', 'status', 'fallback_reason', 'terminal_sockets', 'terminal_workers')}
+    if obs.get('prior') != prior or prior['status'] != 'delivered' or prior['fallback_reason'] is not None:
+        raise ValueError('cold observation lacks previous ready workers')
+    before, after = obs.get('before'), obs.get('after')
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.get('sockets') != prior['terminal_sockets'] or before.get('workers') != prior['terminal_workers']:
+        raise ValueError('cold worker changed before unload')
+    validate_warm_observation({'prime_id':prior['utterance_id'], 'cold_notice':False,
+                               'sockets':before['sockets'], 'workers':before['workers']}, uid)
+    if (not isinstance(after.get('sockets'), dict) or not isinstance(after.get('workers'), dict) or
+        after['sockets'].get('asr') != before['sockets']['asr'] or after['workers'].get('asr') != before['workers']['asr'] or
+        after['sockets'].get('llm') is not None or after['workers'].get('llm') is not None or
+        obs.get('cold_notice') is not True):
+        raise ValueError('cold worker transition not observed')
+    previous_end, before_ns, trigger = previous.get('terminal_monotonic_ns'), obs.get('before_monotonic_ns'), result.get('pretrigger_monotonic_ns')
+    if any(type(v) is not int for v in (previous_end, before_ns, trigger)) or not previous_end <= before_ns <= trigger or before_ns - previous_end >= 600_000_000_000:
+        raise ValueError('cold transition clock invalid')
+    elapsed = obs.get('elapsed_before_ms')
+    if type(elapsed) is not int or elapsed < 0 or abs(elapsed - (before_ns - previous_end) // 1_000_000) > 100:
+        raise ValueError('cold precondition elapsed mismatch')
+    if result['cohort'] == 'controlled_cold':
+        if obs.get('explicit_returned') is not True or result.get('unload_api_called') is not True:
+            raise ValueError('explicit unload did not return')
+    elif (type(obs.get('idle_elapsed_ms')) is not int or obs['idle_elapsed_ms'] < 600_000 or
+          obs['idle_elapsed_ms'] != result.get('idle_elapsed_ms') or trigger - previous_end < 600_000_000_000):
+        raise ValueError('idle interval did not elapse')
+    return True
+
+
 def benchmark(records, replay_pins=None):
     if not isinstance(records, list):
         raise ValueError('missing benchmark observations')
@@ -509,6 +947,7 @@ def benchmark(records, replay_pins=None):
     cleanup_completed = collections.Counter()
     complete_long = collections.Counter()
     missing_long = collections.Counter()
+    long_chunks = collections.defaultdict(list)
     seen = set()
     for run in records:
         if not isinstance(run, dict) or not isinstance(run.get('id'), str) or not run['id'] or run['id'] in seen:
@@ -517,23 +956,27 @@ def benchmark(records, replay_pins=None):
         band, cohort = run.get('band'), run.get('cohort')
         if band not in ('short', 'medium', 'long', 'command') or cohort not in ('warm', 'controlled_cold', 'actual_idle'):
             raise ValueError('invalid benchmark cohort')
+        if run.get('capture_observed') is False:
+            if run.get('status') == 'delivered' or run.get('post_vad_ms') != 0: raise ValueError('invalid uncaptured result')
+            continue
+        if cohort == 'warm':
+            validate_warm_observation(run.get('warm_observation'), run.get('uid'))
         duration, endpoint = run.get('post_vad_ms'), run.get('stop_to_stage2_done_us')
-        if type(duration) is not int or duration < 0 or run.get('status') == 'cancelled':
+        if run.get('status') == 'cancelled':
+            continue
+        if type(duration) is not int or duration < 0:
             raise ValueError('missing benchmark eligibility')
         if duration == 0:
             _, eligible = completion([run], replay_pins)
             if eligible != 1:
-                raise ValueError('missing benchmark eligibility')
+                continue
             duration = run['eligibility_replay']['samples'] * 1000 // 16000
         if duration < 150:
-            raise ValueError('ineligible benchmark observation')
+            continue
         status = run.get('status')
         if not isinstance(status, str) or not status:
             raise ValueError('missing benchmark terminal status')
-        if endpoint is not None and (type(endpoint) is not int or endpoint < 0):
-            raise ValueError('invalid benchmark endpoint')
-        if status == 'delivered' and endpoint is None:
-            raise ValueError('missing successful stage endpoint')
+        validate_endpoint(run)
         if band != 'command':
             measured_band = 'short' if duration < 5000 else 'medium' if duration <= 15000 else 'long'
             if band != measured_band:
@@ -551,6 +994,7 @@ def benchmark(records, replay_pins=None):
                 raise ValueError('invalid long chunk observations')
             else:
                 complete_long[(cohort, band)] += 1
+                long_chunks[(cohort, band)].extend(durations)
         elif durations is not None:
             raise ValueError('unexpected chunk timing')
         if cohort != 'warm':
@@ -584,15 +1028,332 @@ def benchmark(records, replay_pins=None):
         if band == 'long':
             item['complete_chunk_sets'] = complete_long[(cohort, band)]
             item['missing_chunk_sets'] = missing_long[(cohort, band)]
+            chunk_samples = sorted(long_chunks[(cohort, band)])
+            item['chunk_samples_us'] = chunk_samples
+            if len(chunk_samples) >= 50:
+                item['chunk_p50_us'] = chunk_samples[math.ceil(0.50 * len(chunk_samples)) - 1]
+                item['chunk_p95_us'] = chunk_samples[math.ceil(0.95 * len(chunk_samples)) - 1]
         if len(points) >= 50:
             item['p50_us'], item['p95_us'] = rank(0.50), rank(0.95)
         result[cohort][band] = item
     return result
 
 
+def source_identity():
+    root = pathlib.Path(__file__).resolve().parents[2]
+    files = [root / 'Cargo.toml', root / 'Cargo.lock', root / 'models/reference-models.toml']
+    for directory in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'):
+        files.extend(path for path in (root / directory).rglob('*')
+                     if path.is_file() and not any(part in ('target', '__pycache__') or part.startswith('tmp') for part in path.relative_to(root).parts))
+    manifest = {str(path.relative_to(root)): file_digest(path) for path in sorted(set(files))}
+    return record_digest(manifest)
+
+
+def _digest_checked(value):
+    if not isinstance(value, dict) or value.get('digest') != record_digest({key: item for key, item in value.items() if key != 'digest'}):
+        raise ValueError('missing or altered observation')
+
+
+def _unchanged_packet_counters(before, after):
+    if not isinstance(before, dict) or not before or before != after:
+        return False
+    return all(isinstance(name, str) and name and isinstance(value, dict) and
+               all(type(value.get(key)) is int and value[key] >= 0 for key in ('rx_packets', 'tx_packets'))
+               for name, value in before.items())
+
+
+def _reference_collection(collection, baseline, build):
+    _digest_checked(collection)
+    provenance = collection.get('provenance')
+    if not isinstance(provenance, dict) or provenance.get('mode') != 'reference':
+        raise ValueError('controlled collection is not reference evidence')
+    validate_namespace_baseline(baseline, provenance)
+    if provenance.get('namespace_baseline_digest') != baseline['digest']:
+        raise ValueError('namespace baseline mismatch')
+    if provenance.get('cpu_model') != build['hardware']['cpu_model'] or provenance.get('boot_id') != build['hardware']['boot_id']:
+        raise ValueError('reference machine identity changed')
+    runner = provenance.get('runner')
+    if runner not in ('stream', 'paced') or provenance.get('binary_sha256') != build['executables'][runner] or provenance.get('asr_sha256') != build['executables']['asr']:
+        raise ValueError('worker identity mismatch')
+    if not _unchanged_packet_counters(collection.get('packet_before'), collection.get('packet_after')):
+        raise ValueError('packet evidence missing or nonzero')
+    samples = collection.get('process_samples')
+    if not isinstance(samples, list) or len(samples) < 2 or collection.get('sample_interval_ms') != 50:
+        raise ValueError('process observations missing')
+    seen_sockets = set()
+    previous = None
+    for sample in samples:
+        stamp = sample.get('monotonic_ns')
+        if sample.get('complete') is not True or type(stamp) is not int or (previous is not None and not 0 < stamp - previous <= 250_000_000):
+            raise ValueError('incomplete process sampling')
+        previous = stamp
+        processes = sample.get('processes')
+        if not isinstance(processes, list) or not processes:
+            raise ValueError('missing process tree')
+        for process in processes:
+            if (process.get('uid') != provenance['uid'] or process.get('userns_inode') != provenance['userns_inode'] or
+                process.get('netns_inode') != provenance['netns_inode'] or type(process.get('rss_bytes')) is not int or process['rss_bytes'] < 0 or
+                type(process.get('pid')) is not int or process['pid'] <= 0):
+                raise ValueError('invalid process identity or memory')
+        for name, entry in sample.get('sockets', {}).items():
+            if name not in ('asr.sock', 'llm.sock') or entry.get('socket') is not True or entry.get('mode') != 0o600 or entry.get('uid') != provenance['uid'] or type(entry.get('ino')) is not int or entry['ino'] <= 0:
+                raise ValueError('unsafe worker socket')
+            seen_sockets.add(name)
+    if seen_sockets != {'asr.sock', 'llm.sock'}:
+        raise ValueError('worker socket observation missing')
+    start, end = collection.get('started_ns'), collection.get('finished_ns')
+    if (type(start) is not int or type(end) is not int or end < start or
+        not 0 <= samples[0]['monotonic_ns'] - start <= 250_000_000 or
+        not 0 <= end - samples[-1]['monotonic_ns'] <= 250_000_000):
+        raise ValueError('process lifetime not sampled')
+    requests, results = collection.get('requests'), collection.get('results')
+    if not isinstance(requests, list) or not isinstance(results, list) or not requests or len(requests) != len(results):
+        raise ValueError('incomplete collection results')
+    ids = [item.get('id') for item in requests]
+    if any(type(x) is not int or x < 0 for x in ids) or ids != sorted(set(ids)) or [item.get('utterance_id') for item in results] != ids:
+        raise ValueError('collection correlation failed')
+    for request, result in zip(requests, results):
+        if (not isinstance(request.get('pcm_sha256'), str) or not HEX.fullmatch(request['pcm_sha256']) or
+            type(request.get('pcm_bytes')) is not int or not 0 <= request['pcm_bytes'] <= 3_840_000 or request['pcm_bytes'] % 2 or
+            (runner == 'paced' and (result.get('requested_samples') != request['pcm_bytes'] // 2 or
+             type(result.get('post_vad_ms')) is not int or result['post_vad_ms'] * 32 > request['pcm_bytes']))):
+            raise ValueError('invalid recorded PCM identity')
+        validate_endpoint(result)
+        if runner == 'paced' and result.get('status') == 'delivered' and result.get('capture_completed') is not True:
+            raise ValueError('delivered result without capture')
+        if runner == 'paced' and result.get('capture_completed') is True:
+            trigger, stopped, terminal = (result.get('pretrigger_monotonic_ns'), result.get('stop_monotonic_ns'), result.get('terminal_monotonic_ns'))
+            if any(type(value) is not int for value in (trigger, stopped, terminal)) or not start <= trigger <= stopped < terminal <= end:
+                raise ValueError('request monotonic interval invalid')
+    if runner == 'paced':
+        if any(result.get('cohort') != request.get('cohort') or result.get('mode') != request.get('mode') for request, result in zip(requests, results)):
+            raise ValueError('paced request mismatch')
+        validate_paced_sequence(results, provenance['uid'])
+    return dict(zip(ids, zip(requests, results)))
+
+
+def _reference_memory(collections, used_collections, bench_runs, build):
+    device_peak = owned_peak = active_rss = daemon_rss = 0
+    for index in used_collections:
+        collection = collections[index]; provenance = collection['provenance']
+        if provenance.get('gpu_monitor_sha256') != build['executables']['gpu_monitor'] or provenance.get('gpu_uuid') != build['gpu_uuid']:
+            raise ValueError('GPU monitor identity missing')
+        process_samples = collection['process_samples']; gpu_samples = collection.get('gpu_samples')
+        if not isinstance(gpu_samples, list) or len(gpu_samples) < 2:
+            raise ValueError('GPU observations missing')
+        if (not 0 <= gpu_samples[0].get('start_ns', -1) - collection['started_ns'] <= 3_000_000_000 or
+            not 0 <= collection['finished_ns'] - gpu_samples[-1].get('start_ns', -1) <= 3_000_000_000):
+            raise ValueError('GPU lifetime not sampled')
+        intervals = [(run.get('pretrigger_monotonic_ns'), run.get('terminal_monotonic_ns')) for run in bench_runs
+                     if int(run['id'].split(':', 1)[0]) == index and run.get('status') != 'cancelled']
+        if not intervals or any(type(a) is not int or type(b) is not int or a > b for a, b in intervals):
+            raise ValueError('missing active memory intervals')
+        active_samples = [sample for sample in process_samples if any(a <= sample['monotonic_ns'] <= b for a, b in intervals)]
+        if not active_samples: raise ValueError('active RSS missing')
+        for sample in active_samples:
+            processes = sample['processes']
+            active_rss = max(active_rss, sum(item['rss_bytes'] for item in processes))
+            daemon_rss = max(daemon_rss, processes[0]['rss_bytes'])
+        previous = None
+        stamps = [sample['monotonic_ns'] for sample in process_samples]
+        for gpu in gpu_samples:
+            start, end = gpu.get('start_ns'), gpu.get('end_ns')
+            if (type(start) is not int or type(end) is not int or not 0 <= end - start <= 500_000_000 or
+                (previous is not None and not 0 < start - previous <= 3_000_000_000) or
+                type(gpu.get('device_bytes')) is not int or gpu['device_bytes'] < 0 or not isinstance(gpu.get('process_bytes'), dict) or
+                gpu.get('product_name') != 'NVIDIA GeForce RTX 2050'):
+                raise ValueError('GPU sampling incomplete')
+            previous = start
+            middle = (start + end) // 2
+            position = bisect.bisect_left(stamps, middle)
+            candidates = process_samples[max(0, position - 1):min(len(stamps), position + 1)]
+            tree = min(candidates, key=lambda sample: abs(sample['monotonic_ns'] - middle))
+            if abs(tree['monotonic_ns'] - middle) > 250_000_000:
+                raise ValueError('GPU and process observations not concurrent')
+            allocations = gpu['process_bytes']
+            if any(not isinstance(pid, str) or not pid.isdecimal() or type(size) is not int or size < 0 for pid, size in allocations.items()):
+                raise ValueError('invalid GPU allocation')
+            device_peak = max(device_peak, gpu['device_bytes'])
+            owned_peak = max(owned_peak, sum(allocations.get(str(item['pid']), 0) for item in tree['processes']))
+    idle_samples = []
+    for run in bench_runs:
+        if run.get('cohort') != 'actual_idle': continue
+        index = int(run['id'].split(':', 1)[0]); target = run.get('pretrigger_monotonic_ns')
+        if type(target) is not int: raise ValueError('missing idle clock')
+        candidates = [sample for sample in collections[index]['process_samples']
+                      if 0 <= target - sample['monotonic_ns'] <= 250_000_000 and 'llm.sock' not in sample['sockets']]
+        if not candidates: raise ValueError('post-idle RSS not observed')
+        latest = max(candidates, key=lambda sample: sample['monotonic_ns'])
+        idle_samples.append(sum(item['rss_bytes'] for item in latest['processes']))
+    if not idle_samples:
+        raise ValueError('idle RSS missing')
+    if device_peak <= 0 or owned_peak <= 0 or owned_peak > device_peak:
+        raise ValueError('owned GPU allocation not observed')
+    return {'device_vram_sampled_peak_bytes': device_peak, 'owned_vram_sampled_peak_bytes': owned_peak,
+            'active_tree_rss_sampled_peak_bytes': active_rss, 'daemon_rss_sampled_peak_bytes': daemon_rss,
+            'idle_tree_rss_bytes': max(idle_samples)}
+
+
+def _verify_reference_evidence(evidence):
+    _digest_checked(evidence)
+    if evidence.get('schema') != 1:
+        raise ValueError('unknown evidence schema')
+    root = pathlib.Path(__file__).resolve().parents[2]
+    corpus_path = root / 'acceptance/fixtures/golden/corpus.json'
+    corpus = json.loads(corpus_path.read_text())
+    validate_corpus(corpus)
+    build = evidence['build']
+    if 'AMD Ryzen 7 7535HS' not in build['hardware']['cpu_model'] or not re.fullmatch(r'[0-9a-f-]{36}', build['hardware']['boot_id']):
+        raise ValueError('reference CPU identity missing')
+    manifest_path = root / 'models/reference-models.toml'
+    artifacts = tomllib.loads(manifest_path.read_text())['artifacts']
+    pins = {item['name']: item['sha256'] for item in artifacts}
+    if (build['source_sha256'] != source_identity() or build['corpus_sha256'] != file_digest(corpus_path) or
+        build['manifest_sha256'] != file_digest(manifest_path) or build['artifacts'] != pins or
+        not re.fullmatch(r'[0-9a-f]{40}', build['revision']) or not isinstance(build.get('source_build_attestation'), str) or not build['source_build_attestation'].strip()):
+        raise ValueError('source or artifact binding mismatch')
+    executables = build['executables']
+    executable_paths = build['executable_paths']
+    for role in ('stream', 'paced', 'asr', 'voldctl', 'at49', 'gpu_monitor', 'stage_driver'):
+        if not isinstance(executables.get(role), str) or not HEX.fullmatch(executables[role]):
+            raise ValueError('executable identity missing')
+        path = pathlib.Path(executable_paths[role])
+        if not path.is_absolute() or not path.is_file() or file_digest(path) != executables[role]:
+            raise ValueError('executable artifact unavailable or changed')
+    revision_check = subprocess.run(['git', 'cat-file', '-e', build['revision'] + '^{commit}'], cwd=root,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    if revision_check.returncode != 0:
+        raise ValueError('build revision unavailable')
+    baseline = evidence['namespace_baseline']
+    collections = evidence['collections']
+    if not isinstance(collections, list) or not collections:
+        raise ValueError('missing collections')
+    indexed = [_reference_collection(item, baseline, build) for item in collections]
+    expected_golden, expected_bench = set(), set()
+    for index, collection in enumerate(collections):
+        for request in collection['requests']:
+            key = (index, request['id'])
+            if request.get('cohort') == 'prime':
+                if 'case_id' in request or 'band' in request: raise ValueError('prime cannot be scored')
+                continue
+            if 'case_id' not in request and 'band' not in request:
+                raise ValueError('unclassified measured request')
+            if 'case_id' in request: expected_golden.add((*key, request['case_id']))
+            if 'band' in request: expected_bench.add((*key, request['band']))
+    golden_inventory = [(ref['collection'], ref['utterance_id'], ref['case_id']) for ref in evidence['golden_refs']]
+    bench_inventory = [(ref['collection'], ref['utterance_id'], ref['band']) for ref in evidence['benchmark_refs']]
+    if (len(golden_inventory) != len(set(golden_inventory)) or set(golden_inventory) != expected_golden or
+        len(bench_inventory) != len(set(bench_inventory)) or set(bench_inventory) != expected_bench):
+        raise ValueError('result inventory mismatch')
+    fixture_lengths = {}
+    for collection in collections:
+        for request in collection['requests']:
+            digest, length = request['pcm_sha256'], request['pcm_bytes']
+            if digest in fixture_lengths and fixture_lengths[digest] != length:
+                raise ValueError('inconsistent PCM digest and length')
+            fixture_lengths[digest] = length
+    def lookup(ref):
+        index, ident = ref['collection'], ref['utterance_id']
+        if type(index) is not int or not 0 <= index < len(indexed) or type(ident) is not int:
+            raise ValueError('invalid result reference')
+        return collections[index], *indexed[index][ident]
+    cases = {case['id']: case for case in corpus['clips']}
+    golden_runs, dictation_runs = [], {}
+    for ref in evidence['golden_refs']:
+        collection, request, result = lookup(ref)
+        case = cases[ref['case_id']]
+        if request.get('pcm_sha256') != case['pcm_sha256'] or request.get('pcm_bytes') != case['pcm_bytes'] or collection['provenance']['profile'] != case['profile'] or request.get('cohort') == 'prime':
+            raise ValueError('golden fixture binding mismatch')
+        row = {**result, 'case_id': case['id'], 'pcm_sha256': request['pcm_sha256']}
+        if 'eligibility_replay' in ref:
+            row['eligibility_replay'] = ref['eligibility_replay']; row['capture_observed'] = result.get('capture_completed') is True
+        golden_runs.append(row)
+        dictation_runs[(ref['collection'], ref['utterance_id'])] = row
+    golden = score_golden(corpus, golden_runs, evidence.get('replay_pins'))
+    rule = evidence['at33']; _digest_checked(rule)
+    if rule.get('kind') != 'at33_stage' or rule.get('binary_sha256') != executables['stage_driver'] or rule.get('corpus_sha256') != file_digest(corpus_path) or rule.get('source_sha256') != file_digest(root / 'acceptance/m1/driver/src/main.rs') or not verify_rule_runs(corpus, rule.get('rows')):
+        raise ValueError('Rule-Cleaner safety failed')
+    actual_raw = {run['case_id']: run['raw_asr'] for run in golden_runs}
+    if any(row['input'] != actual_raw[row['case_id']] for row in rule['rows']):
+        raise ValueError('Rule-Cleaner input is not the observed ASR')
+    faults = evidence['stage_faults']; _digest_checked(faults)
+    if faults.get('kind') != 'stage_faults' or faults.get('binary_sha256') != executables['stage_driver'] or faults.get('source_sha256') != file_digest(root / 'acceptance/m1/driver/src/main.rs'):
+        raise ValueError('fault runner identity mismatch')
+    a, b = faults['results']['at34c'], faults['results']['at43a']
+    if (a['asr_adapter'] != 'injected' or a['duration_ms'] < 60000 or len(words(a['input'])) <= 300 or a['input'] != a['output'] or a['requests'] != 0 or a['fallback_reason'] != 'llm_unavailable' or a['fallback_chunks'] != 1 or a['total_chunks'] != 1 or
+        b['asr_adapter'] != 'injected' or b['output'] != b['rule_output'] or 'REJECTED_CANARY' in b['output'] or b['fallback_reason'] != 'truncated' or b['fallback_chunks'] < 1 or b['completion_requests'] != 1):
+        raise ValueError('controlled stage fault failed')
+    models = evidence['offline_models']; _digest_checked(models)
+    if (models['kind'] != 'offline_models' or models['install_exit'] != 0 or models['verify_exit'] != 0 or
+        models['binary_sha256'] != executables['voldctl'] or models['pins_sha256'] != file_digest(manifest_path) or
+        not _unchanged_packet_counters(models['packet_before'], models['packet_after']) or models['namespace_baseline_digest'] != baseline['digest']):
+        raise ValueError('offline install/verify failed')
+    validate_namespace_baseline(baseline, models)
+    if any(models.get(key) != value for key, value in build['hardware'].items()):
+        raise ValueError('offline install machine mismatch')
+    at49 = evidence['at49']; _digest_checked(at49)
+    if (at49['kind'] != 'native_at49' or at49['binary_sha256'] != executables['at49'] or at49['worker_sha256'] != executables['asr'] or at49['pcm_sha256'] not in {case['pcm_sha256'] for case in corpus['clips']} or
+        at49['source_sha256'] != file_digest(root / 'acceptance/m1/driver/src/bin/at49.rs') or at49['switch_template_sha256'] != file_digest(root / 'acceptance/m1/at49_switch.py.in') or
+        at49['namespace_baseline_digest'] != baseline['digest'] or not _unchanged_packet_counters(at49['packet_before'], at49['packet_after']) or at49['first_status'] != 'asr_timeout' or at49['next_start'] != 'recording' or at49['second_status'] != 'delivered' or
+        any(at49.get(key) is not True for key in ('first_pcm_removed', 'second_pcm_removed', 'real_worker_exec', 'sockets_removed')) or
+        type(at49['request_to_terminal_us']) is not int or not 0 <= at49['request_to_terminal_us'] <= 4_000_000 or
+        type(at49['asr_stage_us']) is not int or not 0 <= at49['asr_stage_us'] <= 4_000_000):
+        raise ValueError('AT-49 failed')
+    validate_namespace_baseline(baseline, at49)
+    if any(at49.get(key) != value for key, value in build['hardware'].items()):
+        raise ValueError('AT-49 machine mismatch')
+    bench_runs, used_collections = [], set()
+    for ref in evidence['benchmark_refs']:
+        collection, request, result = lookup(ref)
+        if collection['provenance']['runner'] != 'paced' or request.get('cohort') == 'prime':
+            raise ValueError('invalid benchmark provenance')
+        if result.get('status') != 'cancelled' and result.get('capture_observed') is not False and (result.get('capture_completed') is not True or result.get('paced_capture_us', -1) < result.get('requested_samples', 0) * 1_000_000 // 16_000):
+            raise ValueError('unpaced capture')
+        used_collections.add(ref['collection'])
+        row = {**result, 'id': f"{ref['collection']}:{ref['utterance_id']}", 'band': ref['band'],
+               'uid': collection['provenance']['uid'], 'pcm_sha256': request['pcm_sha256']}
+        if 'eligibility_replay' in ref:
+            row['eligibility_replay'] = ref['eligibility_replay']; row['capture_observed'] = result.get('capture_completed') is True
+        bench_runs.append(row)
+        if ref['band'] != 'command':
+            key = (ref['collection'], ref['utterance_id'])
+            if key in dictation_runs and dictation_runs[key].get('eligibility_replay') != row.get('eligibility_replay'):
+                raise ValueError('inconsistent replay reference')
+            dictation_runs[key] = row
+    overall_completion = completion_report(dictation_runs, evidence.get('replay_pins'))
+    if not golden['accuracy_pass'] or not overall_completion['pass']:
+        return {'reference_pass': False, 'status': 'accuracy or completion failed', 'golden': golden, 'completion': overall_completion}
+    try:
+        timings = benchmark(bench_runs, evidence.get('replay_pins'))
+        memory = _reference_memory(collections, used_collections, bench_runs, build)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return {'reference_pass': False, 'status': 'missing benchmark observations', 'golden': golden, 'completion': overall_completion}
+    decisions = evidence['decisions']
+    if decisions.get('oq01') != '0.5B-cpu':
+        raise ValueError('OQ-01 unresolved for passing 0.5B')
+    figures = {'warm_short_p50': timings['warm']['short']['p50_us'], 'warm_short_p95': timings['warm']['short']['p95_us'],
+               'warm_medium_p50': timings['warm']['medium']['p50_us'], 'warm_medium_p95': timings['warm']['medium']['p95_us'],
+               'warm_long_p50': timings['warm']['long']['p50_us'], 'warm_long_p95': timings['warm']['long']['p95_us'],
+               'warm_long_chunk_p50': timings['warm']['long']['chunk_p50_us'], 'warm_long_chunk_p95': timings['warm']['long']['chunk_p95_us'],
+               'warm_command_p50': timings['warm']['command']['p50_us'], 'warm_command_p95': timings['warm']['command']['p95_us'],
+               'cold_p50': timings['controlled_cold']['short']['p50_us'], 'cold_p95': timings['controlled_cold']['short']['p95_us'],
+               'actual_idle_samples': timings['actual_idle']['short']['samples_us'], **memory}
+    pending = []
+    for name, value in figures.items():
+        decision = decisions['oq03'][name]
+        if decision.get('disposition') not in ('accepted', 'optimize', 'optimization_completed') or decision.get('measurement_digest') != record_digest({'name': name, 'value': value}) or not isinstance(decision.get('owner'), str) or not decision['owner'].strip():
+            raise ValueError('missing or mismatched owner disposition')
+        if decision['disposition'] == 'optimization_completed' and (not isinstance(decision.get('prior_measurement_digest'), str) or not HEX.fullmatch(decision['prior_measurement_digest']) or decision['prior_measurement_digest'] == decision['measurement_digest'] or not isinstance(decision.get('resolution'), str) or not decision['resolution'].strip()):
+            raise ValueError('optimized measurement lacks revision evidence')
+        if decision['disposition'] == 'optimize': pending.append(name)
+    return {'reference_pass': not pending, 'status': 'optimization pending' if pending else 'verified',
+            'golden': golden, 'completion': overall_completion, 'timings': timings, 'memory': memory, 'pending_optimization': pending}
+
+
 def verify_evidence(evidence):
-    # A reference gate can only pass after each required independent evidence
-    # class and owner decision is present. Empty/self-test data never qualifies.
     if not isinstance(evidence, dict) or evidence.get('mode') != 'reference':
         return {'reference_pass': False, 'status': 'missing reference evidence'}
-    return {'reference_pass': False, 'status': 'missing independently verified measurements'}
+    try:
+        return _verify_reference_evidence(evidence)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        return {'reference_pass': False, 'status': 'invalid or incomplete reference evidence'}

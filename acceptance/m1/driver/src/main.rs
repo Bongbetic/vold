@@ -79,7 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mode = value["mode"].as_str().ok_or("invalid mode")?;
         let availability = match mode {
-            "disabled" => LlmAvailability::Disabled,
+            "disabled" | "stage_disabled" => LlmAvailability::Disabled,
             "unavailable" | "command_unavailable" | "stage_unavailable" => {
                 LlmAvailability::Unavailable
             }
@@ -95,7 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("invalid duration".into());
         }
         let deadline = Deadline(Instant::now() + Duration::from_secs(10));
-        let result = if mode == "stage_unavailable" || mode == "stage_ready" {
+        let result = if matches!(mode, "stage_unavailable" | "stage_ready" | "stage_disabled") {
             let runtime = value["runtime"].as_str().ok_or("missing runtime")?;
             if !std::path::Path::new(runtime).is_absolute() || !socket.is_absolute() {
                 return Err("invalid runtime".into());

@@ -1,0 +1,119 @@
+"""Synthetic schema tests only; not reference observations."""
+import copy, json, os, pathlib, subprocess, tempfile, tomllib, unittest
+from types import SimpleNamespace
+from unittest import mock
+import assemble
+import harness
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+def seal(v):
+    v['digest'] = harness.record_digest({k:x for k,x in v.items() if k != 'digest'})
+    return v
+
+def synthetic_package():
+    cp = ROOT/'acceptance/fixtures/golden/corpus.json'; corpus = json.loads(cp.read_text()); mp = ROOT/'models/reference-models.toml'
+    pins = {x['name']:x['sha256'] for x in tomllib.loads(mp.read_text())['artifacts']}; h = harness.file_digest('/usr/bin/true')
+    roles=('stream','paced','asr','voldctl','at49','gpu_monitor','stage_driver')
+    revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    hardware={'cpu_model':'AMD Ryzen 7 7535HS with Radeon Graphics','boot_id':'1'*36}
+    build = {'source_sha256':harness.source_identity(),'corpus_sha256':harness.file_digest(cp),'manifest_sha256':harness.file_digest(mp),'artifacts':pins,'revision':revision,'source_build_attestation':'synthetic schema test','gpu_uuid':'GPU-aaaa','hardware':hardware,'executables':{x:h for x in roles},'executable_paths':{x:'/usr/bin/true' for x in roles}}
+    base=seal({'schema':1,'uid':123,'userns_inode':10,'netns_inode':20}); ns={'uid':123,'userns_inode':10,'netns_inode':30,'namespace_baseline_digest':base['digest']}
+    packets={'lo':{'rx_packets':0,'tx_packets':0}}; sock={'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
+    workers={'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10},'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
+    warm={'prime_id':1,'cold_notice':False,'sockets':{'asr':sock,'llm':sock},'workers':workers}
+    proc={'pid':11,'uid':123,'netns_inode':30,'userns_inode':10,'rss_bytes':1048576}
+    samples=[{'monotonic_ns':t,'complete':True,'processes':[proc],'sockets':{'asr.sock':sock,**({'llm.sock':sock} if t == 1000000000 else {})}} for t in (1000000000,1050000000,1100000000)]
+    gpu=[{'start_ns':t,'end_ns':t+1000,'device_bytes':17*1048576,'process_bytes':{'11':8*1048576},'product_name':'NVIDIA GeForce RTX 2050'} for t in (1000000000,1050000000)]
+    collections=[]; golden=[]; bench=[]
+    for profile in ('default','code','prompt','document'):
+        idx=len(collections); prov={'mode':'reference','runner':'paced',**ns,**hardware,'binary_sha256':h,'asr_sha256':h,'profile':profile,'gpu_monitor_sha256':h,'gpu_uuid':'GPU-aaaa'}
+        requests=[{'id':1,'mode':'dictation','cohort':'prime','pcm_sha256':corpus['clips'][0]['pcm_sha256'],'pcm_bytes':corpus['clips'][0]['pcm_bytes']}]
+        results=[{'utterance_id':1,'mode':'dictation','cohort':'prime','status':'delivered','fallback_reason':None,'post_vad_ms':1000,'requested_samples':corpus['clips'][0]['pcm_bytes']//2,'stop_to_stage2_done_us':100000,'stop_to_terminal_ms':110,'capture_completed':True,'pretrigger_monotonic_ns':1000000000,'stop_monotonic_ns':1000000000,'terminal_monotonic_ns':1100000000,'terminal_sockets':warm['sockets'],'terminal_workers':workers}]
+        def add(case, cohort='warm', band='short', mode='dictation'):
+            n=len(requests)+1; requests.append({'id':n,'mode':mode,'cohort':cohort,'pcm_sha256':case['pcm_sha256'],'pcm_bytes':case['pcm_bytes']})
+            start=1050000000 if cohort=='actual_idle' else 1000000000
+            results.append({'utterance_id':n,'mode':mode,'cohort':cohort,'status':'delivered','raw_asr':case['asr_reference'],'text':case['oracle'],'fallback_reason':None,'post_vad_ms':{'short':1000,'medium':5000,'long':16000,'command':1000}[band],'total_chunks':0 if mode=='command' else 1,'fallback_chunks':0,'stop_to_stage2_done_us':100000,'chunk_durations_us':[90000] if band=='long' else None,'capture_completed':True,'requested_samples':case['pcm_bytes']//2,'paced_capture_us':case['pcm_bytes']*1000000//32000,'pretrigger_monotonic_ns':start,'stop_monotonic_ns':start,'terminal_monotonic_ns':start+100000000,'warm_observation':warm,'unload_confirmed':True,'idle_elapsed_ms':600000})
+            return n
+        for case in (x for x in corpus['clips'] if x['profile']==profile):
+            ident=add(case); requests[-1]['case_id']=case['id']; golden.append({'collection':idx,'utterance_id':ident,'case_id':case['id']})
+        if profile=='default':
+            for band in ('short','medium','long','command'):
+                for _ in range(50):
+                    ident=add(corpus['clips'][0],band=band,mode='command' if band=='command' else 'dictation')
+                    if band in ('medium','long'):
+                        requests[-1]['pcm_bytes'] = results[-1]['post_vad_ms'] * 32
+                        requests[-1]['pcm_sha256'] = ('c' if band == 'medium' else 'd') * 64
+                        results[-1]['requested_samples'] = requests[-1]['pcm_bytes']//2
+                        results[-1]['paced_capture_us'] = results[-1]['post_vad_ms'] * 1000
+                    requests[-1]['band']=band
+                    bench.append({'collection':idx,'utterance_id':ident,'band':band})
+            for cohort,count in (('controlled_cold',50),('actual_idle',1)):
+                for _ in range(count):
+                    ident=add(corpus['clips'][0],cohort=cohort); requests[-1]['band']='short'; bench.append({'collection':idx,'utterance_id':ident,'band':'short'})
+        collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000,'finished_ns':1150000000,'process_samples':samples,'gpu_samples':gpu,'requests':requests,'results':results}))
+    rows=[{'case_id':c['id'],'input':c['asr_reference'],'first':c['asr_reference'],'second':c['asr_reference'],'fallback_chunks':0,'asr_adapter':'injected','requests':0} for c in corpus['clips']]
+    source=harness.file_digest(ROOT/'acceptance/m1/driver/src/main.rs'); rule=seal({'kind':'at33_stage','rows':rows,'corpus_sha256':build['corpus_sha256'],'source_sha256':source,'binary_sha256':h})
+    text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text,'requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
+    models=seal({'kind':'offline_models','install_exit':0,'verify_exit':0,'binary_sha256':h,'pins_sha256':build['manifest_sha256'],'packet_before':packets,'packet_after':packets,**ns,**hardware})
+    at49=seal({'kind':'native_at49','binary_sha256':h,'worker_sha256':h,'pcm_sha256':corpus['clips'][0]['pcm_sha256'],'source_sha256':harness.file_digest(ROOT/'acceptance/m1/driver/src/bin/at49.rs'),'switch_template_sha256':harness.file_digest(ROOT/'acceptance/m1/at49_switch.py.in'),'packet_before':packets,'packet_after':packets,'first_status':'asr_timeout','next_start':'recording','second_status':'delivered','first_pcm_removed':True,'second_pcm_removed':True,'real_worker_exec':True,'sockets_removed':True,'request_to_terminal_us':3950000,'asr_stage_us':3950000,**ns,**hardware})
+    figs={x:100000 for x in ('warm_short_p50','warm_short_p95','warm_medium_p50','warm_medium_p95','warm_long_p50','warm_long_p95','warm_command_p50','warm_command_p95','cold_p50','cold_p95')}
+    figs.update(warm_long_chunk_p50=90000,warm_long_chunk_p95=90000,actual_idle_samples=[100000])
+    figs.update(device_vram_sampled_peak_bytes=17*1048576,owned_vram_sampled_peak_bytes=8*1048576,active_tree_rss_sampled_peak_bytes=1048576,daemon_rss_sampled_peak_bytes=1048576,idle_tree_rss_bytes=1048576)
+    decisions={'oq01':'0.5B-cpu','oq03':{k:{'disposition':'accepted','owner':'schema test','measurement_digest':harness.record_digest({'name':k,'value':v})} for k,v in figs.items()}}
+    return seal({'schema':1,'mode':'self_test','build':build,'namespace_baseline':base,'collections':collections,'golden_refs':golden,'benchmark_refs':bench,'at33':rule,'stage_faults':faults,'offline_models':models,'at49':at49,'decisions':decisions})
+
+def schema_only(package):
+    try:
+        with mock.patch('harness.validate_cold_observation', return_value=True):
+            return harness._verify_reference_evidence(package)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        return {'reference_pass':False,'status':'invalid or incomplete reference evidence'}
+
+class EvidenceSchemaTests(unittest.TestCase):
+    def test_private_snapshot_and_observation_permissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=pathlib.Path(temp); args=SimpleNamespace(directory=root,output='build.json',gpu_uuid='GPU-aaaa',attestation='controlled test',
+                **{role:pathlib.Path('/usr/bin/true') for role in assemble.ROLES})
+            with mock.patch('builtins.print'):
+                assemble.snapshot(args)
+            path=root/'build.json'; build=assemble.read_private(path)
+            self.assertEqual(build['source_sha256'],harness.source_identity())
+            self.assertEqual(os.stat(path).st_mode & 0o777,0o600)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError): assemble.read_private(path)
+            (root/'link').symlink_to(path)
+            with self.assertRaises(OSError): assemble.read_private(root/'link')
+
+    def test_positive_and_corrupted_synthetic_packages(self):
+        package=synthetic_package(); self.assertFalse(harness.verify_evidence(package)['reference_pass'])
+        passed=schema_only(package); self.assertTrue(passed['reference_pass'])
+        self.assertEqual((passed['completion']['completed'], passed['completion']['eligible']), (331, 331))
+        reused=copy.deepcopy(package); ref=reused['golden_refs'][0]; reused['collections'][ref['collection']]['requests'][ref['utterance_id']-1]['band']='short'; seal(reused['collections'][ref['collection']]); reused['benchmark_refs'].append({'collection':ref['collection'],'utterance_id':ref['utterance_id'],'band':'short'})
+        self.assertEqual(schema_only(seal(reused))['completion']['eligible'],331)
+        failed=copy.deepcopy(package)
+        for row in [r for r in failed['collections'][0]['results'] if r.get('cohort')=='controlled_cold'][:40]:
+            row['fallback_chunks']=1; row['fallback_reason']='llm_unavailable'
+        seal(failed['collections'][0]); report=schema_only(seal(failed))
+        self.assertEqual(report['status'],'accuracy or completion failed'); self.assertTrue(report['golden']['accuracy_pass'])
+        self.assertEqual((report['completion']['completed'],report['completion']['eligible']),(291,331))
+        unconfirmed=copy.deepcopy(package)
+        cold=next(r for r in unconfirmed['collections'][0]['results'] if r.get('cohort')=='actual_idle')
+        cold['fallback_chunks']=1; cold['fallback_reason']='llm_unavailable'; cold['unload_confirmed']=None
+        seal(unconfirmed['collections'][0]); report=schema_only(seal(unconfirmed))
+        self.assertEqual(report['status'],'missing benchmark observations')
+        self.assertEqual((report['completion']['completed'],report['completion']['eligible']),(330,331))
+        bad=copy.deepcopy(package); bad['collections'][0]['results'][1]['text']='tampered'; self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        bad=copy.deepcopy(package); bad['decisions']['oq03']['warm_short_p95']['disposition']='optimize'; result=schema_only(seal(bad)); self.assertFalse(result['reference_pass']); self.assertEqual(result['status'],'optimization pending')
+        bad=copy.deepcopy(package); del bad['decisions']['oq03']['warm_short_p95']; self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        for change in ('drop', 'duplicate', 'unclassified'):
+            bad=copy.deepcopy(package)
+            if change=='drop': bad['benchmark_refs'].pop()
+            elif change=='duplicate': bad['benchmark_refs'].append(bad['benchmark_refs'][0])
+            else:
+                del bad['collections'][0]['requests'][-1]['band']; seal(bad['collections'][0])
+            self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        for fields in ({'status':'asr_timeout'}, {'stop_to_stage2_done_us':0}, {'stop_to_stage2_done_us':100001}):
+            bad=copy.deepcopy(package); bad['collections'][0]['results'][1].update(fields); seal(bad['collections'][0])
+            self.assertFalse(schema_only(seal(bad))['reference_pass'])
+        bad=copy.deepcopy(package); result=bad['collections'][0]['results'][1]
+        result['warm_observation']=copy.deepcopy(result['warm_observation']); result['warm_observation']['workers']['llm']['pid']=99
+        seal(bad['collections'][0]); self.assertFalse(schema_only(seal(bad))['reference_pass'])

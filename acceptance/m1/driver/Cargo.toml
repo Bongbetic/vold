@@ -23,3 +23,8 @@ required-features = ["native-capture"]
 name = "paced-reference"
 path = "src/bin/paced_reference.rs"
 required-features = ["native-capture"]
+
+[[bin]]
+name = "native-at49"
+path = "src/bin/at49.rs"
+required-features = ["native-capture"]
