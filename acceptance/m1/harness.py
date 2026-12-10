@@ -4,6 +4,7 @@ import collections
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -149,13 +150,13 @@ def completion(runs, replay_pins=None):
         if 'total_chunks' in run:
             total = run['total_chunks']
             reason = run.get('fallback_reason')
-            if type(total) is not int or total < fallback or (status == 'delivered' and total < 1) or (fallback > 0) != (reason is not None):
+            if type(total) is not int or total < fallback or (status == 'delivered' and run.get('band') != 'command' and total < 1) or (fallback > 0) != (reason is not None):
                 raise ValueError('inconsistent fallback observation')
         if duration == 0 and status in {'cuda_unavailable', 'asr_timeout', 'asr_crashed', 'asr_failed', 'failed'}:
             replay = run.get('eligibility_replay')
             if not isinstance(replay, dict) or not isinstance(replay_pins, dict) or run.get('capture_observed') is not True:
                 raise ValueError('missing eligible capture observation')
-            required = ('input_sha256', 'executable_sha256', 'model_sha256', 'runtime_sha256')
+            required = ('input_sha256', 'executable_sha256', 'model_sha256', 'runtime_sha256', 'source_sha256')
             if replay.get('kind') != 'verified_silero_replay' or any(
                 not isinstance(replay.get(k), str) or not HEX.fullmatch(replay[k]) or replay[k] != replay_pins.get(k, run.get('pcm_sha256') if k == 'input_sha256' else None)
                 for k in required
@@ -308,10 +309,52 @@ def _process_sample(root_pid, runtime):
     return {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
 
 
-def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None):
+def collect_replay(binary, home, pcm, private_dir, pins, mode, baseline=None):
+    """Run a source-bound Silero replay separately from timed measurements."""
+    private = _private_directory(private_dir)
+    if mode not in ('reference', 'controlled') or any(not pathlib.Path(x).is_absolute() for x in (binary, home, pcm)):
+        raise ValueError('invalid replay arguments')
+    if mode == 'reference':
+        validate_namespace_baseline(baseline, namespace_observation())
+    source = pathlib.Path(__file__).parent / 'driver/src/bin/silero_replay.rs'
+    if not isinstance(pins, dict) or pins.get('source_sha256') != file_digest(source) or pins.get('input_sha256') != file_digest(pcm) or pins.get('executable_sha256') != file_digest(binary):
+        raise ValueError('replay input pins do not match')
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        fd = os.open(pathlib.Path(temp) / 'result.json', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            process = subprocess.run([str(binary), str(home), str(fd), str(pcm)], pass_fds=(fd,),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env={}, timeout=120)
+            if process.returncode != 0 or os.fstat(fd).st_size > 8192:
+                raise ValueError('eligibility replay failed')
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as stream:
+                result = json.load(stream)
+        finally:
+            os.close(fd)
+    expected_fields = {'kind', 'samples', 'input_sha256', 'executable_sha256', 'model_sha256', 'runtime_sha256'}
+    if not isinstance(result, dict) or set(result) != expected_fields or result.get('kind') != 'verified_silero_replay':
+        raise ValueError('invalid eligibility replay')
+    for key in ('input_sha256', 'executable_sha256', 'model_sha256', 'runtime_sha256'):
+        if not isinstance(result.get(key), str) or not HEX.fullmatch(result[key]) or result[key] != pins.get(key):
+            raise ValueError('replay identity mismatch')
+    if type(result['samples']) is not int or not 0 <= result['samples'] <= 1_920_000:
+        raise ValueError('invalid replay samples')
+    if file_digest(binary) != pins['executable_sha256'] or file_digest(pcm) != pins['input_sha256'] or file_digest(source) != pins['source_sha256']:
+        raise ValueError('replay input changed')
+    result['source_sha256'] = pins['source_sha256']
+    if mode == 'controlled':
+        result['kind'] = 'controlled_silero_replay'
+    result['digest'] = record_digest(result)
+    return result
+
+
+def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None, *, runner='stream', dictionary=None):
     """Run one persistent production stream; controlled fixtures are labelled separately."""
     if mode not in ('reference', 'controlled') or profile not in ('default', *PROFILES):
         raise ValueError('invalid collector mode')
+    if runner not in ('stream', 'paced') or (runner == 'paced' and (dictionary is None or not pathlib.Path(dictionary).is_absolute())):
+        raise ValueError('invalid runner')
     private = _private_directory(private_dir)
     for path in (binary, home, runtime, asr):
         if not pathlib.Path(path).is_absolute():
@@ -326,10 +369,14 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
         if type(ident) is not int or ident < 0 or not path.is_absolute() or not path.is_file() or file_digest(path) != request.get('pcm_sha256'):
             raise ValueError('invalid or altered fixture')
         ids.append(ident)
+        if runner == 'paced' and (request.get('mode') not in ('dictation', 'command') or request.get('cohort') not in ('warm', 'controlled_cold', 'actual_idle')):
+            raise ValueError('invalid paced request')
     if ids != sorted(set(ids)):
         raise ValueError('request IDs must be unique and increasing')
     binary_hash, asr_hash = file_digest(binary), file_digest(asr)
-    payload = ''.join(json.dumps({'id': item['id'], 'pcm_path': item['pcm_path']}) + '\n' for item in requests).encode()
+    dictionary_hash = file_digest(dictionary) if runner == 'paced' else None
+    keys = ('id', 'pcm_path', 'mode', 'cohort', 'source') if runner == 'paced' else ('id', 'pcm_path')
+    payload = ''.join(json.dumps({key: item[key] for key in keys if key in item}) + '\n' for item in requests).encode()
     if len(payload) > 4_000_000:
         raise ValueError('request batch too large')
     packet_before = _packet_snapshot()
@@ -337,7 +384,8 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
         result_path = pathlib.Path(temp) / 'results.ndjson'
         fd = os.open(result_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            command = [str(binary), '--reference-stream', str(home), str(runtime), str(asr), str(fd), profile]
+            command = ([str(binary), str(home), str(runtime), str(asr), str(fd), profile, str(dictionary)] if runner == 'paced' else
+                       [str(binary), '--reference-stream', str(home), str(runtime), str(asr), str(fd), profile])
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        pass_fds=(fd,), env={}, start_new_session=True)
             samples, stop_sampling = [], threading.Event()
@@ -350,7 +398,7 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
             monitor = threading.Thread(target=sample)
             monitor.start()
             try:
-                process.communicate(payload, timeout=max(30, len(requests) * 35))
+                process.communicate(payload, timeout=max(30, len(requests) * 160 + sum(620 for item in requests if item.get('cohort') == 'actual_idle')))
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()
@@ -370,10 +418,10 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
     packet_after = _packet_snapshot()
     if len(results) != len(requests) or [x.get('utterance_id') for x in results] != ids:
         raise ValueError('reference result correlation failed')
-    if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
+    if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or (runner == 'paced' and file_digest(dictionary) != dictionary_hash) or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
         raise ValueError('reference inputs changed during collection')
     return {'provenance': {'mode': mode, 'binary_sha256': binary_hash, 'asr_sha256': asr_hash,
-                           'profile': profile, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
+                           'profile': profile, 'runner': runner, 'dictionary_sha256': dictionary_hash, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
                            'userns_inode': os.stat('/proc/self/ns/user').st_ino, 'uid': os.geteuid()},
             'packet_before': packet_before, 'packet_after': packet_after,
             'sample_interval_ms': 50, 'process_samples': samples,
@@ -392,7 +440,7 @@ def run_driver(requests):
         result_path = pathlib.Path(temp) / 'result.ndjson'
         fd = os.open(result_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            command = ['cargo', 'run', '--quiet', '--offline', '--locked', '--manifest-path',
+            command = ['cargo', 'run', '--quiet', '--offline', '--locked', '--bin', 'vold-m1-driver', '--manifest-path',
                        str(root / 'driver' / 'Cargo.toml'), '--', str(fd)]
             process = subprocess.run(command, input=payload, pass_fds=(fd,),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
@@ -450,6 +498,90 @@ def score_golden(corpus, runs, replay_pins=None):
             'raw_wer_edits': edits, 'raw_wer_words': word_count, 'raw_wer_missing': missing_raw,
             'completed': completed, 'eligible': eligible,
             'completion_pass': eligible > 0 and completed * 10 >= eligible * 9}
+
+
+def benchmark(records, replay_pins=None):
+    if not isinstance(records, list):
+        raise ValueError('missing benchmark observations')
+    groups = collections.defaultdict(list)
+    missing = collections.Counter()
+    eligible_counts = collections.Counter()
+    complete_long = collections.Counter()
+    missing_long = collections.Counter()
+    seen = set()
+    for run in records:
+        if not isinstance(run, dict) or not isinstance(run.get('id'), str) or not run['id'] or run['id'] in seen:
+            raise ValueError('duplicate benchmark identifier')
+        seen.add(run['id'])
+        band, cohort = run.get('band'), run.get('cohort')
+        if band not in ('short', 'medium', 'long', 'command') or cohort not in ('warm', 'controlled_cold', 'actual_idle'):
+            raise ValueError('invalid benchmark cohort')
+        duration, endpoint = run.get('post_vad_ms'), run.get('stop_to_stage2_done_us')
+        if type(duration) is not int or duration < 0 or run.get('status') == 'cancelled':
+            raise ValueError('missing benchmark eligibility')
+        if duration == 0:
+            _, eligible = completion([run], replay_pins)
+            if eligible != 1:
+                raise ValueError('missing benchmark eligibility')
+            duration = run['eligibility_replay']['samples'] * 1000 // 16000
+        if duration < 150:
+            raise ValueError('ineligible benchmark observation')
+        status = run.get('status')
+        if not isinstance(status, str) or not status:
+            raise ValueError('missing benchmark terminal status')
+        if endpoint is not None and (type(endpoint) is not int or endpoint < 0):
+            raise ValueError('invalid benchmark endpoint')
+        if status == 'delivered' and endpoint is None:
+            raise ValueError('missing successful stage endpoint')
+        if band != 'command':
+            measured_band = 'short' if duration < 5000 else 'medium' if duration <= 15000 else 'long'
+            if band != measured_band:
+                raise ValueError('post-VAD band mismatch')
+        total, fallbacks = run.get('total_chunks'), run.get('fallback_chunks')
+        if type(total) is not int or total < 0 or (status == 'delivered' and band != 'command' and total < 1) or type(fallbacks) is not int or not 0 <= fallbacks <= total:
+            raise ValueError('invalid benchmark chunk counts')
+        durations = run.get('chunk_durations_us')
+        if band == 'command' and (total != 0 or fallbacks != 0):
+            raise ValueError('command must not invent dictation chunks')
+        if band == 'long' and endpoint is not None:
+            if durations is None:
+                missing_long[(cohort, band)] += 1
+            elif not isinstance(durations, list) or len(durations) != total or any(type(v) is not int or v < 0 for v in durations):
+                raise ValueError('invalid long chunk observations')
+            else:
+                complete_long[(cohort, band)] += 1
+        elif durations is not None:
+            raise ValueError('unexpected chunk timing')
+        if cohort != 'warm':
+            if run.get('unload_confirmed') is not True:
+                raise ValueError('cold unload not observed')
+            if cohort == 'actual_idle' and (type(run.get('idle_elapsed_ms')) is not int or run['idle_elapsed_ms'] < 600000):
+                raise ValueError('actual idle interval not observed')
+        eligible_counts[(cohort, band)] += 1
+        if endpoint is None:
+            missing[(cohort, band)] += 1
+        else:
+            groups[(cohort, band)].append(endpoint)
+    for band in ('short', 'medium', 'long', 'command'):
+        if len(groups[('warm', band)]) < 50:
+            raise ValueError('insufficient warm samples')
+    if complete_long[('warm', 'long')] < 50:
+        raise ValueError('insufficient complete long chunk observations')
+    if len(groups[('controlled_cold', 'short')]) < 50 or not groups[('actual_idle', 'short')]:
+        raise ValueError('missing distinct cold cohorts')
+    result = {'warm': {}, 'controlled_cold': {}, 'actual_idle': {}}
+    for (cohort, band), points in groups.items():
+        ordered = sorted(points)
+        rank = lambda p: ordered[math.ceil(p * len(ordered)) - 1]
+        item = {'count': len(points), 'eligible': eligible_counts[(cohort, band)],
+                'unobserved': missing[(cohort, band)], 'samples_us': ordered}
+        if band == 'long':
+            item['complete_chunk_sets'] = complete_long[(cohort, band)]
+            item['missing_chunk_sets'] = missing_long[(cohort, band)]
+        if len(points) >= 50:
+            item['p50_us'], item['p95_us'] = rank(0.50), rank(0.95)
+        result[cohort][band] = item
+    return result
 
 
 def verify_evidence(evidence):

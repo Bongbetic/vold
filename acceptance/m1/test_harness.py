@@ -104,7 +104,7 @@ class CorpusTests(unittest.TestCase):
 
     def test_early_warmup_failure_requires_bound_silero_replay(self):
         pins = {'input_sha256': 'a' * 64, 'executable_sha256': 'b' * 64,
-                'model_sha256': 'c' * 64, 'runtime_sha256': 'd' * 64}
+                'model_sha256': 'c' * 64, 'runtime_sha256': 'd' * 64, 'source_sha256': 'e' * 64}
         run = {'status': 'cuda_unavailable', 'post_vad_ms': 0, 'fallback_chunks': 0,
                'capture_observed': True, 'pcm_sha256': pins['input_sha256']}
         with self.assertRaises(ValueError):
@@ -127,7 +127,7 @@ class CorpusTests(unittest.TestCase):
                  'fallback_chunks': 0, 'total_chunks': 1, 'fallback_reason': None,
                  'raw_asr': c['asr_reference'], 'text': c['oracle']} for c in self.corpus['clips']]
         pins = {'input_sha256': self.corpus['clips'][0]['pcm_sha256'], 'executable_sha256': 'b' * 64,
-                'model_sha256': 'c' * 64, 'runtime_sha256': 'd' * 64}
+                'model_sha256': 'c' * 64, 'runtime_sha256': 'd' * 64, 'source_sha256': 'e' * 64}
         replay = {'kind': 'verified_silero_replay', 'samples': 2400, **pins}
         replay['digest'] = harness.record_digest(replay)
         runs[0].update(status='cuda_unavailable', post_vad_ms=0, total_chunks=0,
@@ -193,6 +193,35 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError): harness.parse_netdev('lo: 1 2')
         with self.assertRaises(ValueError): harness.parse_netdev('')
 
+    def test_paced_collector_preserves_command_and_idle_cohort(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            base = pathlib.Path(temp); exe = base / 'runner'; dictionary = base / 'dictionary.json'
+            exe.write_text('#!/usr/bin/python3\nimport json,os,sys\nf=os.fdopen(int(sys.argv[4]),"w")\nfor line in sys.stdin:\n q=json.loads(line);f.write(json.dumps({"utterance_id":q["id"],"mode":q["mode"],"cohort":q["cohort"],"total_chunks":0,"chunk_durations_us":None})+"\\n");f.flush()\n')
+            exe.chmod(0o700); dictionary.write_text('[]')
+            pcm = base / 'x.pcm'; pcm.write_bytes(b'\0' * 4800)
+            requests = [{'id': 1, 'pcm_path': str(pcm), 'pcm_sha256': harness.file_digest(pcm), 'mode': 'command', 'cohort': 'actual_idle'}]
+            result = harness.collect_stream(exe, base, base, exe, 'code', requests, base, 'controlled', runner='paced', dictionary=dictionary)
+            self.assertEqual((result['results'][0]['cohort'], result['results'][0]['total_chunks'], result['results'][0]['chunk_durations_us']), ('actual_idle', 0, None))
+            self.assertEqual(result['provenance']['dictionary_sha256'], harness.file_digest(dictionary))
+            requests[0]['cohort'] = 'invented'
+            with self.assertRaises(ValueError):
+                harness.collect_stream(exe, base, base, exe, 'code', requests, base, 'controlled', runner='paced', dictionary=dictionary)
+
+    def test_controlled_replay_is_bound_but_not_reference_eligible(self):
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            base = pathlib.Path(temp); pcm = base / 'x.pcm'; pcm.write_bytes(b'\0' * 4800)
+            exe = base / 'fake-replay'
+            exe.write_text('#!/usr/bin/python3\nimport hashlib,json,os,sys\nh=lambda p:hashlib.sha256(open(p,"rb").read()).hexdigest()\nf=os.fdopen(int(sys.argv[2]),"w");json.dump({"kind":"verified_silero_replay","samples":2400,"input_sha256":h(sys.argv[3]),"executable_sha256":h(sys.argv[0]),"model_sha256":"' + 'c'*64 + '","runtime_sha256":"' + 'd'*64 + '"},f);f.write("\\n");f.close()\n')
+            exe.chmod(0o700)
+            pins = {'input_sha256': harness.file_digest(pcm), 'executable_sha256': harness.file_digest(exe),
+                    'model_sha256': 'c'*64, 'runtime_sha256': 'd'*64,
+                    'source_sha256': harness.file_digest(pathlib.Path(__file__).parent / 'driver/src/bin/silero_replay.rs')}
+            result = harness.collect_replay(exe, base, pcm, base, pins, 'controlled')
+            self.assertEqual(result['kind'], 'controlled_silero_replay')
+            run = {'status':'cuda_unavailable','post_vad_ms':0,'fallback_chunks':0,
+                   'capture_observed':True,'pcm_sha256':pins['input_sha256'],'eligibility_replay':result}
+            with self.assertRaises(ValueError): harness.completion([run], pins)
+
     def test_namespace_baseline_requires_same_uid_and_user_namespace(self):
         base = {'schema': 1, 'uid': 1000, 'userns_inode': 101, 'netns_inode': 202}
         base['digest'] = harness.record_digest(base)
@@ -202,6 +231,101 @@ class CorpusTests(unittest.TestCase):
             with self.assertRaises(ValueError): harness.validate_namespace_baseline(base, changed)
         base['netns_inode'] = 999
         with self.assertRaises(ValueError): harness.validate_namespace_baseline(base, isolated)
+
+    def test_benchmark_requires_complete_typed_samples_and_separates_cold_cohorts(self):
+        records = []
+        for band, ms in [('short', 1000), ('medium', 5000), ('long', 16000), ('command', 1000)]:
+            for i in range(50):
+                records.append({'id': f'{band}-{i}', 'band': band, 'cohort': 'warm', 'status': 'delivered',
+                                'post_vad_ms': ms, 'stop_to_stage2_done_us': 100000 + i, 'total_chunks': 0 if band == 'command' else 1,
+                                'fallback_chunks': 0, 'chunk_durations_us': [90000] if band == 'long' else None})
+        for i in range(50):
+            records.append({'id': f'cold-{i}', 'band': 'short', 'cohort': 'controlled_cold', 'status': 'delivered',
+                            'post_vad_ms': 1000, 'stop_to_stage2_done_us': 200000, 'total_chunks': 1,
+                            'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True})
+        records.append({'id': 'actual-1', 'band': 'short', 'cohort': 'actual_idle', 'status': 'delivered',
+                        'post_vad_ms': 1000, 'stop_to_stage2_done_us': 300000, 'total_chunks': 1,
+                        'fallback_chunks': 0, 'chunk_durations_us': None, 'unload_confirmed': True, 'idle_elapsed_ms': 600000})
+        metrics = harness.benchmark(records)
+        extra = {'id': 'short-failed', 'band': 'short', 'cohort': 'warm', 'status': 'asr_timeout',
+                 'post_vad_ms': 1000, 'stop_to_stage2_done_us': None, 'total_chunks': 0,
+                 'fallback_chunks': 0, 'chunk_durations_us': None}
+        with_failure = harness.benchmark(records + [extra])
+        self.assertEqual(with_failure['warm']['short']['eligible'], 51)
+        self.assertEqual(with_failure['warm']['short']['unobserved'], 1)
+        pins = {'input_sha256': 'a' * 64, 'executable_sha256': 'b' * 64,
+                'model_sha256': 'c' * 64, 'runtime_sha256': 'd' * 64, 'source_sha256': 'e' * 64}
+        replay = {'kind': 'verified_silero_replay', 'samples': 16000, **pins}
+        replay['digest'] = harness.record_digest(replay)
+        early = {**extra, 'id': 'early', 'post_vad_ms': 0, 'capture_observed': True,
+                 'pcm_sha256': pins['input_sha256'], 'eligibility_replay': replay}
+        replayed = harness.benchmark(records + [early], pins)
+        self.assertEqual(replayed['warm']['short']['eligible'], 51)
+        self.assertEqual(replayed['warm']['short']['unobserved'], 1)
+
+        self.assertEqual(metrics['warm']['short']['count'], 50)
+        self.assertEqual(metrics['controlled_cold']['short']['count'], 50)
+        self.assertEqual(metrics['actual_idle']['short']['count'], 1)
+        self.assertNotIn('p95_us', metrics['actual_idle']['short'])
+        self.assertEqual(metrics['actual_idle']['short']['samples_us'], [300000])
+        missing_long = {**records[100], 'id': 'missing-long', 'chunk_durations_us': None, 'fallback_chunks': 1}
+        with_missing = harness.benchmark(records + [missing_long])
+        self.assertEqual(with_missing['warm']['long']['missing_chunk_sets'], 1)
+        self.assertEqual(metrics['warm']['short']['p95_us'], 100047)
+        with self.assertRaises(ValueError): harness.benchmark(records[1:])
+        corrupted = copy.deepcopy(records); corrupted[100]['chunk_durations_us'] = None
+        with self.assertRaises(ValueError): harness.benchmark(corrupted)
+
+    def test_at34c_uses_stage_pipeline_and_never_connects_unavailable_socket(self):
+        import socket
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            root = pathlib.Path(temp); server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(root / 'llm.sock')); server.listen(1); server.setblocking(False)
+            try:
+                text = ' '.join(['word'] * 450)
+                result, = harness.run_driver([{'id': 34, 'mode': 'stage_unavailable', 'profile': 'prompt',
+                                               'text': text, 'duration_ms': 70000,
+                                               'runtime': str(root), 'socket': str(root / 'llm.sock')}])
+                self.assertEqual(result['text'], text)
+                self.assertEqual((result['total_chunks'], result['fallback_chunks'], result['fallback_reason']), (1, 1, 'llm_unavailable'))
+                with self.assertRaises(BlockingIOError): server.accept()
+            finally:
+                server.close()
+
+    def test_at43a_stage_discards_truncated_reply(self):
+        import socket, threading
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            root = pathlib.Path(temp); server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(root / 'llm.sock')); os.chmod(root / 'llm.sock', 0o600); server.listen(8); server.settimeout(5)
+            paths = []
+            def serve():
+                try:
+                    while True:
+                        conn, _ = server.accept()
+                        with conn:
+                            data = b''
+                            while b'\r\n\r\n' not in data: data += conn.recv(4096)
+                            header, body = data.split(b'\r\n\r\n', 1)
+                            n = next(int(line.split(b':', 1)[1]) for line in header.split(b'\r\n') if line.lower().startswith(b'content-length:'))
+                            while len(body) < n: body += conn.recv(4096)
+                            path = header.split(b' ')[1].decode(); paths.append(path)
+                            if path == '/tokenize': answer = {'tokens': [1, 2, 3]}
+                            elif path == '/apply-template': answer = {'prompt': 'rendered'}
+                            elif path == '/v1/chat/completions': answer = {'choices':[{'message':{'content':'REJECTED_CANARY'},'finish_reason':'length'}]}
+                            else: raise AssertionError('unexpected endpoint')
+                            payload = json.dumps(answer).encode(); conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: '+str(len(payload)).encode()+b'\r\nConnection: close\r\n\r\n'+payload)
+                            if path == '/v1/chat/completions': break
+                finally: server.close()
+            thread = threading.Thread(target=serve); thread.start()
+            result, = harness.run_driver([{'id': 43, 'mode': 'stage_ready', 'profile': 'prompt',
+                                           'text': 'um, safe text', 'duration_ms': 2000,
+                                           'runtime': str(root), 'socket': str(root / 'llm.sock')}])
+            thread.join(timeout=6); self.assertFalse(thread.is_alive())
+            self.assertEqual(result['text'], 'safe text')
+            self.assertNotIn('REJECTED_CANARY', result['text'])
+            self.assertEqual(result['fallback_reason'], 'truncated')
+            self.assertEqual(result['fallback_chunks'], 1)
+            self.assertEqual(paths.count('/v1/chat/completions'), 1)
 
     def test_missing_reference_data_never_passes(self):
         report = harness.verify_evidence({})

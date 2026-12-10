@@ -9,3 +9,17 @@ edition = "2021"
 vold = { path = "../../../crates/vold" }
 serde_json = "=1.0.145"
 libc = "=0.2.186"
+sha2 = "=0.10.9"
+
+[features]
+native-capture = ["vold/native-capture"]
+
+[[bin]]
+name = "silero-replay"
+path = "src/bin/silero_replay.rs"
+required-features = ["native-capture"]
+
+[[bin]]
+name = "paced-reference"
+path = "src/bin/paced_reference.rs"
+required-features = ["native-capture"]
