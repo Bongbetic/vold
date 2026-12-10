@@ -24,6 +24,7 @@ pub struct CleanupPipeline {
     progress: Vec<(usize, usize)>,
     progress_handler: Option<Box<dyn FnMut(usize, usize) + Send>>,
     cancellation: CancellationHandle,
+    chunk_durations: Vec<Duration>,
 }
 impl CleanupPipeline {
     pub fn new(
@@ -42,7 +43,12 @@ impl CleanupPipeline {
             progress: Vec::new(),
             progress_handler: None,
             cancellation: CancellationHandle::new(),
+            chunk_durations: Vec::new(),
         }
+    }
+    /// Completed long-chunk intervals, excluding the global chunk-planning pass.
+    pub(crate) fn chunk_durations(&self) -> &[Duration] {
+        &self.chunk_durations
     }
     pub fn progress(&self) -> &[(usize, usize)] {
         &self.progress
@@ -187,7 +193,10 @@ impl CleanupPipeline {
                 handler(i + 1, total);
             }
             let part = whole.slice(begin, end);
-            let limit = Instant::now()
+            // This is the existing per-chunk deadline anchor; global planning
+            // and slice construction precede it.
+            let chunk_started = Instant::now();
+            let limit = chunk_started
                 .checked_add(Duration::from_secs(6))
                 .unwrap_or(total_deadline)
                 .min(total_deadline);
@@ -240,6 +249,7 @@ impl CleanupPipeline {
             {
                 text.pop();
             }
+            self.chunk_durations.push(chunk_started.elapsed());
             chunks.push(ChunkResult {
                 text,
                 fallback_reason: failure,
@@ -300,6 +310,7 @@ impl CleanupPipeline {
         deadline: Option<Deadline>,
     ) -> Result<UtteranceResult, PreparationError> {
         self.progress.clear();
+        self.chunk_durations.clear();
         if self.cancellation.is_cancelled() {
             return Err(PreparationError::Cancelled);
         }
@@ -321,21 +332,25 @@ impl CleanupPipeline {
             .collect::<Vec<_>>();
         let band = dictation_budget(self.duration);
         let initial_deadline = bounded_deadline(start, band, deadline);
-        let completion = planner
-            .plan_matching(
-                self.prompt(),
-                prepared.input(),
-                transcript,
-                &candidates,
-                BudgetMode::Dictation(self.duration),
-                initial_deadline,
-            )
-            .and_then(|plan| plan.execute(&transport, initial_deadline));
+        let plan = planner.plan_matching(
+            self.prompt(),
+            prepared.input(),
+            transcript,
+            &candidates,
+            BudgetMode::Dictation(self.duration),
+            initial_deadline,
+        );
+        // A failed initial plan has not established an executable chunk.
+        let single_chunk_planned = plan.is_ok();
+        let completion = plan.and_then(|plan| plan.execute(&transport, initial_deadline));
         let value = match completion {
             Ok(output) => match prepared.finish(&output.text, &output.finish_reason) {
                 Ok(text) => {
                     if self.cancellation.is_cancelled() {
                         return Err(PreparationError::Cancelled);
+                    }
+                    if self.duration > Duration::from_secs(15) {
+                        self.chunk_durations.push(start.elapsed());
                     }
                     return Ok(UtteranceResult::Whole(ChunkResult {
                         text,
@@ -354,12 +369,16 @@ impl CleanupPipeline {
             }
             Err(e) => reason(e),
         };
-        self.fallback(
+        let result = self.fallback(
             id,
             transcript,
             deadline.unwrap_or(initial_deadline),
             Some(value),
-        )
+        );
+        if self.duration > Duration::from_secs(15) && single_chunk_planned && result.is_ok() {
+            self.chunk_durations.push(start.elapsed());
+        }
+        result
     }
     fn run_command_with_cap(
         &mut self,
