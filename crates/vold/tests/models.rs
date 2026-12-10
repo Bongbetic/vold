@@ -193,3 +193,92 @@ fn concurrent_installers_serialize_and_reject_changed_pins() {
     assert!(ModelProvisioner::verify(&store, wrong.artifacts()).is_err());
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn public_pin_identity_read_only_listing_and_aliases() {
+    use std::os::unix::fs::PermissionsExt;
+    use vold::models::{ModelArtifact, ModelProvisioner};
+    let base = std::env::temp_dir().join(format!("vold-public-regressions-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = base.join("source");
+    let parent = base.join("private");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(source.join("first.bin"), b"abc").unwrap();
+    fs::write(source.join("second.bin"), b"def").unwrap();
+    let pins = Manifest::parse(FIXTURE).unwrap();
+    let mut store = ModelStore::new(parent.join("models"), Manifest::parse(FIXTURE).unwrap());
+    assert!(store.list().unwrap().iter().all(|s| !s.verified));
+    assert!(store.verify().is_err());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    let clone_pin = |p: &ModelArtifact| ModelArtifact {
+        name: p.name.clone(),
+        revision: p.revision.clone(),
+        path: p.path.clone(),
+        sha256: p.sha256,
+        runtime_version: p.runtime_version.clone(),
+    };
+    let mut supplied: Vec<_> = pins.artifacts().iter().map(clone_pin).collect();
+    supplied[0].path = "first.bin/".into();
+    assert!(store.install_from_dir(&source, &supplied).is_err());
+    assert!(ModelProvisioner::verify(&store, &supplied).is_err());
+    supplied[0] = clone_pin(&pins.artifacts()[1]);
+    assert!(store.install_from_dir(&source, &supplied).is_err());
+    assert!(ModelProvisioner::verify(&store, &supplied).is_err());
+    assert!(store.install_from_dir(&parent, pins.artifacts()).is_err());
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    store.install_from_dir(&source, pins.artifacts()).unwrap();
+    assert!(store
+        .install_from_dir(&parent.join("models"), pins.artifacts())
+        .is_err());
+    fs::write(parent.join("models/foreign"), b"keep").unwrap();
+    assert!(store.list().unwrap().iter().all(|s| s.verified));
+    assert!(store.verify().is_err());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn abandoned_stage_collision_survives_process_boundary() {
+    use std::os::unix::fs::PermissionsExt;
+    use vold::models::ModelProvisioner;
+    if let Ok(base) = std::env::var("VOLD_COLLISION_CHILD") {
+        let base = std::path::Path::new(&base);
+        let abandoned = base
+            .join("private")
+            .join(format!(".vold-stage-{}-0", std::process::id()));
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("sentinel"), b"keep").unwrap();
+        let pins = Manifest::parse(FIXTURE).unwrap();
+        let mut store = ModelStore::new(
+            base.join("private/models"),
+            Manifest::parse(FIXTURE).unwrap(),
+        );
+        store
+            .install_from_dir(&base.join("source"), pins.artifacts())
+            .unwrap();
+        store.verify().unwrap();
+        assert_eq!(fs::read(abandoned.join("sentinel")).unwrap(), b"keep");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("vold-collision-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::create_dir(base.join("private")).unwrap();
+    fs::set_permissions(base.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(base.join("source")).unwrap();
+    fs::write(base.join("source/first.bin"), b"abc").unwrap();
+    fs::write(base.join("source/second.bin"), b"def").unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "abandoned_stage_collision_survives_process_boundary",
+        ])
+        .env("VOLD_COLLISION_CHILD", &base)
+        .status()
+        .unwrap();
+    assert!(result.success());
+    fs::remove_dir_all(base).unwrap();
+}

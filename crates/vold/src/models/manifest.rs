@@ -15,18 +15,21 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub enum ModelError {
     Verification,
     Io,
+    /// Publication succeeded, but syncing the parent failed; durability is uncertain.
+    PublishedSync,
 }
 impl ModelError {
     pub fn code(self) -> &'static str {
         match self {
             Self::Verification => "MODEL_VERIFY_FAILED",
             Self::Io => "MODEL_IO_ERROR",
+            Self::PublishedSync => "MODEL_PUBLISHED_SYNC_FAILED",
         }
     }
     pub fn exit_code(self) -> vold_contract::ExitCode {
         match self {
             Self::Verification => vold_contract::ExitCode::ModelVerifyFailed,
-            Self::Io => vold_contract::ExitCode::General,
+            Self::Io | Self::PublishedSync => vold_contract::ExitCode::General,
         }
     }
 }
@@ -117,6 +120,7 @@ fn hex_value(b: u8) -> u8 {
     }
 }
 
+/// Per-file result only; call `ModelStore::verify` for exact whole-generation validity.
 pub struct ModelStatus<'a> {
     pub artifact: &'a ModelArtifact,
     pub verified: bool,
@@ -133,6 +137,7 @@ impl ModelStore {
             manifest,
         }
     }
+    /// Lists every expected pin, including missing files; this does not validate inventory.
     pub fn list(&self) -> Result<Vec<ModelStatus<'_>>, ModelError> {
         super::transaction::list(self)
     }

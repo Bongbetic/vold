@@ -91,25 +91,8 @@ fn parent(store: &ModelStore) -> Result<(File, &OsStr), ModelError> {
 struct Lock(File);
 impl Lock {
     fn take(parent: &File, exclusive: bool) -> Result<Self, ModelError> {
-        let name = OsStr::new(".vold-models.lock");
-        let file = match openat(
-            parent,
-            name,
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        ) {
-            Ok(file) => {
-                file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                    .map_err(|_| ModelError::Io)?;
-                file
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                openat(parent, name, libc::O_RDWR | libc::O_NONBLOCK, 0)
-                    .map_err(|_| ModelError::Verification)?
-            }
-            Err(_) => return Err(ModelError::Io),
-        };
-        private_file(&file)?;
+        // Every participant locks the same already-open private parent inode.
+        let file = parent.try_clone().map_err(|_| ModelError::Io)?;
         if unsafe {
             libc::flock(
                 file.as_raw_fd(),
@@ -134,12 +117,13 @@ impl Drop for Lock {
     }
 }
 fn same(a: &[ModelArtifact], b: &[ModelArtifact]) -> bool {
-    a.len() == b.len()
+    super::validation::validate_artifacts(b).is_ok()
+        && a.len() == b.len()
         && a.iter().all(|x| {
             b.iter().any(|y| {
                 x.name == y.name
                     && x.revision == y.revision
-                    && x.path == y.path
+                    && x.path.as_os_str().as_bytes() == y.path.as_os_str().as_bytes()
                     && x.sha256 == y.sha256
                     && x.runtime_version == y.runtime_version
             })
@@ -181,19 +165,28 @@ fn exact(dir: &File, pins: &[ModelArtifact]) -> Result<bool, ModelError> {
 pub(super) fn list(store: &ModelStore) -> Result<Vec<ModelStatus<'_>>, ModelError> {
     let (parent, name) = parent(store)?;
     let _lock = Lock::take(&parent, false)?;
-    let dir = generation(&parent, name)?;
+    let dir = match openat(&parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Ok(dir) => {
+            private_dir(&dir)?;
+            Some(dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(ModelError::Verification),
+    };
     store
         .manifest
         .artifacts
         .iter()
         .map(|artifact| {
-            let verified = match openat(
-                &dir,
-                artifact.path.as_os_str(),
-                libc::O_RDONLY | libc::O_NONBLOCK,
-                0,
-            ) {
-                Ok(file) if private_file(&file).is_ok() => hash_file(file, artifact)?,
+            let verified = match dir.as_ref().map(|dir| {
+                openat(
+                    dir,
+                    artifact.path.as_os_str(),
+                    libc::O_RDONLY | libc::O_NONBLOCK,
+                    0,
+                )
+            }) {
+                Some(Ok(file)) if private_file(&file).is_ok() => hash_file(file, artifact)?,
                 _ => false,
             };
             Ok(ModelStatus { artifact, verified })
@@ -285,7 +278,7 @@ impl ModelProvisioner for ModelStore {
         let (parent, name) = parent(self)?;
         let _lock = Lock::take(&parent, false)?;
         let dir = generation(&parent, name)?;
-        if exact(&dir, artifacts)? {
+        if exact(&dir, &self.manifest.artifacts)? {
             Ok(())
         } else {
             Err(ModelError::Verification)
@@ -304,14 +297,23 @@ fn install_inner(
     }
     let source = directory(source)?;
     let (parent, name) = parent(store)?;
+    let source_meta = source.metadata().map_err(|_| ModelError::Io)?;
+    let parent_meta = parent.metadata().map_err(|_| ModelError::Io)?;
+    if (source_meta.dev(), source_meta.ino()) == (parent_meta.dev(), parent_meta.ino()) {
+        return Err(ModelError::Verification);
+    }
     let _lock = Lock::take(&parent, true)?;
     match generation(&parent, name) {
         Ok(dir) => {
-            return if exact(&dir, artifacts)? {
+            let m = dir.metadata().map_err(|_| ModelError::Io)?;
+            if (source_meta.dev(), source_meta.ino()) == (m.dev(), m.ino()) {
+                return Err(ModelError::Verification);
+            }
+            return if exact(&dir, &store.manifest.artifacts)? {
                 parent.sync_all().map_err(|_| ModelError::Io)
             } else {
                 Err(ModelError::Verification)
-            }
+            };
         }
         Err(_) => {
             let n = c(name)?;
@@ -332,22 +334,37 @@ fn install_inner(
             }
         }
     }
-    let stage_name = CString::new(format!(
-        ".vold-stage-{}-{}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
-    .map_err(|_| ModelError::Io)?;
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), stage_name.as_ptr(), 0o700) } != 0 {
-        return Err(ModelError::Io);
+    let mut reserved = None;
+    for _ in 0..128 {
+        let name = CString::new(format!(
+            ".vold-stage-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ))
+        .map_err(|_| ModelError::Io)?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+            reserved = Some(name);
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(ModelError::Io);
+        }
     }
-    let dir = openat(
+    let stage_name = reserved.ok_or(ModelError::Io)?;
+    let dir = match openat(
         &parent,
         OsStr::from_bytes(stage_name.as_bytes()),
         libc::O_RDONLY | libc::O_DIRECTORY,
         0,
-    )
-    .map_err(|_| ModelError::Io)?;
+    ) {
+        Ok(dir) => dir,
+        Err(_) => {
+            unsafe {
+                libc::unlinkat(parent.as_raw_fd(), stage_name.as_ptr(), libc::AT_REMOVEDIR);
+            }
+            return Err(ModelError::Io);
+        }
+    };
     let mut stage = Stage {
         parent: &parent,
         name: stage_name,
@@ -359,10 +376,10 @@ fn install_inner(
         .dir
         .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .map_err(|_| ModelError::Io)?;
-    for artifact in artifacts {
+    for artifact in &store.manifest.artifacts {
         copy_file(&source, &stage.dir, artifact, &mut stage.files)?;
     }
-    if !exact(&stage.dir, artifacts)? {
+    if !exact(&stage.dir, &store.manifest.artifacts)? {
         return Err(ModelError::Verification);
     }
     stage.dir.sync_all().map_err(|_| ModelError::Io)?;
@@ -382,7 +399,7 @@ fn install_inner(
     }
     stage.published = true;
     hook(true);
-    parent.sync_all().map_err(|_| ModelError::Io)
+    parent.sync_all().map_err(|_| ModelError::PublishedSync)
 }
 
 #[cfg(test)]
