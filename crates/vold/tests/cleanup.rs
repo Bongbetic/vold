@@ -1,7 +1,4 @@
-#[path = "../src/cleanup/validation.rs"]
-mod validation;
-
-use validation::{validate_completion, CompletionError};
+use vold::cleanup::validation::{validate_completion, CompletionError};
 
 #[test]
 fn completed_output_requires_stop_nonempty_and_exact_sentinels() {

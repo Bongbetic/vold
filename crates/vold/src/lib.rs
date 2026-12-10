@@ -139,6 +139,7 @@ pub mod models {
     }
 }
 pub mod cleanup {
+    pub mod validation;
     use crate::supervision::Deadline;
     use vold_contract::FallbackReason;
     pub struct ChunkResult {
