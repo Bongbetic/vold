@@ -634,7 +634,14 @@ fn private_pipewire_virtual_source_capture_disconnect_and_retry() {
         );
         lease.cleanup().unwrap();
         capture.start(502).unwrap();
-        std::thread::sleep(Duration::from_millis(350));
+        let readiness = Instant::now();
+        while !capture.source_mut().has_started() {
+            assert!(
+                readiness.elapsed() < Duration::from_millis(750),
+                "virtual source did not start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let id = node_id();
         let output = Command::new("pw-cli")
             .args(["-r", "vold-fixture", "destroy", &id])
@@ -847,7 +854,7 @@ fn stalled_capture_teardown_cannot_block_release_or_cancel_indefinitely() {
     let root = std::env::temp_dir().join(format!("vold-stalled-release-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let helper = root.join("helper");
-    std::fs::write(&helper, "#!/bin/sh\nprintf '\\001\\002'\nexec sleep 30\n").unwrap();
+    std::fs::write(&helper, "#!/usr/bin/env python3\nimport sys, time\nsys.stdout.buffer.write(bytes([1]) + int(sys.argv[2]).to_bytes(8, 'little') + bytes([2]))\nsys.stdout.buffer.flush()\ntime.sleep(30)\n").unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut source = PipeWireSource::with_helper(5, helper);
 
@@ -876,5 +883,100 @@ fn stalled_capture_teardown_cannot_block_release_or_cancel_indefinitely() {
 
     start_and_wait_for_ready(&mut source);
     source.cancel().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn helper_rejects_late_readiness_and_incomplete_audio() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{pipewire_input::PipeWireSource, CaptureSource, SourceError};
+
+    let root = std::env::temp_dir().join(format!("vold-helper-frames-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for (name, stamp, declared, payload, expected) in [
+        ("on_time", 499, 2, "b'\\x01\\x00'", Ok(vec![1])),
+        (
+            "late",
+            500,
+            2,
+            "b'\\x01\\x00'",
+            Err(SourceError::Unavailable),
+        ),
+        (
+            "truncated",
+            0,
+            4,
+            "b'\\x01\\x00'",
+            Err(SourceError::InvalidBuffer),
+        ),
+        (
+            "over_limit",
+            0,
+            32002,
+            "b''",
+            Err(SourceError::InvalidBuffer),
+        ),
+        ("malformed", 0, 3, "b''", Err(SourceError::InvalidBuffer)),
+    ] {
+        let helper = root.join(name);
+        let script = format!(
+            "#!/usr/bin/env python3\nimport sys\ntrigger = int(sys.argv[2])\nsys.stdout.buffer.write(bytes([1]) + (trigger + {stamp} * 1000000).to_bytes(8, 'little') + bytes([3]) + ({declared}).to_bytes(8, 'little') + {payload})\n"
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut source = PipeWireSource::with_helper(1, helper);
+        source.start().unwrap();
+        let start = Instant::now();
+        while !source.is_finished() {
+            assert!(start.elapsed() < Duration::from_millis(750));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(source.finish(), expected, "{name}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn automatic_cap_retires_a_stalled_helper_without_another_trigger() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{pipewire_input::PipeWireSource, CaptureSource, SourceError};
+
+    let root = std::env::temp_dir().join(format!("vold-helper-cap-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let helper = root.join("helper");
+    std::fs::write(
+        &helper,
+        "#!/usr/bin/env python3\nimport os, pathlib, sys, time\npathlib.Path(__file__).with_name('pid').write_text(str(os.getpid()))\nsys.stdout.buffer.write(bytes([1]) + int(sys.argv[2]).to_bytes(8, 'little'))\nsys.stdout.buffer.flush()\ntime.sleep(30)\n",
+    ).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut source = PipeWireSource::with_helper(1, helper);
+    let start = Instant::now();
+    source.start().unwrap();
+    while !source.has_started() {
+        assert!(start.elapsed() < Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = std::fs::read_to_string(root.join("pid")).unwrap();
+    let proc_entry = std::path::Path::new("/proc").join(pid);
+    assert!(proc_entry.exists());
+    while !source.is_finished() {
+        assert!(start.elapsed() < Duration::from_millis(1750));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(1500));
+    assert_eq!(source.finish(), Err(SourceError::Disconnected));
+    let reaping = Instant::now();
+    while proc_entry.exists() {
+        assert!(reaping.elapsed() < Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -9,7 +9,10 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -24,7 +27,7 @@ const DISCONNECTED: u8 = 5;
 const CANCELLED: u8 = 6;
 const INVALID: u8 = 7;
 
-fn monotonic_nanos() -> io::Result<u64> {
+pub(super) fn monotonic_nanos() -> io::Result<u64> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -71,17 +74,21 @@ pub fn capture_helper_main() -> io::Result<()> {
     let recorder = thread::spawn(move || record_since(seconds, control_rx, notices, started));
     let mut output = io::stdout().lock();
     for notice in notice_rx {
-        output.write_all(&[match notice {
-            Notice::Started => READY,
-            Notice::Warning => WARNING,
-        }])?;
+        match notice {
+            Notice::Started(stamp) => {
+                output.write_all(&[READY])?;
+                output.write_all(&stamp.to_le_bytes())?;
+            }
+            Notice::Warning => output.write_all(&[WARNING])?,
+        }
         output.flush()?;
     }
     let result = recorder.join().unwrap_or(Err(CaptureFailure::Disconnected));
     match result {
         Ok(mut samples) => {
-            let mut bytes = Vec::with_capacity(samples.len() * 2 + 1);
+            let mut bytes = Vec::with_capacity(samples.len() * 2 + 9);
             bytes.push(AUDIO);
+            bytes.extend_from_slice(&((samples.len() as u64) * 2).to_le_bytes());
             for sample in &samples {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
@@ -102,22 +109,76 @@ pub fn capture_helper_main() -> io::Result<()> {
 }
 
 struct Attempt {
-    child: Child,
+    child: Option<Child>,
     stream: UnixStream,
+    trigger: u64,
     start_deadline: Instant,
-    finish_deadline: Option<Instant>,
+    finish_deadline: Instant,
     ready: bool,
-    audio: bool,
+    header: Vec<u8>,
+    expected_bytes: Option<usize>,
     bytes: Vec<u8>,
     max_bytes: usize,
+    eof: bool,
     result: Option<Result<Vec<i16>, SourceError>>,
 }
 
 impl Attempt {
     fn abort(&mut self, error: SourceError) {
-        let _ = self.child.kill();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
         self.bytes.fill(0);
         self.result = Some(Err(error));
+    }
+
+    fn accept(&mut self, mut data: &[u8], warning: &mut bool) -> Result<(), SourceError> {
+        while !data.is_empty() {
+            if let Some(expected) = self.expected_bytes {
+                if data.len() > expected - self.bytes.len() {
+                    return Err(SourceError::InvalidBuffer);
+                }
+                self.bytes.extend_from_slice(data);
+                return Ok(());
+            }
+            if self.header.is_empty() {
+                let code = data[0];
+                data = &data[1..];
+                match code {
+                    READY if !self.ready => self.header.push(code),
+                    WARNING if self.ready => *warning = true,
+                    AUDIO if self.ready => self.header.push(code),
+                    UNAVAILABLE => return Err(SourceError::Unavailable),
+                    DISCONNECTED => return Err(SourceError::Disconnected),
+                    CANCELLED => return Err(SourceError::Cancelled),
+                    _ => return Err(SourceError::InvalidBuffer),
+                }
+                continue;
+            }
+            let size = data.len().min(9 - self.header.len());
+            self.header.extend_from_slice(&data[..size]);
+            data = &data[size..];
+            if self.header.len() == 9 {
+                let value = u64::from_le_bytes(self.header[1..].try_into().unwrap());
+                match self.header[0] {
+                    READY if valid_ready(self.trigger, value) => {
+                        self.ready = true;
+                    }
+                    READY => return Err(SourceError::Unavailable),
+                    AUDIO => {
+                        let size =
+                            usize::try_from(value).map_err(|_| SourceError::InvalidBuffer)?;
+                        if size > self.max_bytes || !size.is_multiple_of(2) {
+                            return Err(SourceError::InvalidBuffer);
+                        }
+                        self.expected_bytes = Some(size);
+                    }
+                    _ => return Err(SourceError::InvalidBuffer),
+                }
+                self.header.clear();
+            }
+        }
+        Ok(())
     }
 
     fn update(&mut self, warning: &mut bool) {
@@ -125,11 +186,24 @@ impl Attempt {
             return;
         }
         let mut buffer = [0; 8192];
-        // Bound work per poll even if a helper is continuously writable.
-        for _ in 0..8 {
-            match self.stream.read(&mut buffer) {
-                Ok(0) => {
-                    if self.audio && self.bytes.len().is_multiple_of(2) {
+        for _ in 0..32 {
+            if Instant::now() >= self.finish_deadline {
+                self.abort(SourceError::Disconnected);
+                return;
+            }
+            if self.eof {
+                let Some(child) = self.child.as_mut() else {
+                    self.abort(SourceError::Disconnected);
+                    return;
+                };
+                match child.try_wait() {
+                    Ok(None) => return,
+                    Ok(Some(status)) if status.success() => {
+                        if self.expected_bytes != Some(self.bytes.len()) || !self.header.is_empty()
+                        {
+                            self.abort(SourceError::InvalidBuffer);
+                            return;
+                        }
                         let samples = self
                             .bytes
                             .as_chunks::<2>()
@@ -139,50 +213,61 @@ impl Attempt {
                             .collect();
                         self.bytes.fill(0);
                         self.result = Some(Ok(samples));
-                    } else {
-                        self.abort(SourceError::Disconnected);
+                        return;
                     }
-                    return;
+                    _ => {
+                        self.abort(SourceError::Disconnected);
+                        return;
+                    }
+                }
+            }
+            match self.stream.read(&mut buffer) {
+                Ok(0) => {
+                    self.eof = true;
+                    if !self.ready {
+                        self.abort(SourceError::Unavailable);
+                        return;
+                    }
                 }
                 Ok(size) => {
-                    let mut data = &buffer[..size];
-                    while !self.audio {
-                        let Some((&code, rest)) = data.split_first() else {
-                            break;
-                        };
-                        data = rest;
-                        match code {
-                            READY => self.ready = true,
-                            WARNING if self.ready => *warning = true,
-                            AUDIO if self.ready => self.audio = true,
-                            UNAVAILABLE => return self.abort(SourceError::Unavailable),
-                            DISCONNECTED => return self.abort(SourceError::Disconnected),
-                            CANCELLED => return self.abort(SourceError::Cancelled),
-                            _ => return self.abort(SourceError::InvalidBuffer),
-                        }
-                    }
-                    if self.audio {
-                        if data.len() > self.max_bytes - self.bytes.len() {
-                            self.abort(SourceError::InvalidBuffer);
-                            buffer.fill(0);
-                            return;
-                        }
-                        self.bytes.extend_from_slice(data);
-                    }
+                    let result = self.accept(&buffer[..size], warning);
                     buffer.fill(0);
+                    if let Err(error) = result {
+                        self.abort(error);
+                        return;
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return self.abort(SourceError::Disconnected),
             }
         }
-        let now = Instant::now();
-        if !self.ready && now >= self.start_deadline {
+        if !self.ready && Instant::now() >= self.start_deadline {
             self.abort(SourceError::Unavailable);
-        } else if self.finish_deadline.is_some_and(|deadline| now >= deadline) {
-            self.abort(SourceError::Disconnected);
         }
     }
+}
+
+fn valid_ready(trigger: u64, stamp: u64) -> bool {
+    stamp
+        .checked_sub(trigger)
+        .is_some_and(|elapsed| Duration::from_nanos(elapsed) < START_TIMEOUT)
+}
+
+/// Own and reap a child independently of future source polls.
+fn retire(mut child: Child) -> Option<Arc<AtomicBool>> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return None;
+    }
+    let _ = child.kill();
+    let reaped = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&reaped);
+    thread::spawn(move || {
+        if child.wait().is_ok() {
+            done.store(true, Ordering::Release);
+        }
+    });
+    Some(reaped)
 }
 
 impl Drop for Attempt {
@@ -198,7 +283,7 @@ pub struct PipeWireSource {
     max_seconds: u32,
     helper: Option<PathBuf>,
     attempt: Option<Attempt>,
-    retired: Option<Attempt>,
+    retired: Option<Arc<AtomicBool>>,
     warning: bool,
 }
 
@@ -226,16 +311,25 @@ impl PipeWireSource {
         }
     }
 
+    pub fn has_started(&mut self) -> bool {
+        self.update();
+        self.attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.ready && attempt.result.is_none())
+    }
+
     pub fn try_notice(&mut self) -> Option<Notice> {
         self.update();
         std::mem::take(&mut self.warning).then_some(Notice::Warning)
     }
 
     fn update(&mut self) {
-        if let Some(retired) = &mut self.retired {
-            if matches!(retired.child.try_wait(), Ok(Some(_))) {
-                self.retired = None;
-            }
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|done| done.load(Ordering::Acquire))
+        {
+            self.retired = None;
         }
         if let Some(attempt) = &mut self.attempt {
             attempt.update(&mut self.warning);
@@ -248,10 +342,7 @@ impl PipeWireSource {
             .result
             .take()
             .unwrap_or(Err(SourceError::Unavailable));
-        let _ = attempt.child.kill();
-        self.retired = Some(attempt);
-        // Allow normal rapid retrigger while retaining ownership of a slow exit.
-        self.update();
+        self.retired = attempt.child.take().and_then(retire);
         result
     }
 }
@@ -303,14 +394,19 @@ impl CaptureSource for PipeWireSource {
         let child = command.spawn().map_err(|_| SourceError::Unavailable)?;
         self.warning = false;
         self.attempt = Some(Attempt {
-            child,
+            child: Some(child),
             stream: parent,
+            trigger,
             start_deadline: trigger_time + START_TIMEOUT,
-            finish_deadline: None,
+            finish_deadline: trigger_time
+                + Duration::from_secs(self.max_seconds as u64)
+                + FINISH_TIMEOUT,
             ready: false,
-            audio: false,
+            header: Vec::with_capacity(9),
+            expected_bytes: None,
             bytes: Vec::new(),
             max_bytes,
+            eof: false,
             result: None,
         });
         Ok(())
@@ -332,7 +428,8 @@ impl CaptureSource for PipeWireSource {
             } else if attempt.stream.write_all(&[1]).is_err() {
                 attempt.abort(SourceError::Disconnected);
             } else {
-                attempt.finish_deadline = Some(Instant::now() + FINISH_TIMEOUT);
+                attempt.finish_deadline =
+                    attempt.finish_deadline.min(Instant::now() + FINISH_TIMEOUT);
             }
         }
         while !self.is_finished() {
@@ -354,17 +451,25 @@ impl CaptureSource for PipeWireSource {
 
 impl Drop for PipeWireSource {
     fn drop(&mut self) {
-        // Reap after dropping the source without blocking on a native call.
-        for mut attempt in [self.attempt.take(), self.retired.take()]
-            .into_iter()
-            .flatten()
+        if let Some(child) = self
+            .attempt
+            .as_mut()
+            .and_then(|attempt| attempt.child.take())
         {
-            let _ = attempt.child.kill();
-            if !matches!(attempt.child.try_wait(), Ok(Some(_))) {
-                thread::spawn(move || {
-                    let _ = attempt.child.wait();
-                });
-            }
+            retire(child);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_is_strictly_before_the_trigger_deadline() {
+        let trigger = 1_000_000_000;
+        assert!(valid_ready(trigger, trigger + 499_000_000));
+        assert!(!valid_ready(trigger, trigger + 500_000_000));
+        assert!(!valid_ready(trigger, trigger - 1));
     }
 }

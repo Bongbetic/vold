@@ -16,7 +16,7 @@ pub enum Control {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
-    Started,
+    Started(u64),
     Warning,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +223,9 @@ fn record_since(
             let was_streaming = s.streaming;
             s.on_frames(Instant::now(), frames);
             if !was_streaming && s.streaming {
-                let _ = readiness.send(Notice::Started);
+                if let Ok(stamp) = process::monotonic_nanos() {
+                    let _ = readiness.send(Notice::Started(stamp));
+                }
             }
         })
         .register()
