@@ -65,10 +65,12 @@ pub mod supervision {
     mod asr_launch;
     mod breaker;
     mod launch;
-    pub use asr::{AsrOutcome, AsrSession};
+    mod llama;
+    pub use asr::{AsrControl, AsrOutcome, AsrSession};
     pub use asr_launch::ManagedAsr;
     pub use breaker::CrashWindow;
     pub use launch::valid_loader_path;
+    pub use llama::ManagedLlama;
     use std::time::{Duration, Instant};
     #[derive(Clone, Copy, Debug)]
     pub struct Deadline(pub Instant);

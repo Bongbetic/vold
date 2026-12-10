@@ -1085,3 +1085,109 @@ fn failed_asr_start_preserves_socket_with_unexpected_mode() {
     assert!(runtime.join("vold/asr.sock").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn llama_launch_rejects_missing_verified_generation_without_touching_socket() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{Deadline, ManagedLlama},
+    };
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PcmStore::open(&runtime).unwrap();
+    store.sweep().unwrap();
+    assert!(ManagedLlama::spawn(
+        &root,
+        &runtime,
+        Deadline(Instant::now() + Duration::from_millis(200))
+    )
+    .is_err());
+    assert!(!runtime.join("vold/llm.sock").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asr_warmup_and_unload_use_the_correlated_control_protocol() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::supervision::{AsrControl, AsrSession, Deadline};
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child=Command::new("/bin/sh").arg("-c").arg("IFS= read -r warm; printf '%s\\n' '{\"op\":\"warmup\",\"status\":\"ready\"}'; IFS= read -r unload; printf '%s\\n' '{\"op\":\"unload\",\"status\":\"ok\"}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    assert_eq!(
+        session
+            .warmup(Deadline(Instant::now() + Duration::from_secs(2)), 1)
+            .unwrap(),
+        AsrControl::Ready
+    );
+    assert_eq!(
+        session
+            .unload(Deadline(Instant::now() + Duration::from_secs(2)))
+            .unwrap(),
+        AsrControl::Ready
+    );
+    session.terminate().unwrap();
+}
+
+#[test]
+fn asr_warmup_cuda_error_is_not_a_child_crash() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::supervision::{AsrControl, AsrSession, Deadline};
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child=Command::new("/bin/sh").arg("-c").arg("IFS= read -r warm; printf '%s\\n' '{\"op\":\"warmup\",\"status\":\"error\",\"code\":\"CUDA_OOM\",\"message\":\"private diagnostic\"}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    assert_eq!(
+        session
+            .warmup(Deadline(Instant::now() + Duration::from_secs(2)), 7)
+            .unwrap(),
+        AsrControl::CudaUnavailable
+    );
+    session.terminate().unwrap();
+}
+
+#[test]
+fn asr_warmup_deadline_reaps_unresponsive_child() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::supervision::{AsrControl, AsrSession, Deadline};
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("IFS= read -r warm; exec /bin/sleep 30")
+        .stdin(std::process::Stdio::from(input))
+        .stdout(std::process::Stdio::from(output))
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    let mut session = AsrSession::new(child, parent);
+    let start = Instant::now();
+    assert_eq!(
+        session
+            .warmup(Deadline(start + Duration::from_millis(50)), 7)
+            .unwrap(),
+        AsrControl::Timeout
+    );
+    assert!(start.elapsed() < Duration::from_millis(800));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}

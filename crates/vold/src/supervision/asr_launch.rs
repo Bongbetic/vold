@@ -40,10 +40,10 @@ const LIBRARIES: &[&str] = &[
     "libnvrtc.alt.so.12",
     "libnvrtc.so.12",
 ];
-fn invalid() -> io::Error {
+pub(super) fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "unsafe ASR runtime")
 }
-fn open_child(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(super) fn open_child(parent: &File, name: &OsStr) -> io::Result<File> {
     let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
     let fd = unsafe {
         libc::openat(
@@ -57,14 +57,14 @@ fn open_child(parent: &File, name: &OsStr) -> io::Result<File> {
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-fn private(dir: &File) -> io::Result<()> {
+pub(super) fn private(dir: &File) -> io::Result<()> {
     let m = dir.metadata()?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o700 {
         return Err(invalid());
     }
     Ok(())
 }
-fn absolute_dir(path: &Path) -> io::Result<File> {
+pub(super) fn absolute_dir(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(invalid());
     }
@@ -81,7 +81,7 @@ fn absolute_dir(path: &Path) -> io::Result<File> {
     }
     Ok(dir)
 }
-fn create(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(super) fn create(parent: &File, name: &OsStr) -> io::Result<File> {
     let name_c = CString::new(name.as_bytes()).map_err(|_| invalid())?;
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
@@ -90,7 +90,7 @@ fn create(parent: &File, name: &OsStr) -> io::Result<File> {
     private(&dir)?;
     Ok(dir)
 }
-fn unlink(parent: &File, name: &OsStr, directory: bool) -> io::Result<()> {
+pub(super) fn unlink(parent: &File, name: &OsStr, directory: bool) -> io::Result<()> {
     let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
     if unsafe {
         libc::unlinkat(
@@ -104,7 +104,7 @@ fn unlink(parent: &File, name: &OsStr, directory: bool) -> io::Result<()> {
     }
     Ok(())
 }
-fn verify_child(parent: &File, name: &OsStr, expected: &File) -> io::Result<()> {
+pub(super) fn verify_child(parent: &File, name: &OsStr, expected: &File) -> io::Result<()> {
     let path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
     let current = fs::symlink_metadata(path)?;
     let held = expected.metadata()?;
@@ -258,6 +258,11 @@ impl LaunchTree {
             unlink(&self.vold, &self.name, true)?;
             self.phase = 4;
         }
+        if let Some(lock) = self.lock.as_ref() {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         self.lock = None;
         Ok(())
     }
@@ -360,10 +365,15 @@ impl ManagedAsr {
         let session = match AsrSession::connect_attempt(child, &socket, deadline) {
             Ok(session) => session,
             Err(failure) => {
-                if failure.reaped && !failure.unsafe_observation {
-                    let _ = reclaim_failed_socket(&tree.vold, failure.observed);
+                if failure.reaped {
+                    if !failure.unsafe_observation {
+                        let _ = reclaim_failed_socket(&tree.vold, failure.observed);
+                    }
+                    let _ = tree.cleanup();
+                } else {
+                    // Do not release launch authority while a child may still run.
+                    std::mem::forget(tree);
                 }
-                let _ = tree.cleanup();
                 return Err(failure.error);
             }
         };
@@ -406,5 +416,38 @@ impl Drop for ManagedAsr {
         if !self.cleaned {
             let _ = self.terminate();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::PcmStore;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn cleanup_unlocks_even_when_an_inherited_descriptor_remains_open() {
+        let root = std::env::temp_dir().join(format!("vold-asr-lock-clone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = PcmStore::open(&root).unwrap();
+        store.sweep().unwrap();
+        let mut tree = LaunchTree::reserve(&root).unwrap();
+        let inherited = tree.lock.as_ref().unwrap().try_clone().unwrap();
+        tree.cleanup().unwrap();
+        let separate = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("vold/asr-supervisor.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(separate.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        drop(separate);
+        drop(inherited);
+        drop(tree);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 }

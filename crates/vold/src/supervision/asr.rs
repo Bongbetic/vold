@@ -132,6 +132,15 @@ pub enum AsrOutcome {
     Failed,
     Crashed,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrControl {
+    Ready,
+    CudaUnavailable,
+    Failed,
+    Timeout,
+    Crashed,
+}
+
 /// Owns the worker process and socket for one session. The caller must establish
 /// the child/socket identity and trusted exec contract before construction.
 pub struct AsrSession {
@@ -288,6 +297,180 @@ impl AsrSession {
         self.stream.set_write_timeout(Some(remaining))?;
         serde_json::to_writer(&mut self.stream, request).map_err(io::Error::other)?;
         self.stream.write_all(b"\n")
+    }
+    pub fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
+        self.control(AsrRequest::Warmup {}, deadline, Some(utterance_id))
+    }
+    pub fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
+        self.control(AsrRequest::Unload {}, deadline, None)
+    }
+    fn control(
+        &mut self,
+        request: AsrRequest,
+        deadline: Deadline,
+        warmup_id: Option<u64>,
+    ) -> io::Result<AsrControl> {
+        if self.send(&request, deadline.0).is_err() {
+            let timeout = Instant::now() >= deadline.0;
+            self.terminate()?;
+            return Ok(if timeout {
+                AsrControl::Timeout
+            } else {
+                AsrControl::Crashed
+            });
+        }
+        let expected = if warmup_id.is_some() {
+            "warmup"
+        } else {
+            "unload"
+        };
+        let mut bytes = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline.0 {
+                if let Some(id) = warmup_id {
+                    let end = deadline.0 + CANCEL_GRACE;
+                    if now < end {
+                        let _ = self.send(&AsrRequest::Cancel { utterance_id: id }, end);
+                        while Instant::now() < end {
+                            let remaining = end
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25))
+                                .max(Duration::from_micros(1));
+                            self.stream.set_read_timeout(Some(remaining))?;
+                            let mut byte = [0u8; 1];
+                            match self.stream.read(&mut byte) {
+                                Ok(0) => break,
+                                Ok(_) if byte[0] == b'\n' => {
+                                    let cancelled = matches!(serde_json::from_slice::<AsrResponse>(&bytes),Ok(AsrResponse::Cancelled { utterance_id }) if utterance_id==id);
+                                    bytes.clear();
+                                    if cancelled {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {
+                                    bytes.push(byte[0]);
+                                    if bytes.len() > 8192 {
+                                        break;
+                                    }
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::WouldBlock
+                                            | io::ErrorKind::TimedOut
+                                            | io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                self.terminate()?;
+                return Ok(AsrControl::Timeout);
+            }
+            if self
+                .child
+                .as_mut()
+                .ok_or_else(|| io::Error::other("worker unavailable"))?
+                .try_wait()?
+                .is_some()
+            {
+                self.terminate()?;
+                return Ok(AsrControl::Crashed);
+            }
+            self.stream.set_read_timeout(Some(
+                deadline
+                    .0
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(25))
+                    .max(Duration::from_micros(1)),
+            ))?;
+            let mut byte = [0u8; 1];
+            match self.stream.read(&mut byte) {
+                Ok(0) => {
+                    self.terminate()?;
+                    return Ok(AsrControl::Crashed);
+                }
+                Ok(_) if byte[0] == b'\n' => {
+                    let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            self.terminate()?;
+                            return Ok(AsrControl::Crashed);
+                        }
+                    };
+                    let Some(object) = parsed.as_object() else {
+                        self.terminate()?;
+                        return Ok(AsrControl::Crashed);
+                    };
+                    if object.get("op").and_then(|v| v.as_str()) != Some(expected) {
+                        self.terminate()?;
+                        return Ok(AsrControl::Crashed);
+                    }
+                    if Instant::now() >= deadline.0 {
+                        bytes.clear();
+                        continue;
+                    }
+                    if self
+                        .child
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("worker unavailable"))?
+                        .try_wait()?
+                        .is_some()
+                    {
+                        self.terminate()?;
+                        return Ok(AsrControl::Crashed);
+                    }
+                    return Ok(match object.get("status").and_then(|v| v.as_str()) {
+                        Some("ready") if expected == "warmup" && object.len() == 2 => {
+                            AsrControl::Ready
+                        }
+                        Some("ok") if expected == "unload" && object.len() == 2 => {
+                            AsrControl::Ready
+                        }
+                        Some("error")
+                            if expected == "warmup"
+                                && object.len() == 4
+                                && object.get("message").is_some_and(|v| v.is_string()) =>
+                        {
+                            match object.get("code").and_then(|v| v.as_str()) {
+                                Some("CUDA_OOM" | "CUDA_INIT_FAILED") => {
+                                    AsrControl::CudaUnavailable
+                                }
+                                Some(_) => AsrControl::Failed,
+                                None => {
+                                    self.terminate()?;
+                                    AsrControl::Crashed
+                                }
+                            }
+                        }
+                        _ => {
+                            self.terminate()?;
+                            AsrControl::Crashed
+                        }
+                    });
+                }
+                Ok(_) => {
+                    bytes.push(byte[0]);
+                    if bytes.len() > 8192 {
+                        self.terminate()?;
+                        return Ok(AsrControl::Crashed);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => {
+                    self.terminate()?;
+                    return Ok(AsrControl::Crashed);
+                }
+            }
+        }
     }
     /// Consume and scrub the daemon-owned lease on every outcome.
     pub fn transcribe(
