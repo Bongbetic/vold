@@ -506,6 +506,7 @@ def benchmark(records, replay_pins=None):
     groups = collections.defaultdict(list)
     missing = collections.Counter()
     eligible_counts = collections.Counter()
+    cleanup_completed = collections.Counter()
     complete_long = collections.Counter()
     missing_long = collections.Counter()
     seen = set()
@@ -558,6 +559,8 @@ def benchmark(records, replay_pins=None):
             if cohort == 'actual_idle' and (type(run.get('idle_elapsed_ms')) is not int or run['idle_elapsed_ms'] < 600000):
                 raise ValueError('actual idle interval not observed')
         eligible_counts[(cohort, band)] += 1
+        if band != 'command' and status == 'delivered' and fallbacks == 0:
+            cleanup_completed[(cohort, band)] += 1
         if endpoint is None:
             missing[(cohort, band)] += 1
         else:
@@ -575,6 +578,9 @@ def benchmark(records, replay_pins=None):
         rank = lambda p: ordered[math.ceil(p * len(ordered)) - 1]
         item = {'count': len(points), 'eligible': eligible_counts[(cohort, band)],
                 'unobserved': missing[(cohort, band)], 'samples_us': ordered}
+        if band != 'command':
+            item['cleanup_completed'] = cleanup_completed[(cohort, band)]
+            item['cleanup_failed'] = item['eligible'] - item['cleanup_completed']
         if band == 'long':
             item['complete_chunk_sets'] = complete_long[(cohort, band)]
             item['missing_chunk_sets'] = missing_long[(cohort, band)]

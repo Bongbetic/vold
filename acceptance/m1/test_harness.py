@@ -271,6 +271,9 @@ class CorpusTests(unittest.TestCase):
         missing_long = {**records[100], 'id': 'missing-long', 'chunk_durations_us': None, 'fallback_chunks': 1}
         with_missing = harness.benchmark(records + [missing_long])
         self.assertEqual(with_missing['warm']['long']['missing_chunk_sets'], 1)
+        self.assertEqual(with_missing['warm']['long']['eligible'], 51)
+        self.assertEqual(with_missing['warm']['long']['cleanup_completed'], 50)
+        self.assertEqual(with_missing['warm']['long']['cleanup_failed'], 1)
         self.assertEqual(metrics['warm']['short']['p95_us'], 100047)
         with self.assertRaises(ValueError): harness.benchmark(records[1:])
         corrupted = copy.deepcopy(records); corrupted[100]['chunk_durations_us'] = None
