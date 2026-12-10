@@ -1,0 +1,166 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use vold_asr::{serve_connection, Adapter, ProviderError};
+
+struct Synthetic(std::sync::mpsc::Sender<()>);
+impl Adapter for Synthetic {
+    fn warmup(&mut self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn unload(&mut self) {}
+    fn transcribe(&mut self, pcm: &[u8], cancelled: &AtomicBool) -> Result<String, ProviderError> {
+        assert_eq!(pcm, &[1, 0, 2, 0]);
+        self.0.send(()).unwrap();
+        while !cancelled.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok("private text".into())
+    }
+}
+#[test]
+fn socket_cancels_running_request_and_keeps_pcm() {
+    let root = std::env::temp_dir().join(format!("vold-asr-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(root.join("vold")).unwrap();
+    std::fs::set_permissions(root.join("vold"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(root.join("vold/tmp")).unwrap();
+    std::fs::set_permissions(
+        root.join("vold/tmp"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let path = root.join("vold/tmp/42.pcm");
+    std::fs::write(&path, [1, 0, 2, 0]).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let runtime = root.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(Synthetic(started_tx))),
+        )
+        .unwrap()
+    });
+    writeln!(
+        client,
+        "{{\"op\":\"transcribe\",\"utterance_id\":42,\"pcm_path\":\"{}\"}}",
+        path.display()
+    )
+    .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    writeln!(client, "{{\"op\":\"cancel\",\"utterance_id\":42}}").unwrap();
+    let mut line = String::new();
+    BufReader::new(client.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "{\"status\":\"cancelled\",\"utterance_id\":42}\n");
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 0, 2, 0]);
+    drop(client);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn executable_socket_is_private_and_provider_fails_closed() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("vold-asr-process-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for p in [root.clone(), root.join("vold"), root.join("vold/tmp")] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let pcm = root.join("vold/tmp/3.pcm");
+    std::fs::write(&pcm, [0, 0]).unwrap();
+    std::fs::set_permissions(&pcm, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vold-asr"))
+        .env("XDG_RUNTIME_DIR", &root)
+        .spawn()
+        .unwrap();
+    let socket = root.join("vold/asr.sock");
+    let mut connection = None;
+    for _ in 0..200 {
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            connection = Some(stream);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut stream = connection.expect("worker socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    writeln!(stream, "{{\"op\":\"warmup\"}}").unwrap();
+    writeln!(stream, "{{\"op\":\"unload\"}}").unwrap();
+    writeln!(
+        stream,
+        "{{\"op\":\"transcribe\",\"utterance_id\":3,\"pcm_path\":\"{}\"}}",
+        pcm.display()
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"status\":\"error\",\"utterance_id\":3,\"code\":\"CUDA_INIT_FAILED\",\"message\":\"CUDA provider unavailable\"}\n");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+struct Lifecycle(std::sync::mpsc::Sender<&'static str>);
+impl Adapter for Lifecycle {
+    fn warmup(&mut self) -> Result<(), ProviderError> {
+        self.0.send("warmup").unwrap();
+        Ok(())
+    }
+    fn unload(&mut self) {
+        self.0.send("unload").unwrap();
+    }
+    fn transcribe(&mut self, _: &[u8], _: &AtomicBool) -> Result<String, ProviderError> {
+        Ok("synthetic".into())
+    }
+}
+#[test]
+fn lifecycle_operations_reach_adapter_without_wire_replies() {
+    let root = std::env::temp_dir().join(format!("vold-asr-lifecycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for p in [root.clone(), root.join("vold"), root.join("vold/tmp")] {
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runtime = root.clone();
+    let worker = std::thread::spawn(move || {
+        serve_connection(
+            server,
+            &runtime,
+            Arc::new(std::sync::Mutex::new(Lifecycle(tx))),
+        )
+        .unwrap()
+    });
+    writeln!(client, "{{\"op\":\"warmup\"}}").unwrap();
+    writeln!(client, "{{\"op\":\"unload\"}}").unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "warmup");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "unload");
+    client
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut byte = [0];
+    assert!(std::io::Read::read(&mut client, &mut byte).is_err());
+    drop(client);
+    worker.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

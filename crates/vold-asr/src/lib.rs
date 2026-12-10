@@ -1,0 +1,399 @@
+//! Private ASR transport. Provider implementations must cooperate with cancellation.
+use std::ffi::{CString, OsStr};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+use std::time::Instant;
+use vold_contract::{AsrRequest, AsrResponse};
+
+const MAX_FRAME: usize = 8192;
+// Capture defaults to 120 seconds at 16 kHz, mono signed 16-bit PCM.
+const MAX_PCM: u64 = 120 * 16_000 * 2;
+const MAX_TEXT: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum ProviderError {
+    CudaInitFailed,
+    CudaOom,
+    Failed,
+}
+impl ProviderError {
+    fn response(self, utterance_id: u64) -> AsrResponse {
+        let (code, message) = match self {
+            Self::CudaInitFailed => ("CUDA_INIT_FAILED", "CUDA provider unavailable"),
+            Self::CudaOom => ("CUDA_OOM", "CUDA provider out of memory"),
+            Self::Failed => ("ASR_FAILED", "ASR provider failed"),
+        };
+        AsrResponse::Error {
+            utterance_id,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+pub trait Adapter: Send + 'static {
+    fn warmup(&mut self) -> Result<(), ProviderError>;
+    fn unload(&mut self);
+    fn transcribe(&mut self, pcm: &[u8], cancelled: &AtomicBool) -> Result<String, ProviderError>;
+}
+pub struct Unavailable;
+impl Adapter for Unavailable {
+    fn warmup(&mut self) -> Result<(), ProviderError> {
+        Err(ProviderError::CudaInitFailed)
+    }
+    fn unload(&mut self) {}
+    fn transcribe(&mut self, _: &[u8], _: &AtomicBool) -> Result<String, ProviderError> {
+        Err(ProviderError::CudaInitFailed)
+    }
+}
+fn denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unsafe private runtime object",
+    )
+}
+fn check(file: &File, dir: bool, mode: u32) -> io::Result<()> {
+    let m = file.metadata()?;
+    if (if dir {
+        !m.is_dir()
+    } else {
+        !m.is_file() || m.nlink() != 1
+    }) || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o7777 != mode
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+fn child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+    let name = CString::new(name.as_bytes()).map_err(|_| denied())?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn runtime_dirs(root: &Path) -> io::Result<(File, File)> {
+    if !root.is_absolute() {
+        return Err(denied());
+    }
+    let mut base = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")?;
+    for component in root.components() {
+        match component {
+            std::path::Component::RootDir => (),
+            std::path::Component::Normal(name) => {
+                base = child(&base, name, libc::O_RDONLY | libc::O_DIRECTORY)?
+            }
+            _ => return Err(denied()),
+        }
+    }
+    check(&base, true, 0o700)?;
+    let vold = child(
+        &base,
+        OsStr::new("vold"),
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
+    check(&vold, true, 0o700)?;
+    let tmp = child(&vold, OsStr::new("tmp"), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    check(&tmp, true, 0o700)?;
+    Ok((vold, tmp))
+}
+fn read_pcm(root: &Path, id: u64, path: &str) -> io::Result<Vec<u8>> {
+    let expected = root.join("vold/tmp").join(format!("{id}.pcm"));
+    if Path::new(path) != expected {
+        return Err(denied());
+    }
+    let (_, tmp) = runtime_dirs(root)?;
+    let mut file = child(
+        &tmp,
+        OsStr::new(&format!("{id}.pcm")),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?;
+    check(&file, false, 0o600)?;
+    let len = file.metadata()?.len();
+    if len == 0 || len > MAX_PCM || len % 2 != 0 {
+        return Err(denied());
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_PCM + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 != len {
+        return Err(denied());
+    }
+    Ok(data)
+}
+fn frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if bytes.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete frame",
+                ))
+            };
+        }
+        let n = available
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(available.len(), |i| i + 1);
+        if bytes.len() + n > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        let done = available[n - 1] == b'\n';
+        bytes.extend_from_slice(&available[..n]);
+        reader.consume(n);
+        if done {
+            return Ok(Some(bytes));
+        }
+    }
+}
+enum Event {
+    Request(AsrRequest),
+    Closed,
+    Done(u64, Result<String, ProviderError>, u64),
+}
+fn send(stream: &mut UnixStream, response: &AsrResponse) -> io::Result<()> {
+    serde_json::to_writer(&mut *stream, response).map_err(io::Error::other)?;
+    stream.write_all(b"\n")
+}
+/// Serves a single daemon connection, with one active request and correlated cancellation.
+pub fn serve_connection<A: Adapter>(
+    mut stream: UnixStream,
+    root: &Path,
+    adapter: Arc<Mutex<A>>,
+) -> io::Result<()> {
+    runtime_dirs(root)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (tx, rx) = mpsc::sync_channel(16);
+    let input = tx.clone();
+    std::thread::spawn(move || loop {
+        match frame(&mut reader).and_then(|f| {
+            f.map(|b| serde_json::from_slice(&b).map_err(io::Error::other))
+                .transpose()
+        }) {
+            Ok(Some(request)) => {
+                if input.send(Event::Request(request)).is_err() {
+                    break;
+                }
+            }
+            _ => {
+                let _ = input.send(Event::Closed);
+                break;
+            }
+        }
+    });
+    let mut active: Option<(u64, Arc<AtomicBool>, bool)> = None;
+    let mut deferred = None;
+    let root = root.to_owned();
+    while let Ok(event) = rx.recv() {
+        match event {
+            Event::Closed => {
+                if let Some((_, flag, _)) = &active {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                break;
+            }
+            Event::Request(AsrRequest::Transcribe {
+                utterance_id,
+                pcm_path,
+            }) => {
+                if active
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == utterance_id)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "duplicate active request",
+                    ));
+                }
+                if active.is_some() {
+                    send(
+                        &mut stream,
+                        &AsrResponse::Error {
+                            utterance_id,
+                            code: "BUSY".into(),
+                            message: "ASR worker busy".into(),
+                        },
+                    )?;
+                    continue;
+                }
+                let flag = Arc::new(AtomicBool::new(false));
+                active = Some((utterance_id, flag.clone(), false));
+                let tx = tx.clone();
+                let root = root.clone();
+                let adapter = adapter.clone();
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let result = match read_pcm(&root, utterance_id, &pcm_path) {
+                        Ok(mut pcm) => {
+                            let result = match adapter.lock() {
+                                Ok(mut provider) => provider.transcribe(&pcm, &flag),
+                                Err(_) => Err(ProviderError::Failed),
+                            };
+                            pcm.fill(0);
+                            result
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Event::Done(
+                                utterance_id,
+                                Err(ProviderError::Failed),
+                                started.elapsed().as_millis() as u64,
+                            ));
+                            return;
+                        }
+                    };
+                    let _ = tx.send(Event::Done(
+                        utterance_id,
+                        result,
+                        started.elapsed().as_millis() as u64,
+                    ));
+                });
+            }
+            Event::Request(AsrRequest::Cancel { utterance_id }) => {
+                if let Some((id, flag, replied)) = &mut active {
+                    if *id == utterance_id && !*replied {
+                        flag.store(true, Ordering::SeqCst);
+                        *replied = true;
+                    }
+                }
+            }
+            Event::Request(AsrRequest::Warmup {}) => {
+                if active.is_some() {
+                    deferred = Some(true);
+                } else if let Ok(mut a) = adapter.lock() {
+                    let _ = a.warmup();
+                }
+            }
+            Event::Request(AsrRequest::Unload {}) => {
+                if active.is_some() {
+                    deferred = Some(false);
+                } else if let Ok(mut a) = adapter.lock() {
+                    a.unload();
+                }
+            }
+            Event::Done(id, result, latency_ms) => {
+                if let Some((active_id, _, replied)) = active.take() {
+                    if active_id != id {
+                        return Err(io::Error::other("worker correlation failure"));
+                    }
+                    {
+                        let response = if replied {
+                            AsrResponse::Cancelled { utterance_id: id }
+                        } else {
+                            match result {
+                                Ok(text) if text.len() <= MAX_TEXT => AsrResponse::Ok {
+                                    utterance_id: id,
+                                    text,
+                                    latency_ms,
+                                },
+                                Ok(_) => ProviderError::Failed.response(id),
+                                Err(e) => e.response(id),
+                            }
+                        };
+                        send(&mut stream, &response)?;
+                    }
+                    if let Some(warmup) = deferred.take() {
+                        if let Ok(mut a) = adapter.lock() {
+                            if warmup {
+                                let _ = a.warmup();
+                            } else {
+                                a.unload();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+/// Binds in the existing private runtime directory. Socket cleanup belongs to the daemon.
+pub fn serve<A: Adapter>(root: &Path, adapter: A) -> io::Result<()> {
+    let (vold, _) = runtime_dirs(root)?;
+    let socket = format!("/proc/self/fd/{}/asr.sock", vold.as_raw_fd());
+    let listener = UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let adapter = Arc::new(Mutex::new(adapter));
+    for stream in listener.incoming() {
+        serve_connection(stream?, root, adapter.clone())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fn fixture() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "asr-private-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        for p in [root.clone(), root.join("vold"), root.join("vold/tmp")] {
+            std::fs::create_dir(&p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        root
+    }
+    #[test]
+    fn pcm_rejects_links_modes_paths_and_invalid_sizes() {
+        let root = fixture();
+        let path = root.join("vold/tmp/7.pcm");
+        std::fs::write(&path, [1, 2]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_pcm(&root, 7, path.to_str().unwrap()).unwrap(), [1, 2]);
+        assert!(read_pcm(&root, 8, path.to_str().unwrap()).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let other = root.join("vold/tmp/8.pcm");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, [1]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_pcm(&root, 7, path.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn framing_requires_newline_and_bounds() {
+        assert!(frame(&mut BufReader::new(&b"{}"[..])).is_err());
+        assert!(frame(&mut BufReader::new(vec![b'x'; MAX_FRAME + 1].as_slice())).is_err());
+        assert_eq!(
+            frame(&mut BufReader::new(&b"{}\n"[..])).unwrap().unwrap(),
+            b"{}\n"
+        );
+    }
+}

@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 vold-contract.workspace = true
+libc = "=0.2.186"
+serde_json.workspace = true

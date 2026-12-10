@@ -865,6 +865,8 @@ dependencies = [
 name = "vold-asr"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "serde_json",
  "vold-contract",
 ]
 
