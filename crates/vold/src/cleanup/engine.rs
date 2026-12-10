@@ -82,14 +82,13 @@ impl CleanupPipeline {
     }
     fn chunked(
         &mut self,
-        id: u64,
-        transcript: &str,
         whole: &PreparedText,
         transport: &LlmTransport,
         deadline: Deadline,
         start: Instant,
     ) -> Result<UtteranceResult, PreparationError> {
         let mut spans = Vec::new();
+        let mut unavailable_during_planning = false;
         let planning_limit = Deadline(
             start
                 .checked_add(Duration::from_secs(6))
@@ -105,7 +104,17 @@ impl CleanupPipeline {
             let mut sentence = None;
             while end < whole.units_len() {
                 let next = whole.slice(begin, end + 1);
-                match transport.tokenize_with_special(next.input(), false, planning_limit) {
+                let counted = if unavailable_during_planning {
+                    Err(TransportError::Unavailable)
+                } else {
+                    match transport.tokenize_with_special(next.input(), false, planning_limit) {
+                        Err(TransportError::InvalidResponse) => {
+                            transport.tokenize_with_special(next.input(), false, planning_limit)
+                        }
+                        value => value,
+                    }
+                };
+                match counted {
                     Ok(n) if n <= 300 => {
                         end += 1;
                         if next.input().ends_with(['.', '!', '?']) {
@@ -115,12 +124,18 @@ impl CleanupPipeline {
                     Ok(_) => break,
                     Err(TransportError::Cancelled) => return Err(PreparationError::Cancelled),
                     Err(e) => {
-                        return self.fallback(
-                            id,
-                            transcript,
-                            deadline,
-                            Some(reason(BudgetError::Transport(e))),
-                        )
+                        if reason(BudgetError::Transport(e)) == FallbackReason::LlmUnavailable {
+                            unavailable_during_planning = true;
+                        }
+                        if end == begin {
+                            end += 1;
+                            while end < whole.units_len()
+                                && !whole.slice(begin, end).input().ends_with(['.', '!', '?'])
+                            {
+                                end += 1;
+                            }
+                        }
+                        break;
                     }
                 }
             }
@@ -140,7 +155,7 @@ impl CleanupPipeline {
             .unwrap_or(deadline.0)
             .min(deadline.0);
         let mut chunks = Vec::with_capacity(total);
-        let mut unavailable = false;
+        let mut unavailable = unavailable_during_planning;
         for (i, (begin, end)) in spans.into_iter().enumerate() {
             if self.cancellation.is_cancelled() {
                 return Err(PreparationError::Cancelled);
@@ -292,7 +307,7 @@ impl Cleanup for CleanupPipeline {
                 Err(CompletionError::Invalid) => FallbackReason::InvalidOutput,
             },
             Err(BudgetError::NeedsChunking) => {
-                return self.chunked(id, transcript, &prepared, &transport, deadline, start)
+                return self.chunked(&prepared, &transport, deadline, start)
             }
             Err(BudgetError::Transport(TransportError::Cancelled)) => {
                 return Err(PreparationError::Cancelled)

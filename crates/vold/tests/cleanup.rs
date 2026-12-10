@@ -1860,3 +1860,86 @@ fn audit_protected_tokens_survive_model_fallback() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn audit_chunk_probe_failure_preserves_later_work() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    use vold_contract::FallbackReason;
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut beta_count = 0;
+        let mut chats = 0;
+        while !finished.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            if path.starts_with("POST /tokenize ") {
+                let input = body["content"].as_str().unwrap();
+                let special = body["add_special"] == true;
+                if !special && input == "beta." {
+                    beta_count += 1;
+                }
+                if !special && (input == "beta. gamma." || (input == "beta." && beta_count > 1)) {
+                    respond(&mut stream, r#"{"tokens":"bad"}"#);
+                } else {
+                    let count = if special {
+                        3
+                    } else {
+                        input.split_whitespace().count() * 200
+                    };
+                    respond(
+                        &mut stream,
+                        &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                    );
+                }
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                chats += 1;
+                let text = if chats == 1 { "FIRST" } else { "LAST" };
+                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}]}).to_string());
+            } else {
+                panic!("unexpected endpoint");
+            }
+        }
+        chats
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Prompt,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "alpha. beta. gamma.",
+            Deadline(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "FIRST beta. LAST");
+    assert_eq!(result.total_chunks(), 3);
+    assert_eq!(result.fallback_chunks(), 1);
+    assert_eq!(
+        result.first_fallback_reason(),
+        Some(FallbackReason::InvalidOutput)
+    );
+    assert_eq!(pipeline.progress(), &[(1, 3), (2, 3), (3, 3)]);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(server.join().unwrap(), 2);
+}
