@@ -13,3 +13,8 @@ vold-contract.workspace = true
 native-capture = ["dep:pipewire", "dep:ort"]
 pipewire = ["dep:pipewire"]
 ort = ["dep:ort"]
+
+[[bin]]
+name = "vold-capture-helper"
+path = "src/capture/helper_main.rs"
+required-features = ["native-capture"]

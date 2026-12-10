@@ -16,6 +16,7 @@ pub enum Control {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
+    Started,
     Warning,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,13 +123,21 @@ pub fn record(
     control: Receiver<Control>,
     notices: Sender<Notice>,
 ) -> Result<Vec<i16>, CaptureFailure> {
-    if max_seconds == 0 {
+    record_since(max_seconds, control, notices, Instant::now())
+}
+
+fn record_since(
+    max_seconds: u32,
+    control: Receiver<Control>,
+    notices: Sender<Notice>,
+    started: Instant,
+) -> Result<Vec<i16>, CaptureFailure> {
+    if max_seconds == 0 || started.elapsed() >= Duration::from_millis(500) {
         return Err(CaptureFailure::Unavailable);
     }
     let limit = (max_seconds as usize)
         .checked_mul(16000)
         .ok_or(CaptureFailure::Unavailable)?;
-    let started = Instant::now();
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|_| CaptureFailure::Unavailable)?;
     let context =
@@ -148,6 +157,7 @@ pub fn record(
         max_seconds,
         warned: false,
     }));
+    let readiness = notices.clone();
     let _listener = stream
         .add_local_listener_with_user_data(state.clone())
         .state_changed(|_, shared, _, new| {
@@ -181,7 +191,7 @@ pub fn record(
                 shared.borrow_mut().failed = Some(CaptureFailure::InvalidBuffer);
             }
         })
-        .process(|stream, shared| {
+        .process(move |stream, shared| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
@@ -210,7 +220,11 @@ pub fn record(
                 return;
             }
             let (frames, _) = bytes[offset..end].as_chunks::<2>();
+            let was_streaming = s.streaming;
             s.on_frames(Instant::now(), frames);
+            if !was_streaming && s.streaming {
+                let _ = readiness.send(Notice::Started);
+            }
         })
         .register()
         .map_err(|_| CaptureFailure::Unavailable)?;
@@ -231,6 +245,9 @@ pub fn record(
     .0
     .into_inner();
     let mut params = [Pod::from_bytes(&values).ok_or(CaptureFailure::Unavailable)?];
+    if started.elapsed() >= Duration::from_millis(500) {
+        return Err(CaptureFailure::Unavailable);
+    }
     stream
         .connect(
             spa::utils::Direction::Input,
@@ -268,88 +285,9 @@ pub fn record(
     Ok(samples)
 }
 
-/// Thread-owned native source for the capture controller.
-type CaptureWorker = (
-    Sender<Control>,
-    std::thread::JoinHandle<Result<Vec<i16>, CaptureFailure>>,
-);
-pub struct PipeWireSource {
-    max_seconds: u32,
-    worker: Option<CaptureWorker>,
-    notices_tx: Sender<Notice>,
-    notices_rx: Receiver<Notice>,
-}
-impl PipeWireSource {
-    pub fn new(max_seconds: u32) -> Self {
-        let (notices_tx, notices_rx) = std::sync::mpsc::channel();
-        Self {
-            max_seconds,
-            worker: None,
-            notices_tx,
-            notices_rx,
-        }
-    }
-    pub fn try_notice(&self) -> Option<Notice> {
-        self.notices_rx.try_recv().ok()
-    }
-    fn stop(&mut self, command: Control) -> Result<Vec<i16>, super::SourceError> {
-        let (tx, worker) = self.worker.take().ok_or(super::SourceError::Unavailable)?;
-        let _ = tx.send(command);
-        worker
-            .join()
-            .map_err(|_| super::SourceError::Disconnected)?
-            .map_err(|e| match e {
-                CaptureFailure::Unavailable => super::SourceError::Unavailable,
-                CaptureFailure::Disconnected => super::SourceError::Disconnected,
-                CaptureFailure::Cancelled => super::SourceError::Cancelled,
-                CaptureFailure::InvalidBuffer => super::SourceError::InvalidBuffer,
-            })
-    }
-}
-impl super::CaptureSource for PipeWireSource {
-    fn start(&mut self) -> Result<(), super::SourceError> {
-        if self.worker.is_some() || self.max_seconds == 0 {
-            return Err(super::SourceError::Unavailable);
-        }
-        while self.notices_rx.try_recv().is_ok() {}
-        let (tx, rx) = std::sync::mpsc::channel();
-        let notices = self.notices_tx.clone();
-        let seconds = self.max_seconds;
-        let worker = std::thread::Builder::new()
-            .name("vold-pipewire".into())
-            .spawn(move || record(seconds, rx, notices))
-            .map_err(|_| super::SourceError::Unavailable)?;
-        self.worker = Some((tx, worker));
-        Ok(())
-    }
-    fn is_finished(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|(_, worker)| worker.is_finished())
-    }
-    fn finish(&mut self) -> Result<Vec<i16>, super::SourceError> {
-        self.stop(Control::Release)
-    }
-    fn cancel(&mut self) -> Result<(), super::SourceError> {
-        match self.stop(Control::Cancel) {
-            Err(super::SourceError::Cancelled) => Ok(()),
-            Ok(mut samples) => {
-                samples.fill(0);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-impl Drop for PipeWireSource {
-    fn drop(&mut self) {
-        if self.worker.is_some() {
-            if let Ok(mut samples) = self.stop(Control::Cancel) {
-                samples.fill(0);
-            }
-        }
-    }
-}
+#[path = "pipewire_process.rs"]
+mod process;
+pub use process::{capture_helper_main, PipeWireSource};
 
 #[cfg(test)]
 mod tests {

@@ -384,7 +384,7 @@ fn controller_discards_short_speech_cancel_and_disconnect_without_files() {
             self.cancelled = true;
             Ok(())
         }
-        fn is_finished(&self) -> bool {
+        fn is_finished(&mut self) -> bool {
             self.disconnect
         }
     }
@@ -619,7 +619,11 @@ fn private_pipewire_virtual_source_capture_disconnect_and_retry() {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = PcmStore::open(&runtime).unwrap();
         store.sweep().unwrap();
-        let mut capture = CaptureController::new(PipeWireSource::new(2), Vad, store);
+        let mut capture = CaptureController::new(
+            PipeWireSource::with_helper(2, env!("CARGO_BIN_EXE_vold-capture-helper")),
+            Vad,
+            store,
+        );
         capture.start(501).unwrap();
         std::thread::sleep(Duration::from_millis(800));
         let mut lease = capture.finish(501).unwrap();
@@ -792,5 +796,85 @@ fn cleanup_preserves_replaced_recovery_record_and_retries() {
     std::fs::rename(&original, &record).unwrap();
     lease.cleanup().unwrap();
     assert!(!record.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn stalled_capture_setup_reaches_owner_deadline_and_can_retry() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{pipewire_input::PipeWireSource, CaptureSource, SourceError};
+
+    let root = std::env::temp_dir().join(format!("vold-stalled-helper-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let helper = root.join("helper");
+    std::fs::write(&helper, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut source = PipeWireSource::with_helper(5, helper);
+    for _ in 0..2 {
+        let started = Instant::now();
+        loop {
+            if source.start().is_ok() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while !source.is_finished() {
+            assert!(started.elapsed() < Duration::from_millis(750));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(source.finish(), Err(SourceError::Unavailable));
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(750));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "native-capture")]
+#[test]
+fn stalled_capture_teardown_cannot_block_release_or_cancel_indefinitely() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{pipewire_input::PipeWireSource, CaptureSource, SourceError};
+
+    let root = std::env::temp_dir().join(format!("vold-stalled-release-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let helper = root.join("helper");
+    std::fs::write(&helper, "#!/bin/sh\nprintf '\\001\\002'\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut source = PipeWireSource::with_helper(5, helper);
+
+    fn start_and_wait_for_ready(source: &mut PipeWireSource) {
+        let started = Instant::now();
+        while source.start().is_err() {
+            assert!(started.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while source.try_notice().is_none() {
+            assert!(started.elapsed() < Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    start_and_wait_for_ready(&mut source);
+    assert_eq!(source.start(), Err(SourceError::Unavailable));
+    let release = Instant::now();
+    assert_eq!(source.finish(), Err(SourceError::Disconnected));
+    assert!(release.elapsed() < Duration::from_millis(750));
+
+    start_and_wait_for_ready(&mut source);
+    let cancel = Instant::now();
+    source.cancel().unwrap();
+    assert!(cancel.elapsed() < Duration::from_millis(250));
+
+    start_and_wait_for_ready(&mut source);
+    source.cancel().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

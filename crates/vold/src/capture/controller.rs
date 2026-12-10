@@ -12,7 +12,7 @@ pub trait CaptureSource {
     fn start(&mut self) -> Result<(), SourceError>;
     fn finish(&mut self) -> Result<Vec<i16>, SourceError>;
     fn cancel(&mut self) -> Result<(), SourceError>;
-    fn is_finished(&self) -> bool {
+    fn is_finished(&mut self) -> bool {
         false
     }
 }
