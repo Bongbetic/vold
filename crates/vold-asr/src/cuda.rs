@@ -201,13 +201,19 @@ impl CudaGraphs {
                     .core
                     .to_str()
                     .ok_or(ProviderError::CudaInitFailed)?;
+                // rc.10 moves the environment logger after passing a pointer to
+                // its builder field to ORT. Never install that custom logger.
                 if !ort::init_from(path)
-                    .with_logger(Box::new(|_, _, _, _, _| {}))
                     .commit()
                     .map_err(|_| ProviderError::CudaInitFailed)?
                 {
                     return Err(ProviderError::CudaInitFailed);
                 }
+                // No model or user input has entered ORT yet. Session-specific
+                // loggers still collect placement; suppress ordinary global logs.
+                ort::environment::get_environment()
+                    .map_err(|_| ProviderError::CudaInitFailed)?
+                    .set_log_level(LogLevel::Fatal);
                 *initialized = Some(generation.core.clone());
             }
         }
