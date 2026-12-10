@@ -1810,6 +1810,8 @@ f.readline()
     let silence = runner.process(1, vec![0; 100], deadline()).unwrap();
     assert_eq!(silence.status, "no_speech");
     assert!(silence.raw_asr.is_none());
+    assert!(silence.stop_to_stage2_done_us.is_none());
+    assert!(silence.chunk_durations_us.is_none());
     for id in [2, 3] {
         let result = runner.process(id, vec![1; 2400], deadline()).unwrap();
         assert_eq!(result.utterance_id, id);
@@ -1820,7 +1822,17 @@ f.readline()
         assert!(result.fallback_reason.is_some());
         assert_eq!(result.total_chunks, 1);
         assert_eq!(result.fallback_chunks, 1);
+        assert!(result.stop_to_stage2_done_us.is_some());
+        assert!(result.stop_to_stage2_done_us.unwrap() <= result.stop_to_terminal_ms * 1000 + 999);
+        assert!(result.chunk_durations_us.is_none());
+        let wire = serde_json::to_value(&result).unwrap();
+        assert!(wire["stop_to_stage2_done_us"].is_number());
+        assert!(wire["chunk_durations_us"].is_null());
     }
+    let silence = runner.process(4, vec![0; 100], deadline()).unwrap();
+    assert_eq!(silence.status, "no_speech");
+    assert!(silence.stop_to_stage2_done_us.is_none());
+    assert!(silence.chunk_durations_us.is_none());
     runner.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

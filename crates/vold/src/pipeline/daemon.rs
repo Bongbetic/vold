@@ -150,6 +150,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     pub fn stage_timing(&self) -> Option<super::StageTiming> {
         Some(self.stage.as_ref()?.timing())
     }
+    /// Private scorer observations for the last completed long dictation.
+    pub fn stage_chunk_durations(&self) -> Option<&[Duration]> {
+        self.stage.as_ref()?.chunk_durations()
+    }
     pub fn destination(&self) -> Option<&MemoryDestination> {
         self.stage.as_ref().map(StagePipeline::destination)
     }

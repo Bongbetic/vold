@@ -24,6 +24,7 @@ pub struct CleanupPipeline {
     progress: Vec<(usize, usize)>,
     progress_handler: Option<Box<dyn FnMut(usize, usize) + Send>>,
     cancellation: CancellationHandle,
+    chunk_durations: Vec<Duration>,
 }
 impl CleanupPipeline {
     pub fn new(
@@ -42,7 +43,12 @@ impl CleanupPipeline {
             progress: Vec::new(),
             progress_handler: None,
             cancellation: CancellationHandle::new(),
+            chunk_durations: Vec::new(),
         }
+    }
+    /// Completed long-chunk intervals, excluding the global chunk-planning pass.
+    pub(crate) fn chunk_durations(&self) -> &[Duration] {
+        &self.chunk_durations
     }
     pub fn progress(&self) -> &[(usize, usize)] {
         &self.progress
@@ -84,17 +90,13 @@ impl CleanupPipeline {
         &mut self,
         whole: &PreparedText,
         transport: &LlmTransport,
-        deadline: Deadline,
+        deadline: Option<Deadline>,
         start: Instant,
     ) -> Result<UtteranceResult, PreparationError> {
         let mut spans = Vec::new();
         let mut unavailable_during_planning = false;
-        let planning_limit = Deadline(
-            start
-                .checked_add(Duration::from_secs(6))
-                .unwrap_or(deadline.0)
-                .min(deadline.0),
-        );
+        let mut plan_verified = true;
+        let planning_limit = bounded_deadline(start, Duration::from_secs(6), deadline);
         let mut begin = 0;
         while begin < whole.units_len() {
             if self.cancellation.is_cancelled() {
@@ -121,9 +123,25 @@ impl CleanupPipeline {
                             sentence = Some(end);
                         }
                     }
-                    Ok(_) => break,
+                    Ok(_) => {
+                        if end == begin {
+                            plan_verified = false;
+                        }
+                        break;
+                    }
                     Err(TransportError::Cancelled) => return Err(PreparationError::Cancelled),
+                    Err(TransportError::Timeout) => {
+                        let text = whole.fallback()?;
+                        if self.cancellation.is_cancelled() {
+                            return Err(PreparationError::Cancelled);
+                        }
+                        return Ok(UtteranceResult::Whole(ChunkResult {
+                            text,
+                            fallback_reason: Some(FallbackReason::Timeout),
+                        }));
+                    }
                     Err(e) => {
+                        plan_verified = false;
                         if reason(BudgetError::Transport(e)) == FallbackReason::LlmUnavailable {
                             unavailable_during_planning = true;
                         }
@@ -150,10 +168,20 @@ impl CleanupPipeline {
             begin = end;
         }
         let total = spans.len();
-        let total_deadline = start
-            .checked_add(Duration::from_secs(6).saturating_mul(total as u32))
-            .unwrap_or(deadline.0)
-            .min(deadline.0);
+        // Only a completely token-verified plan may extend the original
+        // six-second budget. Preserve other planning failure fallbacks, but
+        // do not derive extra time from their punctuation-based spans.
+        let count = if plan_verified {
+            u32::try_from(total).map_err(|_| PreparationError::ChunkingRequired)?
+        } else {
+            1
+        };
+        let total_deadline = bounded_deadline(
+            start,
+            Duration::from_secs(6).saturating_mul(count),
+            deadline,
+        )
+        .0;
         let mut chunks = Vec::with_capacity(total);
         let mut unavailable = unavailable_during_planning;
         for (i, (begin, end)) in spans.into_iter().enumerate() {
@@ -165,11 +193,15 @@ impl CleanupPipeline {
                 handler(i + 1, total);
             }
             let part = whole.slice(begin, end);
-            let limit = Instant::now()
+            // This is the existing per-chunk deadline anchor; global planning
+            // and slice construction precede it.
+            let chunk_started = Instant::now();
+            let limit = chunk_started
                 .checked_add(Duration::from_secs(6))
                 .unwrap_or(total_deadline)
                 .min(total_deadline);
             let chunk_deadline = Deadline(limit);
+            let attempted = !unavailable;
             let completion = if unavailable {
                 Err(BudgetError::WorkerChanged)
             } else {
@@ -218,6 +250,9 @@ impl CleanupPipeline {
             {
                 text.pop();
             }
+            if attempted {
+                self.chunk_durations.push(chunk_started.elapsed());
+            }
             chunks.push(ChunkResult {
                 text,
                 fallback_reason: failure,
@@ -242,22 +277,52 @@ fn reason(error: BudgetError) -> FallbackReason {
         _ => FallbackReason::LlmUnavailable,
     }
 }
-impl Cleanup for CleanupPipeline {
-    type Error = PreparationError;
-    fn clean_dictation(
+fn dictation_budget(duration: Duration) -> Duration {
+    if duration < Duration::from_secs(5) {
+        Duration::from_millis(1500)
+    } else if duration <= Duration::from_secs(15) {
+        Duration::from_millis(3500)
+    } else {
+        Duration::from_secs(6)
+    }
+}
+fn bounded_deadline(start: Instant, budget: Duration, cap: Option<Deadline>) -> Deadline {
+    let end = start.checked_add(budget).unwrap_or(start);
+    Deadline(cap.map_or(end, |cap| end.min(cap.0)))
+}
+
+impl CleanupPipeline {
+    /// Engine-owned finite limits, for the production stage without a caller cap.
+    pub(crate) fn clean_dictation_managed(
         &mut self,
         id: u64,
         transcript: &str,
-        deadline: Deadline,
-    ) -> Result<UtteranceResult, Self::Error> {
+    ) -> Result<UtteranceResult, PreparationError> {
+        self.clean_dictation_with_cap(id, transcript, None)
+    }
+    pub(crate) fn run_command_managed(
+        &mut self,
+        request: CommandRequest<'_>,
+    ) -> Result<Result<String, CommandFailure>, PreparationError> {
+        self.run_command_with_cap(request, None)
+    }
+    fn clean_dictation_with_cap(
+        &mut self,
+        id: u64,
+        transcript: &str,
+        deadline: Option<Deadline>,
+    ) -> Result<UtteranceResult, PreparationError> {
         self.progress.clear();
+        self.chunk_durations.clear();
         if self.cancellation.is_cancelled() {
             return Err(PreparationError::Cancelled);
         }
         if self.availability != LlmAvailability::Ready {
             let why = (self.availability == LlmAvailability::Unavailable)
                 .then_some(FallbackReason::LlmUnavailable);
-            return self.fallback(id, transcript, deadline, why);
+            let fallback_deadline = deadline
+                .unwrap_or_else(|| bounded_deadline(Instant::now(), Duration::from_secs(6), None));
+            return self.fallback(id, transcript, fallback_deadline, why);
         }
         let start = Instant::now();
         let prepared = PreparedText::new(transcript, self.profile, &self.entries)?;
@@ -268,34 +333,27 @@ impl Cleanup for CleanupPipeline {
             .iter()
             .filter_map(Entry::budget_entry)
             .collect::<Vec<_>>();
-        let band = if self.duration < Duration::from_secs(5) {
-            Duration::from_millis(1500)
-        } else if self.duration <= Duration::from_secs(15) {
-            Duration::from_millis(3500)
-        } else {
-            Duration::from_secs(6)
-        };
-        let initial_deadline = Deadline(
-            start
-                .checked_add(band)
-                .unwrap_or(deadline.0)
-                .min(deadline.0),
+        let band = dictation_budget(self.duration);
+        let initial_deadline = bounded_deadline(start, band, deadline);
+        let plan = planner.plan_matching(
+            self.prompt(),
+            prepared.input(),
+            transcript,
+            &candidates,
+            BudgetMode::Dictation(self.duration),
+            initial_deadline,
         );
-        let completion = planner
-            .plan_matching(
-                self.prompt(),
-                prepared.input(),
-                transcript,
-                &candidates,
-                BudgetMode::Dictation(self.duration),
-                initial_deadline,
-            )
-            .and_then(|plan| plan.execute(&transport, initial_deadline));
+        // A failed initial plan has not established an executable chunk.
+        let single_chunk_planned = plan.is_ok();
+        let completion = plan.and_then(|plan| plan.execute(&transport, initial_deadline));
         let value = match completion {
             Ok(output) => match prepared.finish(&output.text, &output.finish_reason) {
                 Ok(text) => {
                     if self.cancellation.is_cancelled() {
                         return Err(PreparationError::Cancelled);
+                    }
+                    if self.duration > Duration::from_secs(15) {
+                        self.chunk_durations.push(start.elapsed());
                     }
                     return Ok(UtteranceResult::Whole(ChunkResult {
                         text,
@@ -314,13 +372,22 @@ impl Cleanup for CleanupPipeline {
             }
             Err(e) => reason(e),
         };
-        self.fallback(id, transcript, deadline, Some(value))
+        let result = self.fallback(
+            id,
+            transcript,
+            deadline.unwrap_or(initial_deadline),
+            Some(value),
+        );
+        if self.duration > Duration::from_secs(15) && single_chunk_planned && result.is_ok() {
+            self.chunk_durations.push(start.elapsed());
+        }
+        result
     }
-    fn run_command(
+    fn run_command_with_cap(
         &mut self,
         request: CommandRequest<'_>,
-        deadline: Deadline,
-    ) -> Result<Result<String, CommandFailure>, Self::Error> {
+        deadline: Option<Deadline>,
+    ) -> Result<Result<String, CommandFailure>, PreparationError> {
         if self.cancellation.is_cancelled() {
             return Ok(Err(CommandFailure::Cancelled));
         }
@@ -328,12 +395,7 @@ impl Cleanup for CleanupPipeline {
             return Ok(Err(CommandFailure::Unavailable));
         }
         let started = Instant::now();
-        let deadline = Deadline(
-            started
-                .checked_add(Duration::from_secs(8))
-                .unwrap_or(deadline.0)
-                .min(deadline.0),
-        );
+        let deadline = bounded_deadline(started, Duration::from_secs(8), deadline);
         let (instruction, source) = match request {
             CommandRequest::Draft { instruction, .. } => (instruction, None),
             CommandRequest::FromClipboard {
@@ -415,5 +477,58 @@ impl Cleanup for CleanupPipeline {
             return Ok(Err(CommandFailure::Cancelled));
         }
         Ok(result)
+    }
+}
+
+impl Cleanup for CleanupPipeline {
+    type Error = PreparationError;
+    fn clean_dictation(
+        &mut self,
+        id: u64,
+        transcript: &str,
+        deadline: Deadline,
+    ) -> Result<UtteranceResult, Self::Error> {
+        self.clean_dictation_with_cap(id, transcript, Some(deadline))
+    }
+    fn run_command(
+        &mut self,
+        request: CommandRequest<'_>,
+        deadline: Deadline,
+    ) -> Result<Result<String, CommandFailure>, Self::Error> {
+        self.run_command_with_cap(request, Some(deadline))
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    fn dictation_band_boundaries_remain_unchanged() {
+        assert_eq!(
+            dictation_budget(Duration::from_millis(4999)),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            dictation_budget(Duration::from_secs(5)),
+            Duration::from_millis(3500)
+        );
+        assert_eq!(
+            dictation_budget(Duration::from_secs(15)),
+            Duration::from_millis(3500)
+        );
+        assert_eq!(
+            dictation_budget(Duration::from_millis(15001)),
+            Duration::from_secs(6)
+        );
+    }
+    #[test]
+    fn stage_budgets_and_explicit_caller_cap_remain_bounded() {
+        let start = Instant::now();
+        for milliseconds in [1500, 3500, 6000, 8000, 12000] {
+            let budget = Duration::from_millis(milliseconds);
+            assert_eq!(bounded_deadline(start, budget, None).0, start + budget);
+            let short = Deadline(start + Duration::from_millis(100));
+            assert_eq!(bounded_deadline(start, budget, Some(short)).0, short.0);
+        }
     }
 }
