@@ -1,8 +1,8 @@
 use super::validation::CompletionError;
 use super::{
-    BudgetError, BudgetMode, BudgetPlanner, ChunkResult, Cleanup, CommandFailure, CommandRequest,
-    Entry, LlmTransport, PreparationError, PreparedText, Profile, RuleCleaner, TransportError,
-    UtteranceResult,
+    BudgetError, BudgetMode, BudgetPlanner, CancellationHandle, ChunkResult, Cleanup,
+    CommandFailure, CommandRequest, Entry, LlmTransport, PreparationError, PreparedText, Profile,
+    RuleCleaner, TransportError, UtteranceResult,
 };
 use crate::supervision::Deadline;
 use std::path::PathBuf;
@@ -22,7 +22,8 @@ pub struct CleanupPipeline {
     availability: LlmAvailability,
     duration: Duration,
     progress: Vec<(usize, usize)>,
-    progress_handler: Option<Box<dyn FnMut(usize, usize)>>,
+    progress_handler: Option<Box<dyn FnMut(usize, usize) + Send>>,
+    cancellation: CancellationHandle,
 }
 impl CleanupPipeline {
     pub fn new(
@@ -40,13 +41,18 @@ impl CleanupPipeline {
             duration,
             progress: Vec::new(),
             progress_handler: None,
+            cancellation: CancellationHandle::new(),
         }
     }
     pub fn progress(&self) -> &[(usize, usize)] {
         &self.progress
     }
-    pub fn set_progress_handler(&mut self, handler: impl FnMut(usize, usize) + 'static) {
+    pub fn set_progress_handler(&mut self, handler: impl FnMut(usize, usize) + Send + 'static) {
         self.progress_handler = Some(Box::new(handler));
+    }
+    /// A new pipeline owns a fresh latch for one utterance; clone before starting work.
+    pub fn cancellation_handle(&self) -> CancellationHandle {
+        self.cancellation.clone()
     }
     fn prompt(&self) -> &'static str {
         match self.profile {
@@ -61,8 +67,14 @@ impl CleanupPipeline {
         deadline: Deadline,
         reason: Option<FallbackReason>,
     ) -> Result<UtteranceResult, PreparationError> {
+        if self.cancellation.is_cancelled() {
+            return Err(PreparationError::Cancelled);
+        }
         let result = RuleCleaner::new(self.profile, self.entries.clone())
             .clean_dictation(id, transcript, deadline)?;
+        if self.cancellation.is_cancelled() {
+            return Err(PreparationError::Cancelled);
+        }
         Ok(UtteranceResult::Whole(ChunkResult {
             text: result.text(),
             fallback_reason: reason,
@@ -86,6 +98,9 @@ impl CleanupPipeline {
         );
         let mut begin = 0;
         while begin < whole.units_len() {
+            if self.cancellation.is_cancelled() {
+                return Err(PreparationError::Cancelled);
+            }
             let mut end = begin;
             let mut sentence = None;
             while end < whole.units_len() {
@@ -98,6 +113,7 @@ impl CleanupPipeline {
                         }
                     }
                     Ok(_) => break,
+                    Err(TransportError::Cancelled) => return Err(PreparationError::Cancelled),
                     Err(e) => {
                         return self.fallback(
                             id,
@@ -126,6 +142,9 @@ impl CleanupPipeline {
         let mut chunks = Vec::with_capacity(total);
         let mut unavailable = false;
         for (i, (begin, end)) in spans.into_iter().enumerate() {
+            if self.cancellation.is_cancelled() {
+                return Err(PreparationError::Cancelled);
+            }
             self.progress.push((i + 1, total));
             if let Some(handler) = self.progress_handler.as_mut() {
                 handler(i + 1, total);
@@ -167,6 +186,9 @@ impl CleanupPipeline {
                         }),
                     ),
                 },
+                Err(BudgetError::Transport(TransportError::Cancelled)) => {
+                    return Err(PreparationError::Cancelled)
+                }
                 Err(error) => {
                     let why = reason(error);
                     if why == FallbackReason::LlmUnavailable {
@@ -185,6 +207,9 @@ impl CleanupPipeline {
                 text,
                 fallback_reason: failure,
             });
+        }
+        if self.cancellation.is_cancelled() {
+            return Err(PreparationError::Cancelled);
         }
         Ok(UtteranceResult::chunks(chunks).expect("chunked input has at least one span"))
     }
@@ -211,6 +236,9 @@ impl Cleanup for CleanupPipeline {
         deadline: Deadline,
     ) -> Result<UtteranceResult, Self::Error> {
         self.progress.clear();
+        if self.cancellation.is_cancelled() {
+            return Err(PreparationError::Cancelled);
+        }
         if self.availability != LlmAvailability::Ready {
             let why = (self.availability == LlmAvailability::Unavailable)
                 .then_some(FallbackReason::LlmUnavailable);
@@ -218,7 +246,7 @@ impl Cleanup for CleanupPipeline {
         }
         let start = Instant::now();
         let prepared = PreparedText::new(transcript, self.profile, &self.entries)?;
-        let transport = LlmTransport::new(&self.socket);
+        let transport = LlmTransport::with_cancellation(&self.socket, self.cancellation.clone());
         let planner = BudgetPlanner::new(&transport);
         let candidates = self
             .entries
@@ -251,10 +279,13 @@ impl Cleanup for CleanupPipeline {
         let value = match completion {
             Ok(output) => match prepared.finish(&output.text, &output.finish_reason) {
                 Ok(text) => {
+                    if self.cancellation.is_cancelled() {
+                        return Err(PreparationError::Cancelled);
+                    }
                     return Ok(UtteranceResult::Whole(ChunkResult {
                         text,
                         fallback_reason: None,
-                    }))
+                    }));
                 }
                 Err(CompletionError::Truncated) => FallbackReason::Truncated,
                 Err(CompletionError::Sentinel) => FallbackReason::SentinelError,
@@ -262,6 +293,9 @@ impl Cleanup for CleanupPipeline {
             },
             Err(BudgetError::NeedsChunking) => {
                 return self.chunked(id, transcript, &prepared, &transport, deadline, start)
+            }
+            Err(BudgetError::Transport(TransportError::Cancelled)) => {
+                return Err(PreparationError::Cancelled)
             }
             Err(e) => reason(e),
         };
@@ -272,6 +306,9 @@ impl Cleanup for CleanupPipeline {
         request: CommandRequest<'_>,
         deadline: Deadline,
     ) -> Result<Result<String, CommandFailure>, Self::Error> {
+        if self.cancellation.is_cancelled() {
+            return Ok(Err(CommandFailure::Cancelled));
+        }
         if self.availability != LlmAvailability::Ready {
             return Ok(Err(CommandFailure::Unavailable));
         }
@@ -308,7 +345,7 @@ impl Cleanup for CleanupPipeline {
         } else {
             "Execute the drafting instruction. Return only the requested text. Preserve snippet sentinels exactly."
         };
-        let transport = LlmTransport::new(&self.socket);
+        let transport = LlmTransport::with_cancellation(&self.socket, self.cancellation.clone());
         let candidates = self
             .entries
             .iter()
@@ -324,11 +361,17 @@ impl Cleanup for CleanupPipeline {
                 deadline,
             )
             .and_then(|plan| plan.execute(&transport, deadline));
-        Ok(match completion {
+        if self.cancellation.is_cancelled() {
+            return Ok(Err(CommandFailure::Cancelled));
+        }
+        let result = match completion {
             Ok(output) => prepared
                 .finish(&output.text, &output.finish_reason)
                 .map_err(|_| CommandFailure::InvalidOutput),
             Err(BudgetError::SelectionTooLarge) => Err(CommandFailure::SelectionTooLarge),
+            Err(BudgetError::Transport(TransportError::Cancelled)) => {
+                Err(CommandFailure::Cancelled)
+            }
             Err(BudgetError::Transport(TransportError::Timeout)) => Err(CommandFailure::Timeout),
             Err(
                 BudgetError::Transport(TransportError::InvalidResponse | TransportError::TooLarge)
@@ -341,6 +384,10 @@ impl Cleanup for CleanupPipeline {
                 Err(CommandFailure::InvalidOutput)
             }
             Err(_) => Err(CommandFailure::Unavailable),
-        })
+        };
+        if self.cancellation.is_cancelled() {
+            return Ok(Err(CommandFailure::Cancelled));
+        }
+        Ok(result)
     }
 }

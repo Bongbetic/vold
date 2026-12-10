@@ -1,20 +1,69 @@
 //! HTTP requests to the local llama-server socket. Never logs request or response bodies.
 use crate::supervision::Deadline;
-use curl::easy::{Easy, List};
+use curl::easy::{Easy2, Handler, List, WriteError};
+use curl::multi::{Multi, MultiWaker};
 use serde_json::{json, Value};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TransportError {
+    Cancelled,
     Unavailable,
     Timeout,
     InvalidResponse,
     TooLarge,
     HttpStatus(u32),
+}
+
+#[derive(Default, Clone)]
+pub struct CancellationHandle(Arc<CancellationState>);
+#[derive(Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    waker: Mutex<Option<MultiWaker>>,
+}
+impl CancellationHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        if let Some(waker) = self
+            .0
+            .waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = waker.wakeup();
+        }
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+}
+#[derive(Default)]
+struct ResponseBody {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+impl Handler for ResponseBody {
+    fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
+        if self.bytes.len().saturating_add(data.len()) > MAX_BODY {
+            self.overflow = true;
+            return Ok(0);
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
 }
 
 /// Raw completion data, which must be validated before delivery.
@@ -25,9 +74,13 @@ pub struct ChatCompletion {
 
 pub struct LlmTransport {
     socket: PathBuf,
+    cancel: CancellationHandle,
 }
 impl LlmTransport {
     pub(super) fn identity(&self) -> Result<(u64, u64), TransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         check_socket(&self.socket)?;
         let metadata =
             std::fs::symlink_metadata(&self.socket).map_err(|_| TransportError::Unavailable)?;
@@ -36,6 +89,13 @@ impl LlmTransport {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            cancel: CancellationHandle::new(),
+        }
+    }
+    pub fn with_cancellation(socket: impl Into<PathBuf>, cancel: CancellationHandle) -> Self {
+        Self {
+            socket: socket.into(),
+            cancel,
         }
     }
     pub fn health(&self, deadline: Deadline) -> Result<bool, TransportError> {
@@ -127,6 +187,9 @@ impl LlmTransport {
         body: Option<Value>,
         deadline: Deadline,
     ) -> Result<Value, TransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         if Instant::now() >= deadline.0 {
             return Err(TransportError::Timeout);
         }
@@ -141,7 +204,7 @@ impl LlmTransport {
             .ok_or(TransportError::Timeout)?;
         // libcurl treats zero milliseconds as an infinite timeout.
         let timeout = remaining.max(Duration::from_millis(1));
-        let mut handle = Easy::new();
+        let mut handle = Easy2::new(ResponseBody::default());
         handle
             .unix_socket_path(Some(&self.socket))
             .map_err(|_| TransportError::Unavailable)?;
@@ -174,37 +237,85 @@ impl LlmTransport {
                 .post_fields_copy(data.as_bytes())
                 .map_err(|_| TransportError::Unavailable)?;
         }
-        let mut bytes = Vec::new();
-        let mut overflow = false;
-        let result = {
-            let mut transfer = handle.transfer();
-            transfer
-                .write_function(|chunk| {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                        overflow = true;
-                        return Ok(0);
+        let multi = Multi::new();
+        let handle = multi
+            .add2(handle)
+            .map_err(|_| TransportError::Unavailable)?;
+        {
+            let mut slot = self
+                .cancel
+                .0
+                .waker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return Err(TransportError::Unavailable);
+            }
+            *slot = Some(multi.waker());
+        }
+        let result = loop {
+            if self.cancel.is_cancelled() {
+                break Err(TransportError::Cancelled);
+            }
+            if Instant::now() >= deadline.0 {
+                break Err(TransportError::Timeout);
+            }
+            let running = match multi.perform() {
+                Ok(n) => n,
+                Err(_) => break Err(TransportError::Unavailable),
+            };
+            if self.cancel.is_cancelled() {
+                break Err(TransportError::Cancelled);
+            }
+            if running == 0 {
+                let mut done = None;
+                multi.messages(|message| {
+                    if let Some(result) = message.result_for2(&handle) {
+                        done = Some(result);
                     }
-                    bytes.extend_from_slice(chunk);
-                    Ok(chunk.len())
-                })
-                .map_err(|_| TransportError::Unavailable)?;
-            transfer.perform()
+                });
+                break match done {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(e)) if e.is_operation_timedout() => Err(TransportError::Timeout),
+                    _ => Err(TransportError::Unavailable),
+                };
+            }
+            let remaining = deadline.0.saturating_duration_since(Instant::now());
+            if multi.poll(&mut [], remaining).is_err() {
+                break Err(TransportError::Unavailable);
+            }
         };
-        if overflow {
+        *self
+            .cancel
+            .0
+            .waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let handle = multi
+            .remove2(handle)
+            .map_err(|_| TransportError::Unavailable)?;
+        drop(multi);
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        if handle.get_ref().overflow {
             return Err(TransportError::TooLarge);
         }
-        if Instant::now() >= deadline.0 || result.as_ref().is_err_and(|e| e.is_operation_timedout())
-        {
+        if Instant::now() >= deadline.0 {
             return Err(TransportError::Timeout);
         }
-        result.map_err(|_| TransportError::Unavailable)?;
+        result?;
         let status = handle
             .response_code()
             .map_err(|_| TransportError::InvalidResponse)?;
         if status != 200 {
             return Err(TransportError::HttpStatus(status));
         }
-        let value = serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+        let value = serde_json::from_slice(&handle.get_ref().bytes)
+            .map_err(|_| TransportError::InvalidResponse)?;
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         if Instant::now() >= deadline.0 {
             return Err(TransportError::Timeout);
         }

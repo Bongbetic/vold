@@ -1373,3 +1373,210 @@ fn command_success_validates_and_expands_snippet() {
     assert_eq!(result, Ok("“literal” body".into()));
     server.join().unwrap();
 }
+
+#[test]
+fn cancellation_closes_silent_uds_and_allows_fresh_request() {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use vold::cleanup::{CancellationHandle, LlmTransport, TransportError};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 2048];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        ready_tx.send(()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(stream.read(&mut request).unwrap(), 0);
+        let (mut second, _) = listener.accept().unwrap();
+        assert!(second.read(&mut request).unwrap() > 0);
+        let body = r#"{"status":"ok"}"#;
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let cancel = CancellationHandle::new();
+    let client = LlmTransport::with_cancellation(&fixture.path, cancel.clone());
+    let thread = std::thread::spawn(move || {
+        client.health(Deadline(Instant::now() + Duration::from_secs(10)))
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    cancel.cancel();
+    assert_eq!(thread.join().unwrap(), Err(TransportError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let fresh = LlmTransport::new(&fixture.path);
+    assert_eq!(
+        fresh.health(Deadline(Instant::now() + Duration::from_secs(2))),
+        Ok(true)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellation_between_budget_and_chat_sends_no_chat() {
+    use vold::cleanup::{
+        BudgetError, BudgetMode, BudgetPlanner, CancellationHandle, LlmTransport, TransportError,
+    };
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            respond(
+                &mut stream,
+                if expected == "/tokenize" {
+                    r#"{"tokens":[1,2,3]}"#
+                } else {
+                    r#"{"prompt":"rendered"}"#
+                },
+            );
+        }
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(listener.accept().is_err());
+    });
+    let cancel = CancellationHandle::new();
+    let transport = LlmTransport::with_cancellation(&fixture.path, cancel.clone());
+    let deadline = Deadline(Instant::now() + Duration::from_secs(2));
+    let plan = BudgetPlanner::new(&transport)
+        .plan("base", "input", &[], BudgetMode::Command, deadline)
+        .unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        plan.execute(&transport, deadline),
+        Err(BudgetError::Transport(TransportError::Cancelled))
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn cancelled_pipeline_returns_no_dictation_or_command_text() {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use vold::cleanup::{
+        CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability, PreparationError,
+    };
+    for command in [false, true] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0; 2048];
+            assert!(stream.read(&mut bytes).unwrap() > 0);
+            ready_tx.send(()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            while stream.read(&mut bytes).unwrap() != 0 {}
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(20),
+        );
+        let cancel = pipeline.cancellation_handle();
+        let worker = std::thread::spawn(move || {
+            if command {
+                assert_eq!(
+                    pipeline
+                        .run_command(
+                            CommandRequest::Draft {
+                                utterance_id: 1,
+                                instruction: "draft"
+                            },
+                            Deadline(Instant::now() + Duration::from_secs(10))
+                        )
+                        .unwrap(),
+                    Err(CommandFailure::Cancelled)
+                );
+            } else {
+                assert!(matches!(
+                    pipeline.clean_dictation(
+                        1,
+                        "dictation",
+                        Deadline(Instant::now() + Duration::from_secs(10))
+                    ),
+                    Err(PreparationError::Cancelled)
+                ));
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.cancel();
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn command_cancel_interrupts_template_and_chat_requests() {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use vold::cleanup::{CleanupPipeline, CommandFailure, CommandRequest, LlmAvailability};
+    for target in ["/apply-template", "/v1/chat/completions"] {
+        let fixture = SocketFixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_http_request(&mut stream);
+            if path.starts_with(&format!("POST {target} ")) {
+                ready_tx.send(()).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut bytes = [0; 16];
+                assert_eq!(stream.read(&mut bytes).unwrap(), 0);
+                break;
+            }
+            if path.starts_with("POST /tokenize ") {
+                respond(&mut stream, r#"{"tokens":[1,2,3]}"#);
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else {
+                panic!("unexpected request");
+            }
+        });
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Prompt,
+            vec![],
+            &fixture.path,
+            LlmAvailability::Ready,
+            Duration::from_secs(20),
+        );
+        let cancel = pipeline.cancellation_handle();
+        let worker = std::thread::spawn(move || {
+            pipeline
+                .run_command(
+                    CommandRequest::Draft {
+                        utterance_id: 1,
+                        instruction: "draft",
+                    },
+                    Deadline(Instant::now() + Duration::from_secs(10)),
+                )
+                .unwrap()
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.cancel();
+        assert_eq!(worker.join().unwrap(), Err(CommandFailure::Cancelled));
+        server.join().unwrap();
+    }
+}

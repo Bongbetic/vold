@@ -185,6 +185,7 @@ fn core(word: &str) -> &str {
 pub enum PreparationError {
     ReservedSentinel,
     ChunkingRequired,
+    Cancelled,
 }
 
 /// The sentinel-bearing text is suitable for Stage 2. Expansion is always checked.

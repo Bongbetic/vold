@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-curl = { version = "=0.4.49", default-features = false }
+curl = { version = "=0.4.49", default-features = false, features = ["poll_7_68_0"] }
 libc = "=0.2.186"
 serde_json = "=1.0.145"
 unicode-normalization = "=0.1.26"
