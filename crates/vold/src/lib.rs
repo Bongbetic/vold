@@ -11,7 +11,7 @@ pub mod capture {
     mod session;
     #[cfg(feature = "native-capture")]
     pub mod silero;
-    pub use pcm::PcmStore;
+    pub use pcm::{PcmStore, PcmWriteError};
     pub use session::{CaptureEvent, CaptureSession, DeviceEvent};
     use std::path::{Path, PathBuf};
     use std::time::Duration;

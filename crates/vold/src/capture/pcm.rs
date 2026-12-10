@@ -12,6 +12,66 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! { static FAULTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) }; }
+#[cfg(test)]
+fn inject(points: &[&'static str]) {
+    FAULTS.with(|faults| *faults.borrow_mut() = points.to_vec());
+}
+#[cfg(test)]
+fn fault(point: &'static str) -> io::Result<()> {
+    FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        if let Some(index) = faults.iter().position(|p| *p == point) {
+            faults.remove(index);
+            Err(io::Error::other(format!("injected {point}")))
+        } else {
+            Ok(())
+        }
+    })
+}
+#[cfg(not(test))]
+fn fault(_: &'static str) -> io::Result<()> {
+    Ok(())
+}
+
+/// A failed PCM write whose cleanup also failed; the lease retains retry authority.
+pub struct PcmWriteError {
+    write_error: io::Error,
+    cleanup_error: io::Error,
+    lease: Option<PcmLease>,
+}
+impl PcmWriteError {
+    pub fn write_error(&self) -> &io::Error {
+        &self.write_error
+    }
+    pub fn cleanup_error(&self) -> &io::Error {
+        &self.cleanup_error
+    }
+    pub fn take_lease(&mut self) -> Option<PcmLease> {
+        self.lease.take()
+    }
+}
+impl std::fmt::Debug for PcmWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PcmWriteError")
+            .field("write_error", &self.write_error)
+            .field("cleanup_error", &self.cleanup_error)
+            .field("lease_available", &self.lease.is_some())
+            .finish()
+    }
+}
+impl std::fmt::Display for PcmWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PCM write failed: {}; cleanup failed: {}",
+            self.write_error, self.cleanup_error
+        )
+    }
+}
+impl std::error::Error for PcmWriteError {}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
@@ -241,15 +301,26 @@ impl PcmStore {
             let file = guard.file.as_mut().expect("file present");
             for sample in samples {
                 file.write_all(&sample.to_le_bytes())?;
+                fault("pcm_write")?;
             }
             file.flush()
         })();
         if let Err(write_error) = result {
             return match guard.cleanup() {
                 Ok(()) => Err(write_error),
-                Err(cleanup_error) => Err(io::Error::other(format!(
-                    "PCM write failed: {write_error}; cleanup failed: {cleanup_error}"
-                ))),
+                Err(cleanup_error) => {
+                    let lease = PcmLease {
+                        utterance_id: id,
+                        path,
+                        post_vad_duration: duration,
+                        guard: Some(guard),
+                    };
+                    Err(io::Error::other(PcmWriteError {
+                        write_error,
+                        cleanup_error,
+                        lease: Some(lease),
+                    }))
+                }
             };
         }
         Ok(PcmLease {
@@ -373,6 +444,7 @@ impl Guard {
                 file.write_all(&zeros[..n])?;
                 remaining -= n as u64;
             }
+            fault("pcm_sync")?;
             file.sync_data()?;
             verify(
                 &self.inner.tmp,
@@ -380,14 +452,18 @@ impl Guard {
                 file,
                 &self.expected,
             )?;
+            fault("pcm_unlink")?;
             unlinkat(&self.inner.tmp, OsStr::new(&self.filename))?;
             self.stage = CleanupStage::PcmUnlinked;
         }
         if self.stage == CleanupStage::PcmUnlinked {
+            fault("tmp_sync")?;
             self.inner.tmp.sync_all()?;
+            fault("record_unlink")?;
             unlinkat(&self.inner.records, OsStr::new(&self.recordname))?;
             self.stage = CleanupStage::RecordUnlinked;
         }
+        fault("record_sync")?;
         self.inner.records.sync_all()?;
         self.file = None;
         Ok(())
@@ -396,5 +472,109 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn fixture() -> (PathBuf, PcmStore) {
+        let path = std::env::temp_dir().join(format!(
+            "vold-pcm-fault-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = PcmStore::open(&path).unwrap();
+        store.sweep().unwrap();
+        (path, store)
+    }
+    #[test]
+    fn failed_write_and_failed_scrub_return_retryable_authority() {
+        let (path, store) = fixture();
+        inject(&["pcm_write", "pcm_sync"]);
+        let mut error = match store.create(20, &[7; 100], Duration::from_secs(1)) {
+            Ok(_) => panic!("expected failure"),
+            Err(e) => e,
+        };
+        let error = error
+            .get_mut()
+            .unwrap()
+            .downcast_mut::<PcmWriteError>()
+            .unwrap();
+        let mut lease = error.take_lease().unwrap();
+        assert!(lease.worker_path().exists());
+        lease.cleanup().unwrap();
+        assert!(!lease.worker_path().exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn cleanup_failures_keep_retry_authority() {
+        for (id, point) in [
+            "pcm_sync",
+            "pcm_unlink",
+            "tmp_sync",
+            "record_unlink",
+            "record_sync",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (path, store) = fixture();
+            let mut lease = store
+                .create(id as u64, &[1, 2, 3], Duration::from_secs(1))
+                .unwrap();
+            let other = store.directory().join("sentinel");
+            std::fs::write(&other, b"keep").unwrap();
+            inject(&[point]);
+            assert!(lease.cleanup().is_err(), "{point}");
+            assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+            lease.cleanup().unwrap();
+            assert!(!lease.worker_path().exists());
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+    #[test]
+    fn controller_exposes_retryable_failed_write() {
+        use crate::capture::{
+            Capture, CaptureController, CaptureError, CaptureSource, SourceError, SpeechDetector,
+        };
+        struct Source;
+        impl CaptureSource for Source {
+            fn start(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+                Ok(vec![7; 2400])
+            }
+            fn cancel(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
+        }
+        struct Vad;
+        impl SpeechDetector for Vad {
+            fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+                Ok(samples.to_vec())
+            }
+        }
+        let (path, store) = fixture();
+        let mut controller = CaptureController::new(Source, Vad, store);
+        controller.start(31).unwrap();
+        inject(&["pcm_write", "pcm_sync"]);
+        let mut error = match controller.finish(31) {
+            Err(CaptureError::Storage(error)) => error,
+            _ => panic!("expected storage failure"),
+        };
+        let error = error
+            .get_mut()
+            .unwrap()
+            .downcast_mut::<PcmWriteError>()
+            .unwrap();
+        let mut lease = error.take_lease().unwrap();
+        lease.cleanup().unwrap();
+        assert!(!lease.worker_path().exists());
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
