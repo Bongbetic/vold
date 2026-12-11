@@ -50,7 +50,10 @@ impl FlagContext {
                         && i >= 2
                         && words[..i - 1]
                             .iter()
-                            .any(|w| matches!(*w, "run" | "invoke" | "execute" | "launch")));
+                            .any(|w| matches!(*w, "run" | "invoke" | "execute" | "launch"))
+                        && words[..i]
+                            .iter()
+                            .any(|w| matches!(*w, "command" | "terminal" | "cli")));
                 frame && matches!(w[1], "dash" | "double") && w[2] == "dash"
             })
         })
@@ -231,7 +234,6 @@ impl CleanupPipeline {
         )
         .0;
         let mut chunks = Vec::with_capacity(total);
-        let mut flag_context = FlagContext::default();
         let mut unavailable = unavailable_during_planning;
         for (i, (begin, end)) in spans.into_iter().enumerate() {
             if self.cancellation.is_cancelled() {
@@ -245,7 +247,6 @@ impl CleanupPipeline {
             // This is the existing per-chunk deadline anchor; global planning
             // and slice construction precede it.
             let chunk_started = Instant::now();
-            let prompt = self.prompt_for(part.raw(), &mut flag_context);
             let limit = chunk_started
                 .checked_add(Duration::from_secs(6))
                 .unwrap_or(total_deadline)
@@ -262,7 +263,7 @@ impl CleanupPipeline {
                     .collect::<Vec<_>>();
                 BudgetPlanner::new(transport)
                     .plan_matching(
-                        &prompt,
+                        self.prompt(),
                         part.input(),
                         part.raw(),
                         &candidates,
@@ -588,6 +589,8 @@ mod deadline_tests {
                 "She ended with “a pause” dash dash then continued",
                 "run tool. with dash dash quiet",
                 "run tool with “a pause” dash dash quiet",
+                "run the mixer with dash dash of salt",
+                "run tool\nwith dash dash quiet",
             ] {
                 assert_eq!(
                     pipeline.prompt_for(ordinary, &mut FlagContext::default()),
@@ -602,8 +605,8 @@ mod deadline_tests {
             };
             assert!(base.contains(style));
             for text in [
-                "run tool with dash dash dry dash run",
-                "invoke server with dash dash cache dash control",
+                "run command with dash dash dry dash run",
+                "invoke cli with dash dash cache dash control",
                 "set flag double dash verbose",
             ] {
                 let flag = pipeline.prompt_for(text, &mut FlagContext::default());

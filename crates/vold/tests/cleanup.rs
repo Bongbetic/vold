@@ -780,7 +780,7 @@ fn flag_prompt_reaches_chat_with_explicit_inner_dash_unchanged() {
                         .contains("spoken “dash” between flag-name components"));
                     assert_eq!(
                         body["messages"][1]["content"],
-                        "invoke server with dash dash cache dash control"
+                        "invoke cli with dash dash cache dash control"
                     );
                     r#"{"choices":[{"message":{"content":"invoke server with --cache-control"},"finish_reason":"stop"}]}"#
                 }
@@ -798,7 +798,7 @@ fn flag_prompt_reaches_chat_with_explicit_inner_dash_unchanged() {
     let result = pipeline
         .clean_dictation(
             1,
-            "invoke server with dash dash cache dash control",
+            "invoke cli with dash dash cache dash control",
             Deadline(Instant::now() + Duration::from_secs(5)),
         )
         .unwrap();
@@ -906,7 +906,7 @@ fn chunked_prompt_keeps_quote_state_across_raw_parts() {
         }
     });
     let transcript = format!(
-        "\"{}. run tool with dash dash quiet.\"",
+        "\"{}. run tool with dash dash quiet.\" run command\nwith dash dash verbose",
         vec!["word"; 299].join(" ")
     );
     let mut pipeline = CleanupPipeline::new(
