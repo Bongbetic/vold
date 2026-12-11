@@ -66,6 +66,41 @@ impl CleanupPipeline {
             _ => "Clean speech disfluencies while preserving meaning. Capitalize sentences and add final punctuation. Preserve all snippet sentinels exactly.",
         }
     }
+    fn prompt_for(&self, transcript: &str) -> String {
+        let mut outside = String::new();
+        let mut quote = None;
+        for c in transcript.chars() {
+            match (quote, c) {
+                (None, '"') => {
+                    quote = Some('"');
+                    outside.push(' ');
+                }
+                (None, '“') => {
+                    quote = Some('”');
+                    outside.push(' ');
+                }
+                (Some(end), c) if c == end => {
+                    quote = None;
+                    outside.push(' ');
+                }
+                (Some(_), _) => outside.push(' '),
+                (None, c) => outside.extend(c.to_lowercase()),
+            }
+        }
+        let mut prompt = self.prompt().to_owned();
+        let words: Vec<_> = outside
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
+        if words.windows(4).any(|w| {
+            matches!(w[0], "with" | "flag")
+                && ((w[1] == "dash" && w[2] == "dash") || (w[1] == "double" && w[2] == "dash"))
+                && !w[3].is_empty()
+        }) {
+            prompt.push_str(" In a CLI flag, spoken “dash dash” or “double dash” denotes “--”, and spoken “dash” between flag-name components denotes “-”. Keep the dictated name; do not invent components. Example: “run tool with dash dash dry dash run” → “run tool with --dry-run”. Ordinary dash punctuation is not a CLI flag.");
+        }
+        prompt
+    }
     fn fallback(
         &self,
         id: u64,
@@ -212,7 +247,7 @@ impl CleanupPipeline {
                     .collect::<Vec<_>>();
                 BudgetPlanner::new(transport)
                     .plan_matching(
-                        self.prompt(),
+                        &self.prompt_for(part.raw()),
                         part.input(),
                         part.raw(),
                         &candidates,
@@ -336,7 +371,7 @@ impl CleanupPipeline {
         let band = dictation_budget(self.duration);
         let initial_deadline = bounded_deadline(start, band, deadline);
         let plan = planner.plan_matching(
-            self.prompt(),
+            &self.prompt_for(transcript),
             prepared.input(),
             transcript,
             &candidates,
@@ -502,6 +537,58 @@ impl Cleanup for CleanupPipeline {
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+    #[test]
+    fn dictation_prompt_routes_only_explicit_unquoted_cues() {
+        for profile in [
+            Profile::Default,
+            Profile::Code,
+            Profile::Prompt,
+            Profile::Document,
+        ] {
+            let pipeline = CleanupPipeline::new(
+                profile,
+                vec![],
+                "/unused",
+                LlmAvailability::Ready,
+                Duration::from_secs(2),
+            );
+            let base = pipeline.prompt();
+            for ordinary in [
+                "I am sorry, I am late",
+                "I mean it",
+                "use a dash between clauses",
+                "say \"tea, sorry, coffee\"",
+                "say \"double dash dry\"",
+                "do not send it",
+                "No, actually that is true",
+                "I agree. No, actually that is true",
+                "She said \"tea, no, actually coffee\" aloud",
+                "we discussed no actually",
+                "do not meet on Monday, no, actually Tuesday",
+                "do not book tea, sorry, coffee for tomorrow",
+                "say \"run with dash dash quiet\" aloud",
+                "she said “with dash dash quiet” aloud",
+                "a dash dash of salt",
+            ] {
+                assert_eq!(pipeline.prompt_for(ordinary), base, "{ordinary}");
+            }
+            let style = if profile == Profile::Code {
+                "Keep original casing and final punctuation."
+            } else {
+                "Capitalize sentences and add final punctuation."
+            };
+            assert!(base.contains(style));
+            for text in [
+                "run tool with dash dash dry dash run",
+                "invoke server with dash dash cache dash control",
+                "set flag double dash verbose",
+            ] {
+                let flag = pipeline.prompt_for(text);
+                assert!(flag.starts_with(base));
+                assert!(flag.contains("In a CLI flag"), "{text}");
+            }
+        }
+    }
     #[test]
     fn dictation_band_boundaries_remain_unchanged() {
         assert_eq!(

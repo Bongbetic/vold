@@ -754,6 +754,60 @@ fn real_qwen_rendered_prompt_count_matches_fixture() {
 }
 
 #[test]
+fn flag_prompt_reaches_chat_with_explicit_inner_dash_unchanged() {
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for expected in [
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/apply-template",
+            "/tokenize",
+            "/v1/chat/completions",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body) = read_http_request(&mut stream);
+            assert!(path.starts_with(&format!("POST {expected} ")));
+            let response = match expected {
+                "/tokenize" => r#"{"tokens":[1,2,3]}"#,
+                "/apply-template" => r#"{"prompt":"rendered"}"#,
+                _ => {
+                    assert!(body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("spoken “dash” between flag-name components"));
+                    assert_eq!(
+                        body["messages"][1]["content"],
+                        "invoke server with dash dash cache dash control"
+                    );
+                    r#"{"choices":[{"message":{"content":"invoke server with --cache-control"},"finish_reason":"stop"}]}"#
+                }
+            };
+            respond(&mut stream, response);
+        }
+    });
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Code,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(2),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            "invoke server with dash dash cache dash control",
+            Deadline(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+    assert_eq!(result.text(), "invoke server with --cache-control");
+    assert_eq!(result.fallback_chunks(), 0);
+    server.join().unwrap();
+}
+
+#[test]
 fn pipeline_discards_length_completion_at_43a() {
     use vold::cleanup::{CleanupPipeline, LlmAvailability};
     use vold_contract::FallbackReason;
