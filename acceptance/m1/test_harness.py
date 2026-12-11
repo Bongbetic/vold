@@ -90,6 +90,14 @@ class CorpusTests(unittest.TestCase):
             self.assertTrue(harness.rule_safety(before, before))
             self.assertFalse(harness.rule_safety(before, after))
 
+    def test_rule_safety_protects_larger_number_words(self):
+        for before, after in [('port8080', 'port9090'),
+                              ('send thirty items', 'send forty items'),
+                              ('one hundred files', 'one thousand files'),
+                              ('one million files', 'one billion files')]:
+            self.assertTrue(harness.rule_safety(before, before))
+            self.assertFalse(harness.rule_safety(before, after))
+
     def test_negation_allows_cleaner_filler_and_immediate_repetition(self):
         self.assertTrue(harness.rule_safety('do not um remove the file', 'do not remove the file'))
         self.assertTrue(harness.rule_safety('do not remove the the file', 'do not remove the file'))

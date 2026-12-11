@@ -388,7 +388,8 @@ def _process_sample(root_pid, runtime):
                     pending.extend(int(child) for child in (task / 'children').read_text().split())
                 except (OSError, ValueError):
                     complete = False
-            processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns})
+            exe = (base / 'exe').stat()
+            processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns, 'exe_dev': exe.st_dev, 'exe_ino': exe.st_ino})
         except (OSError, KeyError, ValueError, IndexError):
             complete = False
     sockets = {}
@@ -670,10 +671,12 @@ def rule_safety(input_text, output):
     if not isinstance(input_text, str) or not isinstance(output, str):
         return False
     before, after = words(input_text), words(output)
-    numerals = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split())
+    numerals = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion trillion quadrillion quintillion sextillion septillion octillion nonillion decillion'.split())
     protected = re.compile(r"(?<![\w])(?:[+-]?\d+(?:[.,]\d+)*|--[\w-]+|[\w]*[-_][\w_-]+)(?![\w])")
     def fields(text):
         return protected.findall(text)
+    if re.findall(r'\d+', input_text) != re.findall(r'\d+', output):
+        return False
     if fields(input_text) != fields(output):
         return False
     if [x for x in before if x in numerals] != [x for x in after if x in numerals]:
@@ -1116,14 +1119,13 @@ def validate_unique_collections(items):
                 raise ValueError('duplicate underlying observation')
             observations.add(identity)
         if provenance.get('runner') == 'paced':
-            current = set()
             for result in item['results']:
                 stamp = (result.get('pretrigger_monotonic_ns'), result.get('stop_monotonic_ns'), result.get('terminal_monotonic_ns'))
                 if type(stamp[0]) is int and type(stamp[2]) is int:
-                    current.add((provenance['boot_id'], *stamp))
-            if current & paced_observations:
-                raise ValueError('duplicate paced observation')
-            paced_observations.update(current)
+                    identity = (provenance['boot_id'], *stamp)
+                    if identity in paced_observations:
+                        raise ValueError('duplicate paced observation')
+                    paced_observations.add(identity)
 
 
 def _reference_collection(collection, baseline, build):
@@ -1239,7 +1241,8 @@ def _reference_memory(collections, used_collections, bench_runs, build):
                 raise ValueError('invalid GPU allocation')
             device_peak = max(device_peak, gpu['device_bytes'])
             owned_peak = max(owned_peak, sum(allocations.get(str(item['pid']), 0) for item in tree['processes']))
-    idle_samples = []
+    idle_samples, daemon_idle_samples = [], []
+    daemon_exe = os.stat(build['executable_paths']['stream'])
     for run in bench_runs:
         if run.get('cohort') != 'actual_idle': continue
         index = int(run['id'].split(':', 1)[0]); target = run.get('pretrigger_monotonic_ns')
@@ -1249,13 +1252,17 @@ def _reference_memory(collections, used_collections, bench_runs, build):
         if not candidates: raise ValueError('post-idle RSS not observed')
         latest = max(candidates, key=lambda sample: sample['monotonic_ns'])
         idle_samples.append(sum(item['rss_bytes'] for item in latest['processes']))
+        matches = [item for item in latest['processes'] if (item.get('exe_dev'), item.get('exe_ino')) == (daemon_exe.st_dev, daemon_exe.st_ino)]
+        if len(matches) == 1:
+            daemon_idle_samples.append(matches[0]['rss_bytes'])
     if not idle_samples:
         raise ValueError('idle RSS missing')
     if device_peak <= 0 or owned_peak <= 0 or owned_peak > device_peak:
         raise ValueError('owned GPU allocation not observed')
     return {'device_vram_sampled_peak_bytes': device_peak, 'owned_vram_sampled_peak_bytes': owned_peak,
             'active_tree_rss_sampled_peak_bytes': active_rss, 'daemon_rss_sampled_peak_bytes': daemon_rss,
-            'idle_tree_rss_bytes': max(idle_samples)}
+            'idle_tree_rss_bytes': max(idle_samples),
+            'idle_daemon_rss_bytes': max(daemon_idle_samples) if len(daemon_idle_samples) == len(idle_samples) else None}
 
 
 def _verify_reference_evidence(evidence):
@@ -1403,7 +1410,7 @@ def _verify_reference_evidence(evidence):
                'warm_long_chunk_p50': timings['warm']['long']['chunk_p50_us'], 'warm_long_chunk_p95': timings['warm']['long']['chunk_p95_us'],
                'warm_command_p50': timings['warm']['command']['p50_us'], 'warm_command_p95': timings['warm']['command']['p95_us'],
                'cold_p50': timings['controlled_cold']['short']['p50_us'], 'cold_p95': timings['controlled_cold']['short']['p95_us'],
-               'actual_idle_samples': timings['actual_idle']['short']['samples_us'], **memory}
+               'actual_idle_samples': timings['actual_idle']['short']['samples_us'], **{k: v for k, v in memory.items() if v is not None}}
     targets = {'warm_short_p50': 1050000, 'warm_short_p95': 1750000,
                'warm_medium_p50': 2450000, 'warm_medium_p95': 3950000,
                'warm_command_p50': 4450000, 'warm_command_p95': 8450000,
@@ -1415,6 +1422,9 @@ def _verify_reference_evidence(evidence):
                           'within_target': figures[name] <= target,
                           'unit': 'bytes' if name.endswith('_bytes') else 'us'}
                    for name, target in targets.items()}
+    daemon_idle = memory['idle_daemon_rss_bytes']
+    comparisons['idle_daemon_rss_bytes'] = {'value': daemon_idle, 'target': 30000000, 'unit': 'bytes',
+                                             'within_target': daemon_idle < 30000000 if daemon_idle is not None else None}
     comparisons['actual_idle_samples'] = {'value': figures['actual_idle_samples'], 'target': 3950000,
                                           'within_target': all(x <= 3950000 for x in figures['actual_idle_samples']), 'unit': 'us'}
     long_runs = [r for r in bench_runs if r['band'] == 'long' and r['cohort'] == 'warm' and r.get('stop_to_stage2_done_us') is not None]
@@ -1432,6 +1442,7 @@ def _verify_reference_evidence(evidence):
         if decision['disposition'] == 'optimize': pending.append(name)
     accuracy_ok = golden['accuracy_pass'] and overall_completion['pass']
     oq01_resolved = decisions.get('oq01') == '0.5B-cpu'
+    if daemon_idle is None: unresolved.append('idle_daemon_rss_bytes')
     status = ('accuracy or completion failed' if not accuracy_ok else
               'owner decisions pending' if unresolved or not oq01_resolved else
               'optimization pending' if pending else 'verified')

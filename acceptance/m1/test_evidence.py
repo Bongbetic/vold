@@ -20,7 +20,8 @@ def synthetic_package():
     packets={'lo':{'rx_packets':0,'tx_packets':0}}; sock={'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
     workers={'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10},'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
     warm={'prime_id':1,'cold_notice':False,'sockets':{'asr':sock,'llm':sock},'workers':workers}
-    proc={'pid':11,'uid':123,'netns_inode':30,'userns_inode':10,'rss_bytes':1048576}
+    exe = os.stat('/usr/bin/true')
+    proc={'pid':11,'uid':123,'netns_inode':30,'userns_inode':10,'rss_bytes':1048576,'exe_dev':exe.st_dev,'exe_ino':exe.st_ino}
     samples=[{'monotonic_ns':t,'complete':True,'processes':[proc],'sockets':{'asr.sock':sock,**({'llm.sock':sock} if t == 1000000000 else {})}} for t in (1000000000,1050000000,1100000000)]
     gpu=[{'start_ns':t,'end_ns':t+1000,'device_bytes':17*1048576,'process_bytes':{'11':8*1048576},'product_name':'NVIDIA GeForce RTX 2050'} for t in (1000000000,1050000000)]
     collections=[]; golden=[]; bench=[]
@@ -30,7 +31,7 @@ def synthetic_package():
         results=[{'utterance_id':1,'mode':'dictation','cohort':'prime','status':'delivered','fallback_reason':None,'post_vad_ms':1000,'requested_samples':corpus['clips'][0]['pcm_bytes']//2,'stop_to_stage2_done_us':100000,'stop_to_terminal_ms':110,'capture_completed':True,'pretrigger_monotonic_ns':1000000000,'stop_monotonic_ns':1000000000,'terminal_monotonic_ns':1100000000,'terminal_sockets':warm['sockets'],'terminal_workers':workers}]
         def add(case, cohort='warm', band='short', mode='dictation'):
             n=len(requests)+1; requests.append({'id':n,'mode':mode,'cohort':cohort,'pcm_sha256':case['pcm_sha256'],'pcm_bytes':case['pcm_bytes']})
-            start=1050000000 if cohort=='actual_idle' else 1000000000
+            start=(1050000000 if cohort=='actual_idle' else 1000000000) + n * 1000
             results.append({'utterance_id':n,'mode':mode,'cohort':cohort,'status':'delivered','raw_asr':case['asr_reference'],'text':case['oracle'],'fallback_reason':None,'post_vad_ms':{'short':1000,'medium':5000,'long':16000,'command':1000}[band],'total_chunks':0 if mode=='command' else 1,'fallback_chunks':0,'stop_to_stage2_done_us':100000,'chunk_durations_us':[90000] if band=='long' else None,'capture_completed':True,'requested_samples':case['pcm_bytes']//2,'paced_capture_us':case['pcm_bytes']*1000000//32000,'pretrigger_monotonic_ns':start,'stop_monotonic_ns':start,'terminal_monotonic_ns':start+100000000,'warm_observation':warm,'unload_confirmed':True,'idle_elapsed_ms':600000})
             return n
         for case in (x for x in corpus['clips'] if x['profile']==profile):
@@ -58,7 +59,7 @@ def synthetic_package():
                     result[key] += shift
         else:
             shift = 0; local_samples = samples; local_gpu = gpu
-        collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000+shift,'finished_ns':1150000000+shift,'process_samples':local_samples,'gpu_samples':local_gpu,'requests':requests,'results':results}))
+        collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000+shift,'finished_ns':1151000000+shift,'process_samples':local_samples,'gpu_samples':local_gpu,'requests':requests,'results':results}))
     rows=[{'case_id':c['id'],'input':c['asr_reference'],'first':c['asr_reference'],'second':c['asr_reference'],'fallback_chunks':0,'asr_adapter':'injected','requests':0} for c in corpus['clips']]
     source=harness.file_digest(ROOT/'acceptance/m1/driver/src/main.rs'); rule=seal({'kind':'at33_stage','rows':rows,'corpus_sha256':build['corpus_sha256'],'source_sha256':source,'binary_sha256':h})
     text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text+' ','rule_output':text+' ','profile':'default','rule_fallback_chunks':0,'rule_total_chunks':1,'rule_asr_adapter':'injected','requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
@@ -66,7 +67,7 @@ def synthetic_package():
     at49=seal({'kind':'native_at49','binary_sha256':h,'worker_sha256':h,'pcm_sha256':corpus['clips'][0]['pcm_sha256'],'source_sha256':harness.file_digest(ROOT/'acceptance/m1/driver/src/bin/at49.rs'),'switch_template_sha256':harness.file_digest(ROOT/'acceptance/m1/at49_switch.py.in'),'packet_before':packets,'packet_after':packets,'first_status':'asr_timeout','next_start':'recording','second_status':'delivered','first_pcm_removed':True,'second_pcm_removed':True,'real_worker_exec':True,'sockets_removed':True,'request_to_terminal_us':3950000,'asr_stage_us':3950000,**ns,**hardware})
     figs={x:100000 for x in ('warm_short_p50','warm_short_p95','warm_medium_p50','warm_medium_p95','warm_long_p50','warm_long_p95','warm_command_p50','warm_command_p95','cold_p50','cold_p95')}
     figs.update(warm_long_chunk_p50=90000,warm_long_chunk_p95=90000,actual_idle_samples=[100000])
-    figs.update(device_vram_sampled_peak_bytes=17*1048576,owned_vram_sampled_peak_bytes=8*1048576,active_tree_rss_sampled_peak_bytes=1048576,daemon_rss_sampled_peak_bytes=1048576,idle_tree_rss_bytes=1048576)
+    figs.update(device_vram_sampled_peak_bytes=17*1048576,owned_vram_sampled_peak_bytes=8*1048576,active_tree_rss_sampled_peak_bytes=1048576,daemon_rss_sampled_peak_bytes=1048576,idle_tree_rss_bytes=1048576,idle_daemon_rss_bytes=1048576)
     decisions={'oq01':'0.5B-cpu','oq03':{k:{'disposition':'accepted','owner':'schema test','measurement_digest':harness.record_digest({'name':k,'value':v})} for k,v in figs.items()}}
     return seal({'schema':1,'mode':'self_test','build':build,'namespace_baseline':base,'collections':collections,'golden_refs':golden,'benchmark_refs':bench,'at33':rule,'stage_faults':faults,'offline_models':models,'at49':at49,'decisions':decisions})
 
@@ -164,6 +165,42 @@ class EvidenceSchemaTests(unittest.TestCase):
         self.assertFalse(report['comparisons'][key]['within_target'])
         self.assertIn(key, report['pending_optimization'])
         self.assertFalse(report['golden']['accuracy_pass'])
+
+    def test_idle_daemon_rss_uses_executable_identity_and_strict_target(self):
+        package = synthetic_package()
+        stat = os.stat('/usr/bin/true')
+        package['collections'][0] = copy.deepcopy(package['collections'][0])
+        sample = package['collections'][0]['process_samples'][1]
+        sample['processes'][0] = {**sample['processes'][0], 'rss_bytes': 60000000, 'exe_dev': 0, 'exe_ino': 0}
+        sample['processes'].append({'pid': 99, 'uid': 123, 'netns_inode': 30, 'userns_inode': 10,
+                                    'rss_bytes': 30000000, 'exe_dev': stat.st_dev, 'exe_ino': stat.st_ino})
+        seal(package['collections'][0])
+        report = schema_only(seal(package))
+        self.assertEqual(report['memory']['idle_daemon_rss_bytes'], 30000000)
+        self.assertEqual(report['memory']['idle_tree_rss_bytes'], 90000000)
+        self.assertFalse(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        self.assertIn('idle_daemon_rss_bytes', report['unresolved_dispositions'])
+        sample['processes'][1]['rss_bytes'] = 29999999
+        seal(package['collections'][0])
+        report = schema_only(seal(package))
+        self.assertTrue(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        sample['processes'].pop()
+        seal(package['collections'][0])
+        report = schema_only(seal(package))
+        self.assertIsNone(report['memory']['idle_daemon_rss_bytes'])
+        self.assertIsNone(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        self.assertFalse(report['reference_pass'])
+
+    def test_repeated_paced_timestamps_within_collection_are_rejected(self):
+        package = synthetic_package()
+        collection = package['collections'][0]
+        first, second = collection['results'][1:3]
+        self.assertNotEqual(first['utterance_id'], second['utterance_id'])
+        for key in ('pretrigger_monotonic_ns', 'stop_monotonic_ns', 'terminal_monotonic_ns'):
+            second[key] = first[key]
+        seal(collection)
+        with self.assertRaisesRegex(ValueError, 'duplicate paced observation'):
+            harness.validate_unique_collections([collection])
 
     def test_shifted_collection_cannot_replay_paced_measurement(self):
         package = synthetic_package()
