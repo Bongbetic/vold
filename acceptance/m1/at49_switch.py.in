@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""Controlled first ASR, followed by exec of the exact supplied worker."""
+import json
+import os
+import socket
+import time
+from pathlib import Path
+
+root = Path(os.environ['XDG_RUNTIME_DIR'])
+marker = root / 'stub-start'
+try:
+    marker.touch(mode=0o600, exist_ok=False)
+except FileExistsError:
+    (root / 'real-worker-exec').touch(mode=0o600)
+    keys = ('HOME', 'XDG_RUNTIME_DIR', 'VOLD_ASR_LAUNCH_DIR', 'LD_LIBRARY_PATH')
+    os.execve(@REAL_BINARY@, [@REAL_BINARY@], {key: os.environ[key] for key in keys})
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    address = str(root / 'vold/asr.sock')
+    server.bind(address)
+    os.chmod(address, 0o600)
+    server.listen(1)
+    peer, _ = server.accept()
+    with peer, peer.makefile('rwb', buffering=0) as stream:
+        for line in stream:
+            request = json.loads(line)
+            if request['op'] == 'warmup':
+                stream.write(b'{"op":"warmup","status":"ready"}\n')
+            elif request['op'] == 'transcribe':
+                (root / 'stall-request.ns').write_text(str(time.monotonic_ns()))
+                time.sleep(30)
