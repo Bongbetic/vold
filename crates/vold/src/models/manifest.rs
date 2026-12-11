@@ -57,8 +57,71 @@ struct Row {
 
 pub struct Manifest {
     pub(super) artifacts: Vec<ModelArtifact>,
+    pub(super) profile: Profile,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Untrusted,
+    Cpu,
+    Cuda,
+}
+
+const LLAMA_NAMES: &[&str] = &[
+    "qwen-cleanup",
+    "llama-server",
+    "libggml-base.so.0",
+    "libggml-cpu.so.0",
+    "libggml.so.0",
+    "libllama-common.so.0",
+    "libllama-server-impl.so",
+    "libllama.so.0",
+    "libmtmd.so.0",
+];
+const CUDA_REQUIRED: &[&str] = &[
+    "qwen-cleanup",
+    "llama-server",
+    "libggml-base.so.0",
+    "libggml-cpu.so.0",
+    "libggml.so.0",
+    "libggml-cuda.so.0",
+    "libllama-common.so.0",
+    "libllama-server-impl.so",
+    "libllama.so.0",
+    "libmtmd.so.0",
+    "libcudart.so.13",
+    "libcublas.so.13",
+    "libcublasLt.so.13",
+];
+
+fn cuda_document(base: &str, overlay: &str) -> Result<String, ModelError> {
+    let extra = Manifest::parse(overlay)?;
+    if !CUDA_REQUIRED
+        .iter()
+        .all(|name| extra.artifacts.iter().any(|a| a.name == *name))
+    {
+        return Err(ModelError::Verification);
+    }
+    let mut result = String::new();
+    for block in base.split("[[artifacts]]").skip(1) {
+        let row = format!("[[artifacts]]{block}");
+        let parsed = Manifest::parse(&row)?;
+        if !LLAMA_NAMES.contains(&parsed.artifacts[0].name.as_str()) {
+            result.push_str(&row);
+        }
+    }
+    result.push_str(overlay);
+    Manifest::parse(&result)?;
+    Ok(result)
 }
 impl Manifest {
+    /// Return the exact embedded release document, only if the selected profile is complete.
+    pub fn embedded_document(cuda: bool) -> Result<String, ModelError> {
+        if cuda {
+            Self::cuda_document()
+        } else {
+            Ok(include_str!("../../../../models/reference-models.toml").to_owned())
+        }
+    }
     /// Parse an independently trusted manifest. This does not establish provenance.
     pub fn parse(input: &str) -> Result<Self, ModelError> {
         if input.len() > MAX_MANIFEST_BYTES {
@@ -84,7 +147,10 @@ impl Manifest {
             });
         }
         validate_artifacts(&artifacts).map_err(|_| ModelError::Verification)?;
-        Ok(Self { artifacts })
+        Ok(Self {
+            artifacts,
+            profile: Profile::Untrusted,
+        })
     }
     /// Read one bounded manifest snapshot without following a final symlink.
     pub fn load_production(path: &Path) -> Result<Self, ModelError> {
@@ -108,13 +174,26 @@ impl Manifest {
     }
     /// Accept only the complete independent release profile, regardless of row order.
     pub fn production(input: &str) -> Result<Self, ModelError> {
-        let candidate = Self::parse(input)?;
+        let mut candidate = Self::parse(input)?;
         let reference = Self::parse(include_str!("../../../../models/reference-models.toml"))?;
         if super::transaction::same(&reference.artifacts, &candidate.artifacts) {
-            Ok(candidate)
-        } else {
-            Err(ModelError::Verification)
+            candidate.profile = Profile::Cpu;
+            return Ok(candidate);
         }
+        if let Ok(document) = Self::cuda_document() {
+            let reference = Self::parse(&document)?;
+            if super::transaction::same(&reference.artifacts, &candidate.artifacts) {
+                candidate.profile = Profile::Cuda;
+                return Ok(candidate);
+            }
+        }
+        Err(ModelError::Verification)
+    }
+    pub(super) fn cuda_document() -> Result<String, ModelError> {
+        cuda_document(
+            include_str!("../../../../models/reference-models.toml"),
+            include_str!("../../../../models/qwen-cuda-overlay.toml"),
+        )
     }
     pub fn artifacts(&self) -> &[ModelArtifact] {
         &self.artifacts
@@ -149,6 +228,18 @@ impl ModelStore {
     pub fn initialize(home: &Path) -> Result<(), ModelError> {
         super::transaction::initialize(home)
     }
+    /// Select the separately pinned CUDA generation for a fresh home.
+    pub fn initialize_cuda(home: &Path) -> Result<(), ModelError> {
+        super::transaction::initialize_cuda(home)
+    }
+    /// Install the exact authenticated profile already selected for this home.
+    pub fn install_selected_from_dir(&mut self, source: &Path) -> Result<(), ModelError> {
+        if self.manifest.profile == Profile::Untrusted {
+            return Err(ModelError::Verification);
+        }
+        let pins = &self.manifest.artifacts;
+        super::transaction::install_selected(self, source, pins)
+    }
     /// Open an initialized per-user store without creating or changing any files.
     pub fn production(home: &Path) -> Result<Self, ModelError> {
         super::transaction::production(home)
@@ -179,4 +270,52 @@ pub(super) fn hash_file(mut file: &File, artifact: &ModelArtifact) -> Result<boo
         digest.update(&buffer[..n]);
     }
     Ok(digest.finalize().as_slice() == artifact.sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_overlay() -> String {
+        CUDA_REQUIRED.iter().map(|name| format!(
+            "[[artifacts]]\nname = \"{name}\"\nfilename = \"{name}\"\nrevision = \"fixture\"\nruntime_version = \"fixture\"\nsha256 = \"{}\"\n",
+            "11".repeat(32)
+        )).collect()
+    }
+
+    #[test]
+    fn cuda_overlay_requires_complete_set_and_preserves_other_pins() {
+        let base = include_str!("../../../../models/reference-models.toml");
+        let overlay = fixture_overlay();
+        let document = cuda_document(base, &overlay).unwrap();
+        let composed = Manifest::parse(&document).unwrap();
+        let original = Manifest::parse(base).unwrap();
+        for pin in original
+            .artifacts
+            .iter()
+            .filter(|a| !LLAMA_NAMES.contains(&a.name.as_str()))
+        {
+            let kept = composed
+                .artifacts
+                .iter()
+                .find(|a| a.name == pin.name)
+                .unwrap();
+            assert!(super::super::transaction::same(
+                std::slice::from_ref(pin),
+                std::slice::from_ref(kept)
+            ));
+        }
+        assert_eq!(
+            composed.artifacts.len(),
+            original.artifacts.len() - LLAMA_NAMES.len() + CUDA_REQUIRED.len()
+        );
+        assert!(Manifest::production(&document).is_err());
+        assert!(cuda_document(base, "[[artifacts]]\nname = \"partial\"\n").is_err());
+        assert!(cuda_document(
+            base,
+            &overlay.replace("name = \"libggml-cuda.so.0\"", "name = \"missing\"")
+        )
+        .is_err());
+        assert!(cuda_document(base, &(overlay.clone() + &overlay)).is_err());
+    }
 }

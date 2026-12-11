@@ -154,15 +154,40 @@ fn roots(home: &Path, sync_dir: Option<DirectorySync<'_>>) -> Result<(File, File
 pub(super) fn initialize(home: &Path) -> Result<(), ModelError> {
     initialize_with_sync(home, File::sync_all)
 }
+pub(super) fn initialize_cuda(home: &Path) -> Result<(), ModelError> {
+    let document = super::Manifest::cuda_document()?;
+    initialize_profile(
+        home,
+        File::sync_all,
+        &document,
+        super::manifest::Profile::Cuda,
+    )
+}
 
 fn initialize_with_sync(
     home: &Path,
     sync_dir: impl Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), ModelError> {
+    initialize_profile(
+        home,
+        sync_dir,
+        include_str!("../../../../models/reference-models.toml"),
+        super::manifest::Profile::Cpu,
+    )
+}
+
+fn initialize_profile(
+    home: &Path,
+    sync_dir: impl Fn(&File) -> std::io::Result<()>,
+    document: &str,
+    profile: super::manifest::Profile,
+) -> Result<(), ModelError> {
     let (config, _) = roots(home, Some(&sync_dir))?;
     let name = OsStr::new("models.toml");
     let sync_published_manifest = |file: File| {
-        read_manifest(&file)?;
+        if read_manifest(&file)?.profile != profile {
+            return Err(ModelError::Verification);
+        }
         file.sync_all().map_err(|_| ModelError::PublishedSync)?;
         sync_dir(&config).map_err(|_| ModelError::PublishedSync)
     };
@@ -197,7 +222,7 @@ fn initialize_with_sync(
     let result = (|| {
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|_| ModelError::Io)?;
-        file.write_all(include_bytes!("../../../../models/reference-models.toml"))
+        file.write_all(document.as_bytes())
             .map_err(|_| ModelError::Io)?;
         file.sync_all().map_err(|_| ModelError::Io)?;
         let target = c(name)?;
@@ -295,9 +320,17 @@ pub struct VerifiedGeneration {
     files: Vec<(OsString, File)>,
     _directory: File,
     _lock: Lock,
+    pub(super) profile: super::manifest::Profile,
 }
 
 impl VerifiedGeneration {
+    pub(crate) fn is_cuda(&self) -> bool {
+        self.profile == super::manifest::Profile::Cuda
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_cuda(&mut self) {
+        self.profile = super::manifest::Profile::Cuda;
+    }
     /// Borrow the read-only descriptor that was checked for this exact filename.
     /// The guard does not prevent in-place writes by nonparticipating processes.
     pub fn artifact_fd(&self, filename: &OsStr) -> Option<BorrowedFd<'_>> {
@@ -317,7 +350,16 @@ pub(super) fn verified_generation(store: &ModelStore) -> Result<VerifiedGenerati
         files,
         _directory: dir,
         _lock: lock,
+        profile: store.manifest.profile,
     })
+}
+
+pub(super) fn install_selected(
+    store: &ModelStore,
+    source: &Path,
+    artifacts: &[ModelArtifact],
+) -> Result<(), ModelError> {
+    install_inner(store, source, artifacts, |_| {})
 }
 
 fn open_exact_files(
@@ -596,6 +638,28 @@ filename = "one"
 runtime_version = "1"
 sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 "#;
+    #[test]
+    fn profile_selection_rejects_existing_other_profile() {
+        let home =
+            std::env::temp_dir().join(format!("vold-profile-mismatch-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        initialize(&home).unwrap();
+        let path = home.join(".config/vold/models.toml");
+        let before = fs::read(&path).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(
+            initialize_profile(
+                &home,
+                File::sync_all,
+                "unused",
+                super::super::manifest::Profile::Cuda
+            ),
+            Err(ModelError::Verification)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        fs::remove_dir_all(home).unwrap();
+    }
     #[test]
     fn initialization_retries_failed_ancestor_and_manifest_syncs() {
         for (fail_at, expected, published) in [

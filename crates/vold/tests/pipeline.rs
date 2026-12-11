@@ -40,6 +40,31 @@ fn offline_model_list_and_verify_use_the_pinned_store() {
     );
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn embedded_manifest_identity_is_read_only_and_cpu_exact() {
+    let home = home();
+    let result = ctl(&home, &["models", "manifest"]);
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        include_bytes!("../../../models/reference-models.toml")
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    let unavailable = ctl(&home, &["models", "manifest", "--cuda-qwen-1.5b"]);
+    match vold::models::Manifest::embedded_document(true) {
+        Ok(document) => {
+            assert!(unavailable.status.success());
+            assert_eq!(unavailable.stdout, document.as_bytes());
+        }
+        Err(_) => {
+            assert_eq!(unavailable.status.code(), Some(8));
+            assert!(unavailable.stdout.is_empty());
+        }
+    }
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    std::fs::remove_dir_all(home).unwrap();
+}
 #[test]
 fn offline_model_cli_rejects_invalid_arguments_and_untrusted_manifest() {
     let home = home();
@@ -53,6 +78,47 @@ fn offline_model_cli_rejects_invalid_arguments_and_untrusted_manifest() {
         String::from_utf8(result.stderr).unwrap(),
         "MODEL_VERIFY_FAILED\n"
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn cuda_opt_in_refuses_to_replace_existing_cpu_home() {
+    let home = home();
+    ModelStore::initialize(&home).unwrap();
+    let manifest = home.join(".config/vold/models.toml");
+    let before = std::fs::read(&manifest).unwrap();
+    let result = ctl(
+        &home,
+        &[
+            "models",
+            "install",
+            "--cuda-qwen-1.5b",
+            "--from-dir",
+            "/nonexistent",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(8));
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn cuda_opt_in_with_missing_source_fails_closed() {
+    let home = home();
+    let result = ctl(
+        &home,
+        &[
+            "models",
+            "install",
+            "--cuda-qwen-1.5b",
+            "--from-dir",
+            "/nonexistent",
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(ModelStore::production(&home)
+        .and_then(|store| store.verify())
+        .is_err());
     std::fs::remove_dir_all(home).unwrap();
 }
 

@@ -15,6 +15,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - Stage 2 enforces the SRS command and per-chunk budgets in the cleanup engine. Only a token-verified chunk plan can extend the aggregate deadline. The private M1 scorer measures stop to final Stage 2 output and ordered long-chunk intervals. Incomplete observations stay absent.
 - Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. The pinned CUDA ASR worker, graph assignment guard and private runtime passed worker-level qualification; see [Parakeet qualification](research/2026-12-10-parakeet-v2-qualification.md).
 - After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. The owner restored the previous disabled NVIDIA accounting setting after the standalone worker measurement.
+- The separately approved Qwen 1.5B CUDA profile has a complete pinned overlay and a standalone placement probe; production-launch and co-residency qualification remain pending.
 
 ## Decision Log (ADRs)
 

@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -39,6 +39,22 @@ const ASSETS: &[&str] = &[
     "libmtmd.so.0",
 ];
 const MODEL: &str = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
+const CUDA_MODEL: &str = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+const CUDA_ASSETS: &[&str] = &[
+    "llama-server",
+    CUDA_MODEL,
+    "libggml-base.so.0",
+    "libggml-cpu.so.0",
+    "libggml.so.0",
+    "libggml-cuda.so.0",
+    "libllama-common.so.0",
+    "libllama-server-impl.so",
+    "libllama.so.0",
+    "libmtmd.so.0",
+    "libcudart.so.13",
+    "libcublas.so.13",
+    "libcublasLt.so.13",
+];
 
 struct LlamaTree {
     vold: File,
@@ -133,7 +149,10 @@ impl LlamaTree {
             for item in fs::read_dir(dir)? {
                 let item = item?;
                 let name = item.file_name();
-                if !ASSETS.iter().any(|entry| name == OsStr::new(entry))
+                if !ASSETS
+                    .iter()
+                    .chain(CUDA_ASSETS)
+                    .any(|entry| name == OsStr::new(entry))
                     || !item.file_type()?.is_symlink()
                 {
                     return Err(invalid());
@@ -174,9 +193,9 @@ impl LlamaTree {
     }
 }
 
-fn held_fds(generation: &VerifiedGeneration) -> io::Result<Vec<OwnedFd>> {
-    let mut fds = Vec::with_capacity(ASSETS.len());
-    for name in ASSETS {
+fn held_fds(generation: &VerifiedGeneration, assets: &[&str]) -> io::Result<Vec<OwnedFd>> {
+    let mut fds = Vec::with_capacity(assets.len());
+    for name in assets {
         let source = generation
             .artifact_fd(OsStr::new(name))
             .ok_or_else(invalid)?;
@@ -188,7 +207,7 @@ fn held_fds(generation: &VerifiedGeneration) -> io::Result<Vec<OwnedFd>> {
     }
     Ok(fds)
 }
-fn verify_maps(pid: u32, fds: &[OwnedFd]) -> io::Result<()> {
+fn verify_maps(pid: u32, fds: &[OwnedFd], assets: &[&str]) -> io::Result<()> {
     let mut expected = HashSet::new();
     for fd in fds {
         let meta = File::from(fd.try_clone()?).metadata()?;
@@ -198,7 +217,7 @@ fn verify_maps(pid: u32, fds: &[OwnedFd]) -> io::Result<()> {
     }
     let mut seen = HashSet::new();
     let mut names = HashMap::new();
-    for (name, fd) in ASSETS.iter().zip(fds) {
+    for (name, fd) in assets.iter().zip(fds) {
         let meta = File::from(fd.try_clone()?).metadata()?;
         names.insert(*name, (meta.dev(), meta.ino()));
     }
@@ -303,6 +322,151 @@ fn socket_metadata(path: &Path) -> io::Result<(u64, u64)> {
     }
     Ok((m.dev(), m.ino()))
 }
+
+// The grammar is intentionally fail-closed and must be checked against the
+// pinned runtime's real startup output before enabling its production pins.
+#[derive(Default)]
+struct CudaEvidence {
+    weights: u32,
+    kv: u32,
+    model_buffer: bool,
+    kv_buffer: bool,
+    reference_device: bool,
+    embedding_move: bool,
+    line: Vec<u8>,
+    bytes: usize,
+}
+impl CudaEvidence {
+    fn consume(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.bytes = self.bytes.checked_add(bytes.len()).ok_or_else(invalid)?;
+        if self.bytes > 2 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        for &byte in bytes {
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                self.parse_line(&line)?;
+            } else {
+                self.line.push(byte);
+                if self.line.len() > 4096 {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+    fn parse_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let line = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        if line.contains("cannot be used with preferred buffer type") {
+            const EMBEDDING: &str = "done_getting_tensors: tensor 'token_embd.weight' (q4_K) (and 0 others) cannot be used with preferred buffer type CUDA_Host, using CPU instead";
+            if !line.ends_with(EMBEDDING) || self.embedding_move {
+                return Err(invalid());
+            }
+            self.embedding_move = true;
+        }
+        if line.contains("llama_prepare_model_devices: using device ") {
+            let prefix = "llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 2050) (0000:01:00.0)";
+            let suffix = line
+                .split_once(prefix)
+                .map(|(_, suffix)| suffix)
+                .ok_or_else(invalid)?;
+            let fields: Vec<_> = suffix.split_whitespace().collect();
+            if fields.len() != 4
+                || fields[0] != "-"
+                || fields[1].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+                || fields[2..] != ["MiB", "free"]
+                || self.reference_device
+            {
+                return Err(invalid());
+            }
+            self.reference_device = true;
+        }
+        if let Some(rest) = line
+            .split_once("load_tensors: layer ")
+            .map(|(_, rest)| rest)
+        {
+            let parts: Vec<_> = rest.split_whitespace().collect();
+            if parts.len() != 8
+                || parts[1..7] != ["assigned", "to", "device", "CUDA0,", "is_swa", "="]
+                || !matches!(parts[7], "0" | "1")
+            {
+                return Err(invalid());
+            }
+            let index = parts[0].parse::<u32>().map_err(|_| invalid())?;
+            if index >= 29 || self.weights & (1 << index) != 0 {
+                return Err(invalid());
+            }
+            self.weights |= 1 << index;
+        }
+        if let Some(rest) = line
+            .split_once("llama_kv_cache: layer ")
+            .map(|(_, rest)| rest)
+        {
+            let parts: Vec<_> = rest.split_whitespace().collect();
+            if parts.len() != 4 || parts[1..] != ["dev", "=", "CUDA0"] {
+                return Err(invalid());
+            }
+            let index = parts[0]
+                .strip_suffix(':')
+                .ok_or_else(invalid)?
+                .parse::<u32>()
+                .map_err(|_| invalid())?;
+            if index >= 28 || self.kv & (1 << index) != 0 {
+                return Err(invalid());
+            }
+            self.kv |= 1 << index;
+        }
+        for (marker, target) in [
+            ("model buffer size =", &mut self.model_buffer),
+            ("KV buffer size =", &mut self.kv_buffer),
+        ] {
+            if let Some((left, right)) = line.split_once(marker) {
+                if left.split_whitespace().last() == Some("CUDA0") {
+                    let mut parts = right.split_whitespace();
+                    let value = parts
+                        .next()
+                        .ok_or_else(invalid)?
+                        .parse::<f64>()
+                        .map_err(|_| invalid())?;
+                    if !value.is_finite()
+                        || value <= 0.0
+                        || parts.next() != Some("MiB")
+                        || parts.next().is_some()
+                        || *target
+                    {
+                        return Err(invalid());
+                    }
+                    *target = true;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn complete(&self) -> bool {
+        self.weights == (1 << 29) - 1
+            && self.kv == (1 << 28) - 1
+            && self.model_buffer
+            && self.kv_buffer
+            && self.reference_device
+            && self.line.is_empty()
+    }
+}
+
+fn read_startup(
+    stderr: &mut std::process::ChildStderr,
+    evidence: &mut CudaEvidence,
+) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => return Err(invalid()),
+            Ok(n) => evidence.consume(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(invalid()),
+        }
+    }
+}
 /// Keeps the trusted model generation and descriptor view until successful reap.
 pub struct ManagedLlama {
     child: Option<Child>,
@@ -341,14 +505,16 @@ impl ManagedLlama {
                 "llama startup deadline",
             ));
         }
-        let fds = held_fds(&generation)?;
+        let cuda = generation.is_cuda();
+        let assets = if cuda { CUDA_ASSETS } else { ASSETS };
+        let fds = held_fds(&generation, assets)?;
         let mut tree = LlamaTree::reserve(runtime)?;
         let view = tree.path.join("view");
         if !valid_loader_path(&view) {
             let _ = tree.cleanup();
             return Err(invalid());
         }
-        for (name, fd) in ASSETS.iter().zip(&fds) {
+        for (name, fd) in assets.iter().zip(&fds) {
             if let Err(e) = symlink(format!("/proc/self/fd/{}", fd.as_raw_fd()), view.join(name)) {
                 let _ = tree.cleanup();
                 return Err(e);
@@ -377,11 +543,11 @@ impl ManagedLlama {
                 OsStr::new("--host"),
                 endpoint.as_os_str(),
                 OsStr::new("-m"),
-                view.join(MODEL).as_os_str(),
+                view.join(if cuda { CUDA_MODEL } else { MODEL }).as_os_str(),
                 OsStr::new("-c"),
                 OsStr::new("1024"),
                 OsStr::new("-ngl"),
-                OsStr::new("0"),
+                OsStr::new(if cuda { "999" } else { "0" }),
                 OsStr::new("-np"),
                 OsStr::new("1"),
             ])
@@ -390,7 +556,21 @@ impl ManagedLlama {
             .current_dir(tree.path.join("cwd"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(if cuda { Stdio::piped() } else { Stdio::null() });
+        if cuda {
+            command.args([
+                "--device",
+                "CUDA0",
+                "--split-mode",
+                "none",
+                "--fit",
+                "off",
+                "--verbosity",
+                "5",
+                "--log-colors",
+                "off",
+            ]);
+        }
         // SAFETY: child-only syscalls; all descriptor numbers were prepared in the parent.
         unsafe {
             command.pre_exec(move || {
@@ -428,7 +608,21 @@ impl ManagedLlama {
         };
         let mut observed = None;
         let mut unsafe_observation = false;
+        let mut stderr = child.stderr.take();
+        let mut evidence = CudaEvidence::default();
         let ready = (|| -> io::Result<(u64, u64)> {
+            if let Some(pipe) = stderr.as_ref() {
+                let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+                if flags < 0
+                    || unsafe {
+                        libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    } < 0
+                {
+                    return Err(invalid());
+                }
+            } else if cuda {
+                return Err(invalid());
+            }
             loop {
                 if child.try_wait()?.is_some() {
                     return Err(io::Error::new(
@@ -441,6 +635,9 @@ impl ManagedLlama {
                         io::ErrorKind::TimedOut,
                         "llama startup deadline",
                     ));
+                }
+                if let Some(pipe) = stderr.as_mut() {
+                    read_startup(pipe, &mut evidence)?;
                 }
                 let before = match socket_metadata(&socket) {
                     Ok(id) => id,
@@ -499,12 +696,44 @@ impl ManagedLlama {
                             return Err(invalid());
                         }
                     }
-                    verify_maps(child.id(), &fds)?;
+                    verify_maps(child.id(), &fds, assets)?;
+                    if let Some(pipe) = stderr.as_mut() {
+                        read_startup(pipe, &mut evidence)?;
+                        if !evidence.complete() {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    }
                     if child.try_wait()?.is_some() {
                         return Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,
                             "llama exited",
                         ));
+                    }
+                    if let Some(mut pipe) = stderr.take() {
+                        let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+                        if flags < 0
+                            || unsafe {
+                                libc::fcntl(
+                                    pipe.as_raw_fd(),
+                                    libc::F_SETFL,
+                                    flags & !libc::O_NONBLOCK,
+                                )
+                            } < 0
+                        {
+                            return Err(invalid());
+                        }
+                        std::thread::Builder::new()
+                            .name("llama-stderr-drain".into())
+                            .spawn(move || {
+                                let mut buf = [0; 8192];
+                                while let Ok(n) = pipe.read(&mut buf) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                            })
+                            .map_err(|_| invalid())?;
                     }
                     return Ok(before);
                 }
@@ -576,7 +805,20 @@ impl ManagedLlama {
         LlmTransport::new(&self.endpoint)
             .health(deadline)
             .unwrap_or(false)
-            && verify_maps(pid, &self.fds).is_ok()
+            && verify_maps(
+                pid,
+                &self.fds,
+                if self
+                    .generation
+                    .as_ref()
+                    .is_some_and(VerifiedGeneration::is_cuda)
+                {
+                    CUDA_ASSETS
+                } else {
+                    ASSETS
+                },
+            )
+            .is_ok()
             && parent_ok()
             && socket_metadata(&self.pinned_socket).is_ok_and(|id| id == self.socket_id)
             && self
@@ -661,6 +903,172 @@ mod tests {
     use crate::{capture::PcmStore, models::Manifest};
     use sha2::{Digest, Sha256};
     use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    fn cuda_fixture() -> String {
+        let mut out = String::from("llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 2050) (0000:01:00.0) - 3000 MiB free\n");
+        for i in 0..29 {
+            out.push_str(&format!(
+                "load_tensors: layer {i:3} assigned to device CUDA0, is_swa = 0\n"
+            ));
+        }
+        out.push_str("load_tensors: CUDA0 model buffer size = 1000.00 MiB\n");
+        for i in 0..28 {
+            out.push_str(&format!("llama_kv_cache: layer {i:3}: dev = CUDA0\n"));
+        }
+        out.push_str("llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n");
+        out
+    }
+
+    #[test]
+    fn cuda_evidence_requires_every_weight_and_kv_layer_and_buffers() {
+        let good = cuda_fixture();
+        let mut evidence = CudaEvidence::default();
+        for chunk in good.as_bytes().chunks(7) {
+            evidence.consume(chunk).unwrap();
+        }
+        assert!(evidence.complete());
+        for bad in [
+            good.replace("layer   7 assigned", "layer  77 assigned"),
+            good.replace("layer   7: dev = CUDA0", "layer   7: dev = CPU"),
+            good.replace("CUDA0 model buffer size = 1000.00", "CUDA0 model buffer size = 0.00"),
+            format!("{good}done_getting_tensors: tensor cannot be used with preferred buffer type CUDA0, using CPU instead\n"),
+        ] {
+            assert!(CudaEvidence::default().consume(bad.as_bytes()).is_err());
+        }
+        let mut partial = CudaEvidence::default();
+        partial
+            .consume(
+                good.replace("llama_kv_cache: layer  27: dev = CUDA0\n", "")
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert!(!partial.complete());
+        assert!(CudaEvidence::default().consume(&vec![b'x'; 4097]).is_err());
+        let moved = "done_getting_tensors: tensor 'token_embd.weight' (q4_K) (and 0 others) cannot be used with preferred buffer type CUDA_Host, using CPU instead\n";
+        let mut allowed = CudaEvidence::default();
+        allowed
+            .consume(format!("{good}{moved}").as_bytes())
+            .unwrap();
+        assert!(allowed.complete());
+        assert!(allowed.consume(moved.as_bytes()).is_err());
+        let mut wrong_gpu = CudaEvidence::default();
+        assert!(wrong_gpu
+            .consume(good.replace("0000:01:00.0", "0000:02:00.0").as_bytes())
+            .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the owner's private CUDA startup proof"]
+    fn private_cuda_startup_evidence_matches_parser() {
+        let path = std::env::var_os("VOLD_CUDA_STARTUP_PROOF").expect("proof path required");
+        let bytes = fs::read(path).expect("proof unavailable");
+        let mut evidence = CudaEvidence::default();
+        evidence.consume(&bytes).expect("startup evidence rejected");
+        assert!(evidence.complete());
+    }
+
+    #[test]
+    fn fixture_cuda_launcher_requires_placement_before_ready() {
+        let root = std::env::temp_dir().join(format!("vold-cuda-fixture-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let models = root.join("models");
+        let runtime = root.join("runtime");
+        for dir in [&models, &runtime] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        PcmStore::open(&runtime).unwrap().sweep().unwrap();
+        let library = root.join("library.c");
+        fs::write(&library, "int harmless(void) { return 7; }\n").unwrap();
+        for name in &CUDA_ASSETS[2..] {
+            assert!(Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(models.join(name))
+                .arg(&library)
+                .status()
+                .unwrap()
+                .success());
+            fs::set_permissions(models.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let program = root.join("worker.c");
+        fs::write(&program, r#"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <string.h>
+int main(int argc,char **argv) {
+ const char *names[]={"libggml-base.so.0","libggml-cpu.so.0","libggml.so.0","libggml-cuda.so.0","libllama-common.so.0","libllama-server-impl.so","libllama.so.0","libmtmd.so.0","libcudart.so.13","libcublas.so.13","libcublasLt.so.13"};
+ const char *path=0,*model=0; int device=0,split=0,fit=0,ngl=0,verbosity=0,colors=0,offline=0;
+ for(int i=1;i<argc;i++) {
+  if(!strcmp(argv[i],"--host") && i+1<argc) path=argv[++i];
+  else if(!strcmp(argv[i],"-m") && i+1<argc) model=argv[++i];
+  else if(!strcmp(argv[i],"--device") && i+1<argc) device=!strcmp(argv[++i],"CUDA0");
+  else if(!strcmp(argv[i],"--split-mode") && i+1<argc) split=!strcmp(argv[++i],"none");
+  else if(!strcmp(argv[i],"--fit") && i+1<argc) fit=!strcmp(argv[++i],"off");
+  else if(!strcmp(argv[i],"-ngl") && i+1<argc) ngl=!strcmp(argv[++i],"999");
+  else if(!strcmp(argv[i],"--verbosity") && i+1<argc) verbosity=!strcmp(argv[++i],"5");
+  else if(!strcmp(argv[i],"--log-colors") && i+1<argc) colors=!strcmp(argv[++i],"off");
+  else if(!strcmp(argv[i],"--offline")) offline=1;
+ }
+ if(!path||!model||!device||!split||!fit||!ngl||!verbosity||!colors||!offline) return 2;
+ for(int i=0;i<11;i++) if(!dlopen(names[i],RTLD_NOW|RTLD_GLOBAL)) return 3;
+ int fd=open(model,O_RDONLY); char *data=mmap(0,12,PROT_READ,MAP_PRIVATE,fd,0); if(fd<0||data==MAP_FAILED) return 4;
+ fprintf(stderr,"llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 2050) (0000:01:00.0) - 3000 MiB free\n");
+ for(int i=0;i<29;i++) fprintf(stderr,"load_tensors: layer %3d assigned to device %s, is_swa = 0\n",i,(data[0]=='x'&&i==7)?"CPU":"CUDA0");
+ fprintf(stderr,"load_tensors: CUDA0 model buffer size = 1000.00 MiB\n");
+ for(int i=0;i<28;i++) fprintf(stderr,"llama_kv_cache: layer %3d: dev = CUDA0\n",i);
+ fprintf(stderr,"llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n"); fflush(stderr);
+ int s=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a={.sun_family=AF_UNIX}; if(strlen(path)>=sizeof(a.sun_path)) return 5; strcpy(a.sun_path,path);
+ if(bind(s,(struct sockaddr*)&a,sizeof(a))||listen(s,8)) return 6;
+ for(;;) { int c=accept(s,0,0); if(c<0) return 7; char buf[1024]; ssize_t n=read(c,buf,sizeof(buf)); if(n>0) { const char *r="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"; write(c,r,strlen(r)); } close(c); }
+}
+"#).unwrap();
+        assert!(Command::new("cc")
+            .arg(&program)
+            .args(["-ldl", "-o"])
+            .arg(models.join("llama-server"))
+            .status()
+            .unwrap()
+            .success());
+        fs::set_permissions(
+            models.join("llama-server"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        for (content, success) in [
+            (b"fixture model".as_slice(), true),
+            (b"xixture model".as_slice(), false),
+        ] {
+            fs::write(models.join(CUDA_MODEL), content).unwrap();
+            fs::set_permissions(models.join(CUDA_MODEL), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let mut manifest = String::new();
+            for (index, name) in CUDA_ASSETS.iter().enumerate() {
+                let hash = format!("{:x}", Sha256::digest(fs::read(models.join(name)).unwrap()));
+                manifest.push_str(&format!("[[artifacts]]\nname = \"fixture-{index}\"\nrevision = \"r1\"\nfilename = \"{name}\"\nruntime_version = \"1\"\nsha256 = \"{hash}\"\n"));
+            }
+            let store = ModelStore::new(&models, Manifest::parse(&manifest).unwrap());
+            let mut generation = store.verified_generation().unwrap();
+            generation.fixture_cuda();
+            let launched = ManagedLlama::spawn_verified(
+                generation,
+                &runtime,
+                Deadline(Instant::now() + Duration::from_secs(5)),
+            );
+            assert_eq!(launched.is_ok(), success);
+            if let Ok(mut worker) = launched {
+                worker.terminate().unwrap();
+            }
+            assert!(!runtime.join("vold/llm.sock").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn failed_llama_reclaim_preserves_live_and_changed_sockets() {
