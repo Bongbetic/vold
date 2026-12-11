@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create private source snapshots and assemble offline reference observations."""
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -36,17 +37,26 @@ def snapshot(args):
         raise ValueError('absolute executable artifacts required')
     if not re.fullmatch(r'GPU-[0-9A-Fa-f-]+', args.gpu_uuid) or not args.attestation.strip():
         raise ValueError('missing build attestation or GPU identity')
-    model_manifest = ROOT/'models/reference-models.toml'
-    artifacts = {row['name']: row['sha256'] for row in tomllib.loads(model_manifest.read_text())['artifacts']}
+    model_profile = getattr(args, 'model_profile', 'cpu')
+    manifest = harness.selected_manifest(model_profile)
+    if model_profile == 'cuda':
+        before_cli = harness.file_digest(paths['voldctl'])
+        harness.check_embedded_manifest(paths['voldctl'], model_profile)
+        if before_cli != harness.file_digest(paths['voldctl']):
+            raise ValueError('model CLI changed')
+    artifacts = {row['name']: row['sha256'] for row in tomllib.loads(manifest.decode())['artifacts']}
     revision = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
     source = harness.source_identity()
     if source != harness.source_identity(revision):
         raise ValueError('source differs from recorded revision')
     build = {'source_sha256':source, 'revision':revision,
              'corpus_sha256':harness.file_digest(ROOT/'acceptance/fixtures/golden/corpus.json'),
-             'manifest_sha256':harness.file_digest(model_manifest), 'artifacts':artifacts,
+             'manifest_sha256':hashlib.sha256(manifest).hexdigest(), 'artifacts':artifacts,
              'gpu_uuid':args.gpu_uuid, 'hardware':harness.host_identity(), 'source_build_attestation':args.attestation,
              'executable_paths':paths, 'executables':{role:harness.file_digest(path) for role,path in paths.items()}}
+    if model_profile == 'cuda':
+        if build['executables']['voldctl'] != before_cli: raise ValueError('model CLI changed')
+        build['model_profile'] = model_profile
     if source != harness.source_identity() or revision != subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip():
         raise ValueError('source changed during snapshot')
     write_private(args.directory, args.output, build)
@@ -107,6 +117,7 @@ def main():
     snap = sub.add_parser('snapshot')
     for role in ROLES: snap.add_argument('--'+role.replace('_','-'), required=True, type=pathlib.Path)
     snap.add_argument('--gpu-uuid', required=True); snap.add_argument('--attestation', required=True)
+    snap.add_argument('--model-profile', choices=('cpu', 'cuda'), default='cpu')
     snap.add_argument('--directory', required=True, type=pathlib.Path); snap.add_argument('--output', required=True)
     bundle = sub.add_parser('assemble')
     bundle.add_argument('--plan', required=True, type=pathlib.Path); bundle.add_argument('--directory', required=True, type=pathlib.Path); bundle.add_argument('--output', required=True)

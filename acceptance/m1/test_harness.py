@@ -12,6 +12,49 @@ ROOT = pathlib.Path(__file__).resolve().parents[1] / 'fixtures' / 'golden'
 
 
 class CorpusTests(unittest.TestCase):
+    def test_cuda_manifest_is_closed_until_complete_and_rejects_mismatch(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cpu = harness.selected_manifest('cpu')
+        self.assertEqual(cpu, (root / 'models/reference-models.toml').read_bytes())
+        overlay = (root / 'models/qwen-cuda-overlay.toml').read_bytes()
+        with self.assertRaises(ValueError):
+            harness.compose_cuda_manifest(cpu, b'[[artifacts]]' + overlay.split(b'[[artifacts]]')[1])
+        with self.assertRaises(ValueError):
+            harness.selected_manifest('../cuda')
+
+    def test_embedded_manifest_mismatch_cannot_be_bound(self):
+        from unittest import mock
+        with mock.patch('harness.subprocess.run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b'wrong manifest'
+            with self.assertRaises(ValueError):
+                harness.check_embedded_manifest('/usr/bin/true', 'cpu')
+
+    def test_cuda_offline_collection_binds_exact_profile_and_cli(self):
+        import hashlib
+        from types import SimpleNamespace
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            home = pathlib.Path(temp) / 'home'; home.mkdir(mode=0o700)
+            source = pathlib.Path(temp) / 'source'; source.mkdir()
+            document = harness.selected_manifest('cuda')
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                if args[1:3] == ['models', 'manifest']:
+                    return SimpleNamespace(returncode=0, stdout=document)
+                return SimpleNamespace(returncode=0, stdout=b'')
+            with mock.patch('harness.subprocess.run', side_effect=run), \
+                 mock.patch('harness.validate_namespace_baseline'), \
+                 mock.patch('harness.namespace_observation', return_value={}), \
+                 mock.patch('harness._packet_snapshot', return_value={}), \
+                 mock.patch('harness.host_identity', return_value={}):
+                record = harness.collect_offline_models('/usr/bin/true', home, source, {'digest':'baseline'}, 'cuda')
+            self.assertEqual(record['pins_sha256'], hashlib.sha256(document).hexdigest())
+            self.assertEqual(record['model_profile'], 'cuda')
+            self.assertEqual(calls[1][1:], ['models', 'install', '--cuda-qwen-1.5b', '--from-dir', str(source)])
+            self.assertEqual(calls[2][1:], ['models', 'verify'])
+
     @classmethod
     def setUpClass(cls):
         cls.corpus = json.loads((ROOT / 'corpus.json').read_text())
@@ -819,6 +862,8 @@ class CorpusTests(unittest.TestCase):
         changed = copy.deepcopy(artifacts)
         next(item for item in changed if item['name'] == 'qwen-cleanup')['sha256'] = 'f' * 64
         with self.assertRaises(ValueError): harness.at34_token_count(harness.AT34_TRANSCRIPT, changed, proof)
+        cuda = tomllib.loads(harness.selected_manifest('cuda').decode())['artifacts']
+        with self.assertRaises(ValueError): harness.at34_token_count(harness.AT34_TRANSCRIPT, cuda, proof)
 
     def test_at43a_stage_discards_truncated_reply(self):
         import socket, threading

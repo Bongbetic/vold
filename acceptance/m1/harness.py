@@ -28,6 +28,64 @@ AT34_TRANSCRIPT = ' '.join(['word'] * 450)
 AT34_FIXTURE_SHA256 = '7a9d524556ddf66fb0a5f4ce03f6198c2a852cb95188b3c37f9c0fc4a8cc0acd'
 AT34_TOKEN_PROOF_SHA256 = '9a3e6a62c3ea971d9cc6346dc5159ecc242bc50ec3966479f8e0abec40bfb216'
 
+CPU_LLAMA_NAMES = frozenset(('qwen-cleanup', 'llama-server', 'libggml-base.so.0', 'libggml-cpu.so.0',
+    'libggml.so.0', 'libllama-common.so.0', 'libllama-server-impl.so', 'libllama.so.0', 'libmtmd.so.0'))
+CUDA_REQUIRED = CPU_LLAMA_NAMES | frozenset(('libggml-cuda.so.0', 'libcudart.so.13', 'libcublas.so.13', 'libcublasLt.so.13'))
+
+
+def _manifest_rows(document):
+    if len(document) > 1024 * 1024:
+        raise ValueError('manifest too large')
+    rows = tomllib.loads(document.decode('utf-8'))['artifacts']
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('empty manifest')
+    names, filenames = set(), set()
+    for row in rows:
+        if set(row) != {'name', 'filename', 'revision', 'runtime_version', 'sha256'}:
+            raise ValueError('invalid manifest row')
+        if (not all(isinstance(row[k], str) and row[k].strip() for k in row) or
+            not re.fullmatch(r'[0-9a-fA-F]{64}', row['sha256']) or
+            pathlib.PurePosixPath(row['filename']).name != row['filename'] or row['filename'] in ('.', '..') or
+            '\x00' in row['filename'] or row['name'] in names or row['filename'] in filenames):
+            raise ValueError('invalid manifest artifact')
+        names.add(row['name']); filenames.add(row['filename'])
+    return rows
+
+
+def compose_cuda_manifest(base, overlay):
+    extra = _manifest_rows(overlay)
+    if not CUDA_REQUIRED.issubset({row['name'] for row in extra}):
+        raise ValueError('incomplete CUDA profile')
+    result = b''
+    for block in base.split(b'[[artifacts]]')[1:]:
+        row = b'[[artifacts]]' + block
+        if _manifest_rows(row)[0]['name'] not in CPU_LLAMA_NAMES:
+            result += row
+    result += overlay
+    _manifest_rows(result)
+    return result
+
+
+def selected_manifest(profile):
+    root = pathlib.Path(__file__).resolve().parents[2]
+    base = (root / 'models/reference-models.toml').read_bytes()
+    if profile == 'cpu':
+        _manifest_rows(base)
+        return base
+    if profile == 'cuda':
+        return compose_cuda_manifest(base, (root / 'models/qwen-cuda-overlay.toml').read_bytes())
+    raise ValueError('invalid model profile')
+
+
+def check_embedded_manifest(voldctl, profile):
+    expected = selected_manifest(profile)
+    args = ['models', 'manifest'] + (['--cuda-qwen-1.5b'] if profile == 'cuda' else [])
+    result = subprocess.run([str(voldctl), *args], env={}, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    if result.returncode != 0 or result.stdout != expected:
+        raise ValueError('embedded manifest mismatch')
+    return expected
+
 
 def at34_token_count(transcript, artifacts, proof):
     """Use the owner's independent pinned-tokenizer observation for this exact fixture."""
@@ -623,17 +681,20 @@ def collect_at49(binary, home, runtime, worker, pcm, private_dir, baseline):
     return result
 
 
-def collect_offline_models(voldctl, home, artifacts, baseline):
+def collect_offline_models(voldctl, home, artifacts, baseline, model_profile='cpu'):
     """Install and verify via the actual offline production CLI in a fresh home."""
     home = _private_directory(home)
     if any(home.iterdir()) or not pathlib.Path(voldctl).is_absolute() or not pathlib.Path(artifacts).is_absolute():
         raise ValueError('fresh private model home required')
     validate_namespace_baseline(baseline, namespace_observation())
     cli_hash = file_digest(voldctl)
-    pins = pathlib.Path(__file__).resolve().parents[2] / 'models/reference-models.toml'
+    pins = selected_manifest(model_profile)
+    if model_profile == 'cuda':
+        check_embedded_manifest(voldctl, model_profile)
     before = _packet_snapshot()
     exits = []
-    for args in (['models', 'install', '--from-dir', str(artifacts)], ['models', 'verify']):
+    install = ['models', 'install'] + (['--cuda-qwen-1.5b'] if model_profile == 'cuda' else []) + ['--from-dir', str(artifacts)]
+    for args in (install, ['models', 'verify']):
         result = subprocess.run([str(voldctl), *args], env={'HOME': str(home)},
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
         exits.append(result.returncode)
@@ -643,9 +704,11 @@ def collect_offline_models(voldctl, home, artifacts, baseline):
     if file_digest(voldctl) != cli_hash:
         raise ValueError('model CLI changed')
     result = {'kind': 'offline_models', 'install_exit': exits[0], 'verify_exit': exits[1] if len(exits) == 2 else None,
-              'binary_sha256': cli_hash, 'pins_sha256': file_digest(pins), 'packet_before': before,
+              'binary_sha256': cli_hash, 'pins_sha256': hashlib.sha256(pins).hexdigest(), 'packet_before': before,
               'packet_after': after, 'uid': os.geteuid(), 'userns_inode': os.stat('/proc/self/ns/user').st_ino,
               'netns_inode': os.stat('/proc/self/ns/net').st_ino, 'namespace_baseline_digest': baseline['digest'], **host_identity()}
+    if model_profile == 'cuda':
+        result['model_profile'] = model_profile
     result['digest'] = record_digest(result)
     return result
 
@@ -1394,7 +1457,7 @@ def _source_in_scope(name):
     parts = pathlib.PurePosixPath(name).parts
     if any(part in ('target', '__pycache__') or part.startswith('tmp') for part in parts):
         return False
-    return name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml') or any(
+    return name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml', 'models/qwen-cuda-overlay.toml') or any(
         name.startswith(prefix + '/') for prefix in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'))
 
 
@@ -1402,6 +1465,9 @@ def source_identity(revision=None):
     root = pathlib.Path(__file__).resolve().parents[2]
     if revision is None:
         files = [root / 'Cargo.toml', root / 'Cargo.lock', root / 'models/reference-models.toml']
+        overlay = root / 'models/qwen-cuda-overlay.toml'
+        if overlay.exists():
+            files.append(overlay)
         for directory in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'):
             files.extend(path for path in (root / directory).rglob('*')
                          if path.is_file() and _source_in_scope(path.relative_to(root).as_posix()))
@@ -1662,6 +1728,8 @@ def _verify_reference_evidence(evidence):
     corpus = json.loads(corpus_path.read_text())
     validate_corpus(corpus)
     build = evidence['build']
+    if build.get('model_profile', 'cpu') != 'cpu':
+        raise ValueError('CUDA reference qualification is not yet supported')
     if (not re.fullmatch(r'AMD Ryzen 5 7535HS(?: with Radeon Graphics)?', build['hardware']['cpu_model']) or
         not re.fullmatch(r'[0-9a-f-]{36}', build['hardware']['boot_id'])):
         raise ValueError('reference CPU identity missing')

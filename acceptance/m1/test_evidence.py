@@ -1,5 +1,5 @@
 """Synthetic schema tests only; not reference observations."""
-import copy, json, os, pathlib, subprocess, tempfile, tomllib, unittest
+import copy, hashlib, json, os, pathlib, subprocess, tempfile, tomllib, unittest
 from types import SimpleNamespace
 from unittest import mock
 import assemble
@@ -95,6 +95,27 @@ def schema_only(package):
         return {'reference_pass':False,'status':'invalid or incomplete reference evidence'}
 
 class EvidenceSchemaTests(unittest.TestCase):
+    def test_cuda_snapshot_binds_composed_manifest_and_checks_embedded_cli(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = SimpleNamespace(directory=pathlib.Path(temp), output='build.json', gpu_uuid='GPU-aaaa',
+                attestation='controlled test', model_profile='cuda',
+                **{role:pathlib.Path('/usr/bin/true') for role in assemble.ROLES})
+            with mock.patch('harness.source_identity', return_value='a' * 64), \
+                 mock.patch('harness.check_embedded_manifest') as check, mock.patch('builtins.print'):
+                assemble.snapshot(args)
+            build = assemble.read_private(pathlib.Path(temp) / 'build.json')
+            document = harness.selected_manifest('cuda')
+            self.assertEqual(build['model_profile'], 'cuda')
+            self.assertEqual(build['manifest_sha256'], hashlib.sha256(document).hexdigest())
+            self.assertEqual(build['artifacts'], {row['name']: row['sha256'] for row in tomllib.loads(document.decode())['artifacts']})
+            check.assert_called_once_with('/usr/bin/true', 'cuda')
+
+    def test_cuda_profile_alone_cannot_enable_reference_pass(self):
+        package = synthetic_package()
+        package['build']['model_profile'] = 'cuda'
+        with self.assertRaisesRegex(ValueError, 'CUDA reference qualification'):
+            harness._verify_reference_evidence(seal(package))
+
     def test_reference_cpu_matches_owner_approved_model(self):
         package = synthetic_package()
         self.assertTrue(schema_only(package)['reference_pass'])
@@ -118,7 +139,7 @@ class EvidenceSchemaTests(unittest.TestCase):
             git('init', '-q')
             git('config', 'user.name', 'Test')
             git('config', 'user.email', 'test@example.invalid')
-            for name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml', 'acceptance/m1/harness.py'):
+            for name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml', 'models/qwen-cuda-overlay.toml', 'acceptance/m1/harness.py'):
                 path = root / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(name)
             git('add', '.'); git('commit', '-qm', 'source')
             original = git('rev-parse', 'HEAD')
@@ -128,6 +149,10 @@ class EvidenceSchemaTests(unittest.TestCase):
             with mock.patch.object(harness, '__file__', str(root / 'acceptance/m1/harness.py')):
                 self.assertEqual(harness.source_identity(), harness.source_identity(original))
                 self.assertEqual(harness.source_identity(), harness.source_identity(evidence))
+                overlay = root / 'models/qwen-cuda-overlay.toml'
+                overlay.write_text('changed overlay')
+                self.assertNotEqual(harness.source_identity(), harness.source_identity(evidence))
+                overlay.write_text('models/qwen-cuda-overlay.toml')
                 (root / 'Cargo.toml').write_text('changed')
                 self.assertNotEqual(harness.source_identity(), harness.source_identity(evidence))
                 git('add', '.'); git('commit', '-qm', 'source change')

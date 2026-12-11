@@ -30,6 +30,7 @@ def main():
     for name in ('voldctl', 'home', 'artifacts', 'namespace-baseline', 'directory'):
         models.add_argument('--' + name, required=True, type=pathlib.Path)
     models.add_argument('--output', required=True)
+    models.add_argument('--model-profile', choices=('cpu', 'cuda'), default='cpu')
     rule = modes.add_parser('rule-safety')
     for name in ('corpus', 'golden-runs', 'directory'):
         rule.add_argument('--' + name, required=True, type=pathlib.Path)
@@ -100,7 +101,7 @@ def main():
         return
     if args.action == 'offline-models':
         baseline = json.loads(args.namespace_baseline.read_text())
-        data = harness.collect_offline_models(args.voldctl, args.home, args.artifacts, baseline)
+        data = harness.collect_offline_models(args.voldctl, args.home, args.artifacts, baseline, args.model_profile)
         fd = os.open(directory / args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as stream:
             json.dump(data, stream, sort_keys=True, separators=(',', ':'), allow_nan=False); stream.write('\n')
