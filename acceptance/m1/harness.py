@@ -484,6 +484,11 @@ def _terminal_tree_gone(known, root_pid):
     return True
 
 
+
+def _capture_terminal(sample, known, root_pid):
+    return sample, _terminal_tree_gone(known, root_pid)
+
+
 def collect_replay(binary, home, pcm, private_dir, pins, mode, baseline=None):
     """Run a source-bound Silero replay separately from timed measurements."""
     private = _private_directory(private_dir)
@@ -651,7 +656,7 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                 while not stop_sampling.is_set():
                     observation = _process_sample(process.pid, runtime, known)
                     if observation.pop('terminal') or observation.pop('root_missing'):
-                        terminal_samples.append(observation)
+                        terminal_samples.append(_capture_terminal(observation, known, process.pid))
                         break
                     samples.append(observation)
                     if len(samples) >= 100_000:
@@ -682,9 +687,9 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                 monitor.join()
                 if gpu_monitor: gpu_monitor.join()
             if terminal_samples:
-                terminal = terminal_samples[0]
+                terminal, descendants_gone_at_capture = terminal_samples[0]
                 safe_sockets = all(entry['socket'] and entry['mode'] == 0o600 and entry['uid'] == os.geteuid() for entry in terminal['sockets'].values())
-                if (process.returncode != 0 or not terminal['complete'] or terminal['processes'] or not safe_sockets or
+                if (process.returncode != 0 or not descendants_gone_at_capture or not terminal['complete'] or terminal['processes'] or not safe_sockets or
                     not _terminal_tree_gone(known, process.pid)):
                     terminal['complete'] = False
                     samples.append(terminal)

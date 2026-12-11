@@ -535,6 +535,21 @@ class CorpusTests(unittest.TestCase):
             finally:
                 child.terminate(); child.wait(timeout=5)
 
+    def test_terminal_capture_retains_live_descendant_failure(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(child.pid, temp, known)['complete'])
+                captured = harness._capture_terminal({'complete': True}, known, os.getpid())
+                child.terminate(); child.wait(timeout=5)
+                self.assertFalse(captured[1])
+                self.assertTrue(harness._terminal_tree_gone(known, os.getpid()))
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
     def test_terminal_tree_rejects_live_and_reused_descendants(self):
         import subprocess, sys
         with tempfile.TemporaryDirectory() as temp:
