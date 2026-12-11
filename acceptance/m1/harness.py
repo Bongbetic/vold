@@ -368,11 +368,55 @@ def _terminated_process(fields, start_ticks):
     return fields[0] == 'Z' and int(fields[17]) == 1 and int(fields[19]) == start_ticks
 
 
-def _process_sample(root_pid, runtime, known=None):
+def _exiting_child(base, pid, start_ticks, uid):
+    """Prove every task of a known zombie-led group has left userspace."""
+    def stat_fields(path, expected_pid):
+        head, tail = path.read_text().rsplit(')', 1)
+        if int(head.split('(', 1)[0]) != expected_pid: raise ValueError('task identity changed')
+        return tail.split()
+    try:
+        leader = stat_fields(base / 'stat', pid)
+        count = int(leader[17])
+        if leader[0] != 'Z' or int(leader[19]) != start_ticks or count < 2: return False
+        task_dir = base / 'task'
+        tids = {int(task.name) for task in task_dir.iterdir()}
+        if len(tids) != count or pid not in tids: return False
+        identities = {}
+        for tid in tids:
+            task = task_dir / str(tid)
+            fields = stat_fields(task / 'stat', tid)
+            if not int(fields[6]) & 0x4: return False  # PF_EXITING
+            identities[tid] = int(fields[19])
+            status = dict(line.partition(':')[::2] for line in (task / 'status').read_text().splitlines() if ':' in line)
+            if int(status['Tgid']) != pid or int(status['Uid'].split()[1]) != uid: return False
+            memory = (task / 'statm').read_text().split()
+            if len(memory) != 7 or any(int(value) != 0 for value in memory): return False
+            if (task / 'children').read_text().split(): return False
+        if {int(task.name) for task in task_dir.iterdir()} != tids: return False
+        for tid in tids:
+            fields = stat_fields(task_dir / str(tid) / 'stat', tid)
+            if int(fields[19]) != identities[tid] or not int(fields[6]) & 0x4: return False
+        final = stat_fields(base / 'stat', pid)
+        return final[0] == 'Z' and int(final[19]) == start_ticks and int(final[17]) == count
+    except (OSError, KeyError, ValueError, IndexError):
+        return False
+
+
+def _process_sample(root_pid, runtime, known=None, metadata=None, exiting=None):
     """A sampled tree snapshot; transient exits make this sample incomplete."""
     pending, seen, processes = [root_pid], set(), []
     complete, terminal, root_missing = True, False, False
     observed = {}
+    def classify_exit(pid, fields):
+        if known is None or pid not in known or fields[0] != 'Z' or int(fields[19]) != known[pid]:
+            return False, None
+        if pid != root_pid and metadata is not None and pid in metadata:
+            if exiting is not None and pid in exiting and _terminated_process(fields, known[pid]):
+                return True, {**metadata[pid], 'rss_bytes': 0}
+            if _exiting_child(pathlib.Path('/proc') / str(pid), pid, known[pid], metadata[pid]['uid']):
+                if exiting is not None: exiting.add(pid)
+                return True, {**metadata[pid], 'rss_bytes': 0}
+        return _terminated_process(fields, known[pid]), None
     while pending:
         pid = pending.pop()
         if pid in seen:
@@ -387,10 +431,10 @@ def _process_sample(root_pid, runtime, known=None):
                 complete = False
                 continue
             if state == 'Z':
-                if known is not None and known.get(pid) == start_ticks and _terminated_process(fields, start_ticks):
-                    if pid == root_pid: terminal = True
-                else:
-                    complete = False
+                handled, row = classify_exit(pid, fields)
+                if not handled: complete = False
+                elif row is not None: processes.append(row)
+                elif pid == root_pid: terminal = True
                 continue
             values = {}
             for line in (base / 'status').read_text().splitlines():
@@ -409,10 +453,10 @@ def _process_sample(root_pid, runtime, known=None):
             exe = (base / 'exe').stat()
             final_fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
             if final_fields[0] == 'Z':
-                if known is not None and known.get(pid) == start_ticks and _terminated_process(final_fields, start_ticks):
-                    if pid == root_pid: terminal = True
-                else:
-                    complete = False
+                handled, row = classify_exit(pid, final_fields)
+                if not handled: complete = False
+                elif row is not None: processes.append(row)
+                elif pid == root_pid: terminal = True
                 continue
             if int(final_fields[19]) != start_ticks:
                 complete = False
@@ -428,10 +472,10 @@ def _process_sample(root_pid, runtime, known=None):
                 continue
             try:
                 fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
-                if _terminated_process(fields, known[pid]):
-                    if pid == root_pid: terminal = True
-                else:
-                    complete = False
+                handled, row = classify_exit(pid, fields)
+                if not handled: complete = False
+                elif row is not None: processes.append(row)
+                elif pid == root_pid: terminal = True
             except FileNotFoundError:
                 if pid == root_pid: root_missing = True
                 # A known child may have been reaped after discovery.
@@ -444,8 +488,9 @@ def _process_sample(root_pid, runtime, known=None):
             if pid in seen: continue
             try:
                 fields = (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
-                if not _terminated_process(fields, start_ticks):
-                    complete = False
+                handled, row = classify_exit(pid, fields)
+                if not handled: complete = False
+                elif row is not None: processes.append(row)
             except FileNotFoundError:
                 continue
             except (OSError, ValueError, IndexError):
@@ -464,6 +509,8 @@ def _process_sample(root_pid, runtime, known=None):
         identity = namespace_observation()
         if all(p['uid'] == identity['uid'] and p['userns_inode'] == identity['userns_inode'] and p['netns_inode'] == identity['netns_inode'] for p in processes):
             known.update(observed)
+            if metadata is not None:
+                metadata.update({p['pid']: dict(p) for p in processes if p['pid'] in observed})
     sample = {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
     if known is not None:
         sample['terminal'] = terminal
@@ -651,10 +698,10 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                                        pass_fds=(fd,), env={}, start_new_session=True)
             started_ns = time.monotonic_ns()
             samples, gpu_samples, monitor_errors, stop_sampling = [], [], [], threading.Event()
-            known, terminal_samples = {}, []
+            known, metadata, exiting, terminal_samples = {}, {}, set(), []
             def sample():
                 while not stop_sampling.is_set():
-                    observation = _process_sample(process.pid, runtime, known)
+                    observation = _process_sample(process.pid, runtime, known, metadata, exiting)
                     if observation.pop('terminal') or observation.pop('root_missing'):
                         terminal_samples.append(_capture_terminal(observation, known, process.pid))
                         break

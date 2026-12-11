@@ -535,6 +535,70 @@ class CorpusTests(unittest.TestCase):
             finally:
                 child.terminate(); child.wait(timeout=5)
 
+    def test_exiting_child_requires_stable_dead_mm_for_every_task(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = pathlib.Path(temp) / '123'; tasks = base / 'task'
+            def stat_line(pid, state, flags, start):
+                fields = ['0'] * 20
+                fields[0], fields[6], fields[17], fields[19] = state, str(flags), '2', str(start)
+                return f'{pid} (worker) ' + ' '.join(fields)
+            base.mkdir(); tasks.mkdir()
+            (base / 'stat').write_text(stat_line(123, 'Z', 4, 42))
+            for tid, state, start in ((123, 'Z', 42), (124, 'D', 43)):
+                task = tasks / str(tid); task.mkdir()
+                (task / 'stat').write_text(stat_line(tid, state, 4, start))
+                (task / 'status').write_text(f'Tgid:\t123\nUid:\t1000 1000 1000 1000\n')
+                (task / 'statm').write_text('0 0 0 0 0 0 0\n')
+                (task / 'children').write_text('')
+            self.assertTrue(harness._exiting_child(base, 123, 42, 1000))
+            task = tasks / '124'
+            (task / 'stat').write_text(stat_line(124, 'R', 0, 43))
+            (task / 'statm').write_text('10 2 1 1 0 4 0\n')
+            self.assertFalse(harness._exiting_child(base, 123, 42, 1000))
+            (task / 'stat').write_text(stat_line(124, 'D', 4, 43))
+            self.assertFalse(harness._exiting_child(base, 123, 42, 1000))
+            (task / 'statm').write_text('0 0 0 0 0 0 0\n')
+            (task / 'children').write_text('999')
+            self.assertFalse(harness._exiting_child(base, 123, 42, 1000))
+            (task / 'children').write_text('')
+            self.assertFalse(harness._exiting_child(base, 123, 99, 1000))
+
+    def test_exiting_child_remains_in_sample_with_validated_identity(self):
+        import subprocess, sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known, metadata, exiting = {}, {}, set()
+                self.assertTrue(harness._process_sample(os.getpid(), temp, known, metadata, exiting)['complete'])
+                original = pathlib.Path.read_text
+                path = pathlib.Path(f'/proc/{child.pid}/stat')
+                def zombie(path_arg, *args, **kwargs):
+                    text = original(path_arg, *args, **kwargs)
+                    if path_arg == path:
+                        head, tail = text.rsplit(')', 1)
+                        fields = tail.split(); fields[0] = 'Z'; fields[17] = '2'
+                        return head + ') ' + ' '.join(fields)
+                    return text
+                with mock.patch.object(pathlib.Path, 'read_text', zombie), mock.patch.object(harness, '_exiting_child', return_value=True):
+                    sample = harness._process_sample(os.getpid(), temp, known, metadata, exiting)
+                    self.assertTrue(sample['complete'])
+                    entries = [p for p in sample['processes'] if p['pid'] == child.pid]
+                    self.assertEqual(entries, [{**metadata[child.pid], 'rss_bytes': 0}])
+                    self.assertFalse(harness._process_sample(child.pid, temp, known, metadata)['complete'])
+                def single_zombie(path_arg, *args, **kwargs):
+                    text = original(path_arg, *args, **kwargs)
+                    if path_arg == path:
+                        head, tail = text.rsplit(')', 1)
+                        fields = tail.split(); fields[0] = 'Z'; fields[17] = '1'
+                        return head + ') ' + ' '.join(fields)
+                    return text
+                with mock.patch.object(pathlib.Path, 'read_text', single_zombie):
+                    sample = harness._process_sample(os.getpid(), temp, known, metadata, exiting)
+                    self.assertIn({**metadata[child.pid], 'rss_bytes': 0}, sample['processes'])
+            finally:
+                child.terminate(); child.wait(timeout=5)
+
     def test_terminal_capture_retains_live_descendant_failure(self):
         import subprocess, sys
         with tempfile.TemporaryDirectory() as temp:
