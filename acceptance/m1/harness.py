@@ -995,7 +995,15 @@ def validate_endpoint(result):
 def validate_paced_sequence(results, uid):
     prime = None
     previous = None
+    previous_terminal = None
     for result in results:
+        trigger, terminal = result.get('pretrigger_monotonic_ns'), result.get('terminal_monotonic_ns')
+        if type(trigger) is int and previous_terminal is not None and trigger < previous_terminal:
+            raise ValueError('overlapping paced observations')
+        if type(terminal) is int:
+            if (type(trigger) is int and terminal < trigger) or (previous_terminal is not None and terminal < previous_terminal):
+                raise ValueError('overlapping paced observations')
+            previous_terminal = terminal
         cohort = result.get('cohort')
         if cohort == 'prime':
             prime = None

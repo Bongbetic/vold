@@ -302,6 +302,16 @@ class CorpusTests(unittest.TestCase):
                         [prime, {**warm, 'warm_observation': {**warm['warm_observation'], 'prime_id': 99}}]):
             with self.assertRaises(ValueError): harness.validate_paced_sequence(altered, 123)
 
+    def test_paced_intervals_cannot_overlap_including_early_terminal(self):
+        first = {'cohort': 'controlled_cold', 'status': 'asr_failed',
+                 'pretrigger_monotonic_ns': 1_000_000_000, 'terminal_monotonic_ns': 1_100_000_000}
+        second = {'cohort': 'controlled_cold', 'status': 'asr_failed',
+                  'pretrigger_monotonic_ns': 1_000_001_000, 'terminal_monotonic_ns': 1_100_001_000}
+        with self.assertRaisesRegex(ValueError, 'overlapping paced'):
+            harness.validate_paced_sequence([first, second], 123)
+        second.update(pretrigger_monotonic_ns=1_100_000_000, terminal_monotonic_ns=1_200_000_000)
+        self.assertTrue(harness.validate_paced_sequence([first, second], 123))
+
     def test_cold_unload_requires_retained_asr_reaped_llama_and_real_policy(self):
         sock = {'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
         workers = {'asr':{'pid':11,'start_ticks':10,'exe_dev':1,'exe_ino':10}, 'llm':{'pid':12,'start_ticks':11,'exe_dev':1,'exe_ino':11}}
