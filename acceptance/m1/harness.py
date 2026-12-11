@@ -364,17 +364,27 @@ def sample_gpu(binary, gpu_uuid):
     return {'start_ns': start, 'end_ns': end, **parse_gpu_xml(result.stdout, gpu_uuid)}
 
 
-def _process_sample(root_pid, runtime):
+def _process_sample(root_pid, runtime, known=None):
     """A sampled tree snapshot; transient exits make this sample incomplete."""
     pending, seen, processes = [root_pid], set(), []
-    complete = True
+    complete, terminal, root_missing = True, False, False
+    observed = {}
     while pending:
         pid = pending.pop()
         if pid in seen:
             continue
         seen.add(pid)
+        base = pathlib.Path('/proc') / str(pid)
+        start_ticks = None
         try:
-            base = pathlib.Path('/proc') / str(pid)
+            fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
+            state, start_ticks = fields[0], int(fields[19])
+            if known is not None and pid in known and known[pid] != start_ticks:
+                complete = False
+                continue
+            if state == 'Z' and known is not None and known.get(pid) == start_ticks:
+                if pid == root_pid: terminal = True
+                continue
             values = {}
             for line in (base / 'status').read_text().splitlines():
                 key, _, value = line.partition(':')
@@ -390,10 +400,31 @@ def _process_sample(root_pid, runtime):
                 except (OSError, ValueError):
                     complete = False
             exe = (base / 'exe').stat()
-            start_ticks = int((base / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+            final_fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
+            if final_fields[0] == 'Z' or int(final_fields[19]) != start_ticks:
+                complete = False
+                continue
+            observed[pid] = start_ticks
             processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns, 'exe_dev': exe.st_dev, 'exe_ino': exe.st_ino, 'start_ticks': start_ticks})
+        except FileNotFoundError:
+            if (pid == root_pid and known is not None and pid in known and
+                (start_ticks is None or start_ticks == known[pid]) and not base.exists()):
+                root_missing = True
+            else:
+                complete = False
         except (OSError, KeyError, ValueError, IndexError):
             complete = False
+    if known is not None and not terminal and not root_missing:
+        for pid, start_ticks in known.items():
+            if pid in seen: continue
+            try:
+                fields = (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+                if int(fields[19]) != start_ticks or fields[0] != 'Z':
+                    complete = False
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, IndexError):
+                complete = False
     sockets = {}
     for name in ('asr.sock', 'llm.sock'):
         try:
@@ -404,7 +435,28 @@ def _process_sample(root_pid, runtime):
             continue
         except OSError:
             complete = False
-    return {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
+    if known is not None and complete and not terminal and processes:
+        identity = namespace_observation()
+        if all(p['uid'] == identity['uid'] and p['userns_inode'] == identity['userns_inode'] and p['netns_inode'] == identity['netns_inode'] for p in processes):
+            known.update(observed)
+    sample = {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
+    if known is not None:
+        sample['terminal'] = terminal
+        sample['root_missing'] = root_missing
+    return sample
+
+
+def _terminal_tree_gone(known, root_pid):
+    for pid, start_ticks in known.items():
+        if pid == root_pid: continue
+        try:
+            fields = (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+            if int(fields[19]) != start_ticks or fields[0] != 'Z': return False
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, IndexError):
+            return False
+    return True
 
 
 def collect_replay(binary, home, pcm, private_dir, pins, mode, baseline=None):
@@ -569,9 +621,14 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                                        pass_fds=(fd,), env={}, start_new_session=True)
             started_ns = time.monotonic_ns()
             samples, gpu_samples, monitor_errors, stop_sampling = [], [], [], threading.Event()
+            known, terminal_samples = {}, []
             def sample():
                 while not stop_sampling.is_set():
-                    samples.append(_process_sample(process.pid, runtime))
+                    observation = _process_sample(process.pid, runtime, known)
+                    if observation.pop('terminal') or observation.pop('root_missing'):
+                        terminal_samples.append(observation)
+                        break
+                    samples.append(observation)
                     if len(samples) >= 100_000:
                         break
                     stop_sampling.wait(0.05)
@@ -599,6 +656,13 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
                 stop_sampling.set()
                 monitor.join()
                 if gpu_monitor: gpu_monitor.join()
+            if terminal_samples:
+                terminal = terminal_samples[0]
+                safe_sockets = all(entry['socket'] and entry['mode'] == 0o600 and entry['uid'] == os.geteuid() for entry in terminal['sockets'].values())
+                if (process.returncode != 0 or not terminal['complete'] or terminal['processes'] or not safe_sockets or
+                    not _terminal_tree_gone(known, process.pid)):
+                    terminal['complete'] = False
+                    samples.append(terminal)
             if monitor_errors:
                 raise ValueError('GPU monitoring incomplete')
             if process.returncode != 0:

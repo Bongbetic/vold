@@ -345,6 +345,127 @@ class CorpusTests(unittest.TestCase):
         finally:
             child[0].terminate(); child[0].wait(timeout=5); release.set(); thread.join(timeout=5)
 
+    def test_sampler_accepts_only_previously_validated_zombie(self):
+        import subprocess, sys, time
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                live = harness._process_sample(child.pid, temp, known)
+                self.assertTrue(live['complete'])
+                child.terminate()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    state = pathlib.Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+                    if state == 'Z': break
+                    time.sleep(0.01)
+                self.assertEqual(state, 'Z')
+                zombie = harness._process_sample(child.pid, temp, known)
+                self.assertTrue(zombie['complete'])
+                self.assertTrue(zombie['terminal'])
+                self.assertEqual(zombie['processes'], [])
+                self.assertFalse(harness._process_sample(child.pid, temp, {})['complete'])
+                wrong = {child.pid: known[child.pid] + 1}
+                self.assertFalse(harness._process_sample(child.pid, temp, wrong)['complete'])
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
+    def test_known_zombie_child_keeps_live_root_and_socket_errors_fail(self):
+        import subprocess, sys, time
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                live = harness._process_sample(os.getpid(), temp, known)
+                self.assertTrue(live['complete'])
+                self.assertIn(child.pid, known)
+                child.terminate()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    fields = pathlib.Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()
+                    if fields[0] == 'Z': break
+                    time.sleep(0.01)
+                self.assertEqual(fields[0], 'Z')
+                sample = harness._process_sample(os.getpid(), temp, known)
+                self.assertTrue(sample['complete'])
+                self.assertEqual([p['pid'] for p in sample['processes']], [os.getpid()])
+                self.assertFalse(harness._process_sample(os.getpid(), temp, {})['complete'])
+                with mock.patch.object(pathlib.Path, 'lstat', side_effect=PermissionError):
+                    sample = harness._process_sample(child.pid, temp, known)
+                self.assertTrue(sample['terminal'])
+                self.assertFalse(sample['complete'])
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
+    def test_fast_reap_and_root_read_error(self):
+        import subprocess, sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(os.getpid(), temp, known)['complete'])
+                child.terminate(); child.wait(timeout=5)
+                self.assertTrue(harness._process_sample(os.getpid(), temp, known)['complete'])
+                original = pathlib.Path.read_text
+                def denied(path, *args, **kwargs):
+                    if path == pathlib.Path(f'/proc/{os.getpid()}/status'):
+                        raise PermissionError('unreadable root')
+                    return original(path, *args, **kwargs)
+                with mock.patch.object(pathlib.Path, 'read_text', denied):
+                    sample = harness._process_sample(os.getpid(), temp, known)
+                self.assertFalse(sample['complete'])
+                self.assertFalse(sample['root_missing'])
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
+    def test_unlisted_live_reused_or_unreadable_process_fails(self):
+        import subprocess, sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(child.pid, temp, known)['complete'])
+                parent_stat = pathlib.Path(f'/proc/{os.getpid()}/stat')
+                ticks = int(parent_stat.read_text().rsplit(')', 1)[1].split()[19])
+                known[os.getpid()] = ticks
+                self.assertFalse(harness._process_sample(child.pid, temp, known)['complete'])
+                known[os.getpid()] = ticks + 1
+                self.assertFalse(harness._process_sample(child.pid, temp, known)['complete'])
+                original = pathlib.Path.read_text
+                def denied(path, *args, **kwargs):
+                    if path == parent_stat: raise PermissionError('unreadable process')
+                    return original(path, *args, **kwargs)
+                with mock.patch.object(pathlib.Path, 'read_text', denied):
+                    self.assertFalse(harness._process_sample(child.pid, temp, known)['complete'])
+            finally:
+                child.terminate(); child.wait(timeout=5)
+
+    def test_terminal_tree_rejects_live_and_reused_descendants(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(child.pid, temp, known)['complete'])
+                self.assertFalse(harness._terminal_tree_gone(known, os.getpid()))
+                child.terminate()
+                import time
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if pathlib.Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z': break
+                    time.sleep(0.01)
+                self.assertTrue(harness._terminal_tree_gone(known, os.getpid()))
+                self.assertFalse(harness._terminal_tree_gone({child.pid: known[child.pid] + 1}, os.getpid()))
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
     def test_paced_collector_preserves_command_and_idle_cohort(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
             base = pathlib.Path(temp); exe = base / 'runner'; dictionary = base / 'dictionary.json'
