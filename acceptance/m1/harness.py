@@ -364,6 +364,10 @@ def sample_gpu(binary, gpu_uuid):
     return {'start_ns': start, 'end_ns': end, **parse_gpu_xml(result.stdout, gpu_uuid)}
 
 
+def _terminated_process(fields, start_ticks):
+    return fields[0] == 'Z' and int(fields[17]) == 1 and int(fields[19]) == start_ticks
+
+
 def _process_sample(root_pid, runtime, known=None):
     """A sampled tree snapshot; transient exits make this sample incomplete."""
     pending, seen, processes = [root_pid], set(), []
@@ -382,8 +386,11 @@ def _process_sample(root_pid, runtime, known=None):
             if known is not None and pid in known and known[pid] != start_ticks:
                 complete = False
                 continue
-            if state == 'Z' and known is not None and known.get(pid) == start_ticks:
-                if pid == root_pid: terminal = True
+            if state == 'Z':
+                if known is not None and known.get(pid) == start_ticks and _terminated_process(fields, start_ticks):
+                    if pid == root_pid: terminal = True
+                else:
+                    complete = False
                 continue
             values = {}
             for line in (base / 'status').read_text().splitlines():
@@ -401,25 +408,43 @@ def _process_sample(root_pid, runtime, known=None):
                     complete = False
             exe = (base / 'exe').stat()
             final_fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
-            if final_fields[0] == 'Z' or int(final_fields[19]) != start_ticks:
+            if final_fields[0] == 'Z':
+                if known is not None and known.get(pid) == start_ticks and _terminated_process(final_fields, start_ticks):
+                    if pid == root_pid: terminal = True
+                else:
+                    complete = False
+                continue
+            if int(final_fields[19]) != start_ticks:
                 complete = False
                 continue
             observed[pid] = start_ticks
             processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns, 'exe_dev': exe.st_dev, 'exe_ino': exe.st_ino, 'start_ticks': start_ticks})
-        except FileNotFoundError:
-            if (pid == root_pid and known is not None and pid in known and
-                (start_ticks is None or start_ticks == known[pid]) and not base.exists()):
-                root_missing = True
-            else:
+        except (FileNotFoundError, KeyError) as error:
+            # A validated process can exit while its proc files are being read.
+            # Do not reinterpret an unrelated missing status field as an exit.
+            recoverable = isinstance(error, FileNotFoundError) or error.args == ('VmRSS',)
+            if not recoverable or known is None or pid not in known or (start_ticks is not None and start_ticks != known[pid]):
                 complete = False
-        except (OSError, KeyError, ValueError, IndexError):
+                continue
+            try:
+                fields = (base / 'stat').read_text().rsplit(')', 1)[1].split()
+                if _terminated_process(fields, known[pid]):
+                    if pid == root_pid: terminal = True
+                else:
+                    complete = False
+            except FileNotFoundError:
+                if pid == root_pid: root_missing = True
+                # A known child may have been reaped after discovery.
+            except (OSError, ValueError, IndexError):
+                complete = False
+        except (OSError, ValueError, IndexError):
             complete = False
     if known is not None and not terminal and not root_missing:
         for pid, start_ticks in known.items():
             if pid in seen: continue
             try:
                 fields = (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
-                if int(fields[19]) != start_ticks or fields[0] != 'Z':
+                if not _terminated_process(fields, start_ticks):
                     complete = False
             except FileNotFoundError:
                 continue
@@ -451,7 +476,7 @@ def _terminal_tree_gone(known, root_pid):
         if pid == root_pid: continue
         try:
             fields = (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
-            if int(fields[19]) != start_ticks or fields[0] != 'Z': return False
+            if not _terminated_process(fields, start_ticks): return False
         except FileNotFoundError:
             continue
         except (OSError, ValueError, IndexError):

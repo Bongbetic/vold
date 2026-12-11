@@ -446,6 +446,95 @@ class CorpusTests(unittest.TestCase):
             finally:
                 child.terminate(); child.wait(timeout=5)
 
+    def test_zombie_leader_with_live_thread_is_never_omitted(self):
+        import subprocess, sys, time
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(child.pid, temp, known)['complete'])
+                child.terminate()
+                path = pathlib.Path(f'/proc/{child.pid}/stat')
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if path.read_text().rsplit(')', 1)[1].split()[0] == 'Z': break
+                    time.sleep(0.01)
+                original = pathlib.Path.read_text
+                def multi_thread(path_arg, *args, **kwargs):
+                    text = original(path_arg, *args, **kwargs)
+                    if path_arg == path:
+                        head, tail = text.rsplit(')', 1)
+                        fields = tail.split(); fields[17] = '2'
+                        return head + ') ' + ' '.join(fields)
+                    return text
+                with mock.patch.object(pathlib.Path, 'read_text', multi_thread):
+                    sample = harness._process_sample(child.pid, temp, known)
+                    self.assertFalse(sample['complete'])
+                    self.assertFalse(sample['terminal'])
+                    self.assertFalse(harness._terminal_tree_gone(known, os.getpid()))
+                    self.assertFalse(harness._process_sample(os.getpid(), temp, known)['complete'])
+            finally:
+                if child.poll() is None: child.terminate()
+                child.wait(timeout=5)
+
+    def test_live_to_zombie_during_sample_requires_matching_identity(self):
+        import subprocess, sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(child.pid, temp, known)['complete'])
+                path = pathlib.Path(f'/proc/{child.pid}/stat')
+                original = pathlib.Path.read_text
+                def transition(reused=False, threads=1):
+                    calls = 0
+                    def read(path_arg, *args, **kwargs):
+                        nonlocal calls
+                        text = original(path_arg, *args, **kwargs)
+                        if path_arg == path:
+                            calls += 1
+                            if calls > 1:
+                                head, tail = text.rsplit(')', 1)
+                                fields = tail.split(); fields[0] = 'Z'; fields[17] = str(threads)
+                                if reused: fields[19] = str(int(fields[19]) + 1)
+                                return head + ') ' + ' '.join(fields)
+                        return text
+                    return read
+                with mock.patch.object(pathlib.Path, 'read_text', transition()):
+                    sample = harness._process_sample(child.pid, temp, known)
+                self.assertTrue(sample['complete']); self.assertTrue(sample['terminal'])
+                for read in (transition(reused=True), transition(threads=2)):
+                    with mock.patch.object(pathlib.Path, 'read_text', read):
+                        self.assertFalse(harness._process_sample(child.pid, temp, known)['complete'])
+            finally:
+                child.terminate(); child.wait(timeout=5)
+
+    def test_known_child_reaped_after_discovery_requires_missing_stat(self):
+        import subprocess, sys
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])
+            try:
+                known = {}
+                self.assertTrue(harness._process_sample(os.getpid(), temp, known)['complete'])
+                path = pathlib.Path(f'/proc/{child.pid}/stat')
+                original = pathlib.Path.read_text
+                def missing(path_arg, *args, **kwargs):
+                    if path_arg == path: raise FileNotFoundError()
+                    return original(path_arg, *args, **kwargs)
+                with mock.patch.object(pathlib.Path, 'read_text', missing):
+                    self.assertTrue(harness._process_sample(os.getpid(), temp, known)['complete'])
+                    self.assertFalse(harness._process_sample(os.getpid(), temp, {})['complete'])
+                def unreadable(path_arg, *args, **kwargs):
+                    if path_arg == path: raise PermissionError()
+                    return original(path_arg, *args, **kwargs)
+                with mock.patch.object(pathlib.Path, 'read_text', unreadable):
+                    self.assertFalse(harness._process_sample(os.getpid(), temp, known)['complete'])
+            finally:
+                child.terminate(); child.wait(timeout=5)
+
     def test_terminal_tree_rejects_live_and_reused_descendants(self):
         import subprocess, sys
         with tempfile.TemporaryDirectory() as temp:
