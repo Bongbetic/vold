@@ -65,11 +65,26 @@ def synthetic_package():
     text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text+' ','rule_output':text+' ','profile':'default','rule_fallback_chunks':0,'rule_total_chunks':1,'rule_asr_adapter':'injected','requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
     models=seal({'kind':'offline_models','install_exit':0,'verify_exit':0,'binary_sha256':h,'pins_sha256':build['manifest_sha256'],'packet_before':packets,'packet_after':packets,**ns,**hardware})
     at49=seal({'kind':'native_at49','binary_sha256':h,'worker_sha256':h,'pcm_sha256':corpus['clips'][0]['pcm_sha256'],'source_sha256':harness.file_digest(ROOT/'acceptance/m1/driver/src/bin/at49.rs'),'switch_template_sha256':harness.file_digest(ROOT/'acceptance/m1/at49_switch.py.in'),'packet_before':packets,'packet_after':packets,'first_status':'asr_timeout','next_start':'recording','second_status':'delivered','first_pcm_removed':True,'second_pcm_removed':True,'real_worker_exec':True,'sockets_removed':True,'request_to_terminal_us':3950000,'asr_stage_us':3950000,**ns,**hardware})
+    st = os.stat('/usr/bin/true')
+    def process(pid, rss):
+        return {'pid':pid,'start_ticks':pid,'exe_dev':st.st_dev,'exe_ino':st.st_ino,
+                'uid':123,'netns_inode':30,'userns_inode':10,'rss_bytes':rss}
+    root, asr_proc, llama = process(101, 30000000), process(102, 60000000), process(103, 1000)
+    socket = {'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
+    before = {'monotonic_ns':1000000000,'complete':True,'processes':[root, asr_proc, llama],
+              'sockets':{'asr.sock':socket,'llm.sock':socket}}
+    after = {'monotonic_ns':601000000000,'complete':True,'processes':[root, asr_proc],
+             'sockets':{'asr.sock':socket}}
+    idle_memory = seal({'kind':'stream_idle_memory','mode':'reference',**ns,**hardware,
+                 'binary_sha256':h,'asr_sha256':h,'llama_sha256':pins['llama-server'],
+                 'llama_dev':st.st_dev,'llama_ino':st.st_ino,'packet_before':packets,'packet_after':packets,
+                 'prime':{'status':'delivered','fallback_chunks':0,'fallback_reason':None,'completed_ns':1000000000,'pcm_sha256':corpus['clips'][0]['pcm_sha256']},
+                 'roles':{'root':root,'asr':asr_proc,'llama':llama},'before':before,'after':after,'llama_pid_gone':True})
     figs={x:100000 for x in ('warm_short_p50','warm_short_p95','warm_medium_p50','warm_medium_p95','warm_long_p50','warm_long_p95','warm_command_p50','warm_command_p95','cold_p50','cold_p95')}
     figs.update(warm_long_chunk_p50=90000,warm_long_chunk_p95=90000,actual_idle_samples=[100000])
-    figs.update(device_vram_sampled_peak_bytes=17*1048576,owned_vram_sampled_peak_bytes=8*1048576,active_tree_rss_sampled_peak_bytes=1048576,daemon_rss_sampled_peak_bytes=1048576,idle_tree_rss_bytes=1048576,idle_daemon_rss_bytes=1048576)
+    figs.update(device_vram_sampled_peak_bytes=17*1048576,owned_vram_sampled_peak_bytes=8*1048576,active_tree_rss_sampled_peak_bytes=1048576,paced_root_rss_sampled_peak_bytes=1048576,idle_tree_rss_bytes=90000000,idle_daemon_rss_bytes=30000000)
     decisions={'oq01':'0.5B-cpu','oq03':{k:{'disposition':'accepted','owner':'schema test','measurement_digest':harness.record_digest({'name':k,'value':v})} for k,v in figs.items()}}
-    return seal({'schema':1,'mode':'self_test','build':build,'namespace_baseline':base,'collections':collections,'golden_refs':golden,'benchmark_refs':bench,'at33':rule,'stage_faults':faults,'offline_models':models,'at49':at49,'decisions':decisions})
+    return seal({'schema':1,'mode':'self_test','build':build,'namespace_baseline':base,'idle_memory':idle_memory,'collections':collections,'golden_refs':golden,'benchmark_refs':bench,'at33':rule,'stage_faults':faults,'offline_models':models,'at49':at49,'decisions':decisions})
 
 def schema_only(package):
     try:
@@ -166,30 +181,53 @@ class EvidenceSchemaTests(unittest.TestCase):
         self.assertIn(key, report['pending_optimization'])
         self.assertFalse(report['golden']['accuracy_pass'])
 
-    def test_idle_daemon_rss_uses_executable_identity_and_strict_target(self):
+    def test_stream_idle_measurement_validates_held_processes_and_elapsed_time(self):
         package = synthetic_package()
-        stat = os.stat('/usr/bin/true')
-        package['collections'][0] = copy.deepcopy(package['collections'][0])
-        sample = package['collections'][0]['process_samples'][1]
-        sample['processes'][0] = {**sample['processes'][0], 'rss_bytes': 60000000, 'exe_dev': 0, 'exe_ino': 0}
-        sample['processes'].append({'pid': 99, 'uid': 123, 'netns_inode': 30, 'userns_inode': 10,
-                                    'rss_bytes': 30000000, 'exe_dev': stat.st_dev, 'exe_ino': stat.st_ino})
-        seal(package['collections'][0])
-        report = schema_only(seal(package))
+        idle = package['idle_memory']
+        memory = harness.validate_idle_memory(idle, package['namespace_baseline'], package['build'])
+        self.assertEqual(memory, {'idle_daemon_rss_bytes': 30000000, 'idle_tree_rss_bytes': 90000000})
+        for mutate in ('short', 'root', 'root_order', 'asr', 'llama', 'pid', 'socket', 'incomplete', 'prime'):
+            bad = copy.deepcopy(idle)
+            bad['after'] = copy.deepcopy(bad['after'])
+            if mutate == 'short': bad['after']['monotonic_ns'] -= 1
+            elif mutate == 'root': bad['after']['processes'][0]['start_ticks'] += 1
+            elif mutate == 'root_order': bad['after']['processes'].reverse()
+            elif mutate == 'asr': bad['after']['processes'][1]['start_ticks'] += 1
+            elif mutate == 'llama': bad['after']['processes'].append(copy.deepcopy(bad['before']['processes'][2]))
+            elif mutate == 'pid': bad['llama_pid_gone'] = False
+            elif mutate == 'socket': bad['after']['sockets']['llm.sock'] = bad['before']['sockets']['llm.sock']
+            elif mutate == 'incomplete': bad['after']['complete'] = False
+            else: bad['prime']['status'] = 'failed'
+            with self.assertRaises(ValueError, msg=mutate):
+                harness.validate_idle_memory(seal(bad), package['namespace_baseline'], package['build'])
+        report = schema_only(package)
         self.assertEqual(report['memory']['idle_daemon_rss_bytes'], 30000000)
-        self.assertEqual(report['memory']['idle_tree_rss_bytes'], 90000000)
         self.assertFalse(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
-        self.assertIn('idle_daemon_rss_bytes', report['unresolved_dispositions'])
-        sample['processes'][1]['rss_bytes'] = 29999999
-        seal(package['collections'][0])
-        report = schema_only(seal(package))
-        self.assertTrue(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
-        sample['processes'].pop()
-        seal(package['collections'][0])
-        report = schema_only(seal(package))
-        self.assertIsNone(report['memory']['idle_daemon_rss_bytes'])
-        self.assertIsNone(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        self.assertEqual(report['memory']['idle_tree_rss_bytes'], 90000000)
+        boundary = copy.deepcopy(package)
+        boundary['idle_memory']['after'] = copy.deepcopy(boundary['idle_memory']['after'])
+        boundary['idle_memory']['after']['processes'][0]['rss_bytes'] = 29999999
+        boundary['idle_memory']['after']['processes'][1]['rss_bytes'] = 120000001
+        seal(boundary['idle_memory']); measured = schema_only(seal(boundary))
+        self.assertTrue(measured['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        self.assertTrue(measured['comparisons']['idle_tree_rss_bytes']['within_target'])
+        boundary['idle_memory']['after']['processes'][1]['rss_bytes'] += 1
+        seal(boundary['idle_memory']); measured = schema_only(seal(boundary))
+        self.assertFalse(measured['comparisons']['idle_tree_rss_bytes']['within_target'])
+        missing = copy.deepcopy(package); del missing['idle_memory']
+        report = schema_only(seal(missing))
         self.assertFalse(report['reference_pass'])
+        self.assertIsNone(report['memory']['idle_tree_rss_bytes'])
+        self.assertIsNone(report['comparisons']['idle_daemon_rss_bytes']['within_target'])
+        self.assertIn('warm_short_p95', report['comparisons'])
+        self.assertIn('active_tree_rss_sampled_peak_bytes', report['memory'])
+        invalid = copy.deepcopy(package)
+        invalid['idle_memory']['after']['complete'] = False
+        seal(invalid['idle_memory']); report = schema_only(seal(invalid))
+        self.assertFalse(report['reference_pass'])
+        self.assertIsNone(report['memory']['idle_daemon_rss_bytes'])
+        self.assertIsNone(report['comparisons']['idle_tree_rss_bytes']['within_target'])
+        self.assertIn('warm_short_p95', report['comparisons'])
 
     def test_repeated_paced_timestamps_within_collection_are_rejected(self):
         package = synthetic_package()

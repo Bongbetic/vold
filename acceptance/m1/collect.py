@@ -37,6 +37,11 @@ def main():
     faults = modes.add_parser('stage-faults')
     faults.add_argument('--directory', required=True, type=pathlib.Path)
     faults.add_argument('--output', required=True)
+    idle = modes.add_parser('idle-memory')
+    for name in ('binary', 'home', 'runtime', 'asr', 'llama', 'pcm', 'build', 'namespace-baseline', 'directory'):
+        idle.add_argument('--' + name, required=True, type=pathlib.Path)
+    idle.add_argument('--profile', choices=('default', 'code', 'prompt', 'document'), required=True)
+    idle.add_argument('--output', required=True)
     for action in ('stream', 'paced'):
         stream = modes.add_parser(action)
         for name in ('binary', 'home', 'runtime', 'asr', 'requests', 'directory'):
@@ -67,6 +72,14 @@ def main():
     directory = harness._private_directory(args.directory)
     if pathlib.PurePath(args.output).name != args.output or args.output in ('.', '..'):
         raise ValueError('invalid result name')
+    if args.action == 'idle-memory':
+        import assemble
+        baseline = assemble.read_private(args.namespace_baseline)
+        build = assemble.read_private(args.build)
+        data = harness.collect_idle_memory(args.binary, args.home, args.runtime, args.asr, args.llama, args.pcm, args.profile, directory, baseline, build)
+        assemble.write_private(directory, args.output, data)
+        print('private stream idle memory observation written; reference gate not evaluated')
+        return
     if args.action == 'eligibility-replay':
         pins = json.loads(args.pins.read_text())
         baseline = json.loads(args.namespace_baseline.read_text())

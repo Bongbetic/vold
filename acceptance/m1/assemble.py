@@ -68,6 +68,8 @@ def assemble(args):
                'at33':read_private(spec['at33']), 'stage_faults':read_private(spec['stage_faults']),
                'offline_models':read_private(spec['offline_models']), 'at49':read_private(spec['at49']),
                'decisions':read_private(spec['decisions'])}
+    if 'idle_memory' in spec:
+        package['idle_memory'] = read_private(spec['idle_memory'])
     if 'replay_pins' in spec:
         package['replay_pins'] = read_private(spec['replay_pins'])
         for item in spec.get('replays', []):

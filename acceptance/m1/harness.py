@@ -389,7 +389,8 @@ def _process_sample(root_pid, runtime):
                 except (OSError, ValueError):
                     complete = False
             exe = (base / 'exe').stat()
-            processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns, 'exe_dev': exe.st_dev, 'exe_ino': exe.st_ino})
+            start_ticks = int((base / 'stat').read_text().rsplit(')', 1)[1].split()[19])
+            processes.append({'pid': pid, 'uid': uid, 'rss_bytes': rss, 'netns_inode': netns, 'userns_inode': userns, 'exe_dev': exe.st_dev, 'exe_ino': exe.st_ino, 'start_ticks': start_ticks})
         except (OSError, KeyError, ValueError, IndexError):
             complete = False
     sockets = {}
@@ -664,6 +665,83 @@ def run_driver(requests, *, with_identity=False):
     if file_digest(binary) != binary_sha256:
         raise ValueError('stage driver changed')
     return (results, binary_sha256) if with_identity else results
+
+
+def collect_idle_memory(binary, home, runtime, asr, llama, pcm, profile, private_dir, baseline, build):
+    """Hold a real reference stream across an actual idle interval; never retrigger."""
+    for path in (binary, home, runtime, asr, llama, pcm):
+        if not pathlib.Path(path).is_absolute(): raise ValueError('absolute paths required')
+    validate_namespace_baseline(baseline, namespace_observation())
+    if profile not in ('default', *PROFILES): raise ValueError('invalid profile')
+    identities = {'binary_sha256': file_digest(binary), 'asr_sha256': file_digest(asr),
+                  'llama_sha256': file_digest(llama)}
+    if (identities['binary_sha256'] != build['executables']['stream'] or identities['asr_sha256'] != build['executables']['asr'] or
+        identities['llama_sha256'] != build['artifacts']['llama-server']):
+        raise ValueError('idle executable pins mismatch')
+    pcm_hash = file_digest(pcm)
+    llama_stat, asr_stat, root_stat = (os.stat(path) for path in (llama, asr, binary))
+    packet_before = _packet_snapshot()
+    private = _private_directory(private_dir)
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        fd = os.open(pathlib.Path(temp) / 'result.ndjson', os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        process = None
+        try:
+            process = subprocess.Popen([str(binary), '--reference-stream', str(home), str(runtime), str(asr), str(fd), profile],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       pass_fds=(fd,), env={}, start_new_session=True)
+            process.stdin.write((json.dumps({'id': 1, 'pcm_path': str(pcm)}) + '\n').encode())
+            process.stdin.flush()
+            deadline = time.monotonic() + 180
+            frame = b''
+            while time.monotonic() < deadline:
+                if process.poll() is not None: raise ValueError('stream exited before prime')
+                frame = os.pread(fd, 1_000_001, 0)
+                if b'\n' in frame: break
+                time.sleep(0.05)
+            if len(frame) > 1_000_000 or frame.count(b'\n') != 1 or not frame.endswith(b'\n'):
+                raise ValueError('prime result missing or invalid')
+            result = json.loads(frame)
+            completed_ns = time.monotonic_ns()
+            if result.get('utterance_id') != 1 or result.get('status') != 'delivered' or result.get('fallback_chunks') != 0 or result.get('fallback_reason') is not None:
+                raise ValueError('prime failed')
+            before = _process_sample(process.pid, runtime)
+            def identity(sample, st, pid=None):
+                matches = [p for p in sample['processes'] if (p['exe_dev'], p['exe_ino']) == (st.st_dev, st.st_ino) and (pid is None or p['pid'] == pid)]
+                if len(matches) != 1: raise ValueError('idle process not uniquely identified')
+                return {k: matches[0][k] for k in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')}
+            roles = {'root': identity(before, root_stat, process.pid), 'asr': identity(before, asr_stat), 'llama': identity(before, llama_stat)}
+            deadline_ns = before['monotonic_ns'] + 600_000_000_000
+            while time.monotonic_ns() < deadline_ns:
+                if process.poll() is not None: raise ValueError('stream exited during idle')
+                time.sleep(max(0, min(1, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)))
+            # Permit the periodic idle tick and worker shutdown to complete.
+            until = time.monotonic() + 15
+            while True:
+                if process.poll() is not None: raise ValueError('stream exited during idle')
+                after = _process_sample(process.pid, runtime)
+                if 'llm.sock' not in after['sockets'] and not (pathlib.Path('/proc') / str(roles['llama']['pid'])).exists(): break
+                if time.monotonic() >= until: raise ValueError('idle unload not observed')
+                time.sleep(0.1)
+            if os.pread(fd, 1_000_001, 0) != frame: raise ValueError('unexpected retrigger result')
+            packet_after = _packet_snapshot()
+            observation = {'kind':'stream_idle_memory', 'mode':'reference', **identities, **namespace_observation(), **host_identity(),
+                           'namespace_baseline_digest':baseline['digest'], 'llama_dev':llama_stat.st_dev, 'llama_ino':llama_stat.st_ino,
+                           'packet_before':packet_before, 'packet_after':packet_after, 'roles':roles, 'before':before, 'after':after, 'llama_pid_gone':True,
+                           'prime':{'status':result['status'], 'fallback_chunks':result['fallback_chunks'], 'fallback_reason':result['fallback_reason'],
+                                    'completed_ns':completed_ns, 'pcm_sha256':pcm_hash}}
+            observation['digest'] = record_digest(observation)
+            validate_idle_memory(observation, baseline, build)
+            if any(file_digest(path) != expected for path, expected in ((binary, identities['binary_sha256']), (asr, identities['asr_sha256']), (llama, identities['llama_sha256']), (pcm, pcm_hash))):
+                raise ValueError('idle inputs changed')
+        finally:
+            if process is not None:
+                if process.stdin: process.stdin.close()
+                try: process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL); process.wait()
+            os.close(fd)
+    if process.returncode != 0: raise ValueError('idle stream shutdown failed')
+    return observation
 
 
 def rule_safety(input_text, output):
@@ -1198,6 +1276,66 @@ def _reference_collection(collection, baseline, build):
     return dict(zip(ids, zip(requests, results)))
 
 
+def validate_idle_memory(record, baseline, build):
+    """Validate a held standalone stream and return its post-idle RSS."""
+    _digest_checked(record)
+    if record.get('kind') != 'stream_idle_memory' or record.get('mode') != 'reference':
+        raise ValueError('missing stream idle memory observation')
+    validate_namespace_baseline(baseline, record)
+    if record.get('namespace_baseline_digest') != baseline['digest'] or any(record.get(k) != v for k, v in build['hardware'].items()):
+        raise ValueError('idle memory provenance mismatch')
+    if not _unchanged_packet_counters(record.get('packet_before'), record.get('packet_after')):
+        raise ValueError('idle memory packet evidence missing')
+    if record.get('binary_sha256') != build['executables']['stream'] or record.get('asr_sha256') != build['executables']['asr'] or record.get('llama_sha256') != build['artifacts']['llama-server']:
+        raise ValueError('idle executable binding mismatch')
+    prime, before, after = record['prime'], record['before'], record['after']
+    if prime.get('status') != 'delivered' or prime.get('fallback_chunks') != 0 or prime.get('fallback_reason') is not None or type(prime.get('completed_ns')) is not int:
+        raise ValueError('idle prime did not complete')
+    if type(prime.get('pcm_sha256')) is not str or not HEX.fullmatch(prime['pcm_sha256']):
+        raise ValueError('idle prime input missing')
+    if (type(before.get('monotonic_ns')) is not int or type(after.get('monotonic_ns')) is not int or
+        before['monotonic_ns'] < prime['completed_ns'] or after['monotonic_ns'] - before['monotonic_ns'] < 600_000_000_000):
+        raise ValueError('idle interval incomplete')
+    roles = record['roles']
+    for sample in (before, after):
+        processes = sample.get('processes')
+        if sample.get('complete') is not True or not isinstance(processes, list) or not processes:
+            raise ValueError('incomplete idle process tree')
+        ids = set()
+        for item in processes:
+            if any(type(item.get(k)) is not int or item[k] <= 0 for k in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')) or type(item.get('rss_bytes')) is not int or item['rss_bytes'] < 0 or item['pid'] in ids or any(item.get(k) != record[k] for k in ('uid', 'userns_inode', 'netns_inode')):
+                raise ValueError('invalid idle process identity')
+            ids.add(item['pid'])
+    def find(sample, role):
+        identity = roles[role]
+        return [p for p in sample['processes'] if all(p.get(k) == identity.get(k) for k in ('pid', 'start_ticks', 'exe_dev', 'exe_ino'))]
+    for role in ('root', 'asr', 'llama'):
+        if len(find(before, role)) != 1: raise ValueError('missing primed process')
+    if len({roles[x]['pid'] for x in ('root', 'asr', 'llama')}) != 3:
+        raise ValueError('overlapping process identities')
+    for role in ('root', 'asr'):
+        if len(find(after, role)) != 1: raise ValueError('held process changed')
+    if before['processes'][0]['pid'] != roles['root']['pid'] or after['processes'][0]['pid'] != roles['root']['pid']:
+        raise ValueError('sampled tree root changed')
+    if record.get('llama_pid_gone') is not True or find(after, 'llama') or any(p['pid'] == roles['llama']['pid'] for p in after['processes']):
+        raise ValueError('llama remains live')
+    for role, build_role in (('root', 'stream'), ('asr', 'asr')):
+        st = os.stat(build['executable_paths'][build_role])
+        if (roles[role]['exe_dev'], roles[role]['exe_ino']) != (st.st_dev, st.st_ino):
+            raise ValueError('idle process executable mismatch')
+    if (roles['llama']['exe_dev'], roles['llama']['exe_ino']) != (record['llama_dev'], record['llama_ino']):
+        raise ValueError('idle llama executable mismatch')
+    sockets = before.get('sockets', {})
+    for name in ('asr.sock', 'llm.sock'):
+        entry = sockets.get(name, {})
+        if entry.get('socket') is not True or entry.get('mode') != 0o600 or entry.get('uid') != record['uid'] or type(entry.get('ino')) is not int or entry['ino'] <= 0:
+            raise ValueError('primed socket invalid')
+    if after.get('sockets', {}).get('asr.sock') != sockets['asr.sock'] or 'llm.sock' in after.get('sockets', {}):
+        raise ValueError('idle socket transition missing')
+    return {'idle_daemon_rss_bytes': find(after, 'root')[0]['rss_bytes'],
+            'idle_tree_rss_bytes': sum(p['rss_bytes'] for p in after['processes'])}
+
+
 def _reference_memory(collections, used_collections, bench_runs, build):
     device_peak = owned_peak = active_rss = daemon_rss = 0
     for index in used_collections:
@@ -1241,28 +1379,10 @@ def _reference_memory(collections, used_collections, bench_runs, build):
                 raise ValueError('invalid GPU allocation')
             device_peak = max(device_peak, gpu['device_bytes'])
             owned_peak = max(owned_peak, sum(allocations.get(str(item['pid']), 0) for item in tree['processes']))
-    idle_samples, daemon_idle_samples = [], []
-    daemon_exe = os.stat(build['executable_paths']['stream'])
-    for run in bench_runs:
-        if run.get('cohort') != 'actual_idle': continue
-        index = int(run['id'].split(':', 1)[0]); target = run.get('pretrigger_monotonic_ns')
-        if type(target) is not int: raise ValueError('missing idle clock')
-        candidates = [sample for sample in collections[index]['process_samples']
-                      if 0 <= target - sample['monotonic_ns'] <= 250_000_000 and 'llm.sock' not in sample['sockets']]
-        if not candidates: raise ValueError('post-idle RSS not observed')
-        latest = max(candidates, key=lambda sample: sample['monotonic_ns'])
-        idle_samples.append(sum(item['rss_bytes'] for item in latest['processes']))
-        matches = [item for item in latest['processes'] if (item.get('exe_dev'), item.get('exe_ino')) == (daemon_exe.st_dev, daemon_exe.st_ino)]
-        if len(matches) == 1:
-            daemon_idle_samples.append(matches[0]['rss_bytes'])
-    if not idle_samples:
-        raise ValueError('idle RSS missing')
     if device_peak <= 0 or owned_peak <= 0 or owned_peak > device_peak:
         raise ValueError('owned GPU allocation not observed')
     return {'device_vram_sampled_peak_bytes': device_peak, 'owned_vram_sampled_peak_bytes': owned_peak,
-            'active_tree_rss_sampled_peak_bytes': active_rss, 'daemon_rss_sampled_peak_bytes': daemon_rss,
-            'idle_tree_rss_bytes': max(idle_samples),
-            'idle_daemon_rss_bytes': max(daemon_idle_samples) if len(daemon_idle_samples) == len(idle_samples) else None}
+            'active_tree_rss_sampled_peak_bytes': active_rss, 'paced_root_rss_sampled_peak_bytes': daemon_rss}
 
 
 def _verify_reference_evidence(evidence):
@@ -1402,6 +1522,14 @@ def _verify_reference_evidence(evidence):
         memory = _reference_memory(collections, used_collections, bench_runs, build)
     except (ValueError, KeyError, TypeError, IndexError):
         return {'reference_pass': False, 'status': 'missing benchmark observations', 'golden': golden, 'completion': overall_completion}
+    try:
+        idle_record = evidence['idle_memory']
+        if idle_record['prime']['pcm_sha256'] not in {case['pcm_sha256'] for case in corpus['clips']}:
+            raise ValueError('idle prime not in golden corpus')
+        idle_memory = validate_idle_memory(idle_record, baseline, build)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError):
+        idle_memory = {'idle_daemon_rss_bytes': None, 'idle_tree_rss_bytes': None}
+    memory.update(idle_memory)
     decisions = evidence.get('decisions') or {}
     dispositions = decisions.get('oq03') or {}
     figures = {'warm_short_p50': timings['warm']['short']['p50_us'], 'warm_short_p95': timings['warm']['short']['p95_us'],
@@ -1416,12 +1544,14 @@ def _verify_reference_evidence(evidence):
                'warm_command_p50': 4450000, 'warm_command_p95': 8450000,
                'cold_p50': 3950000, 'cold_p95': 3950000,
                'device_vram_sampled_peak_bytes': 3200000000,
-               'active_tree_rss_sampled_peak_bytes': 2200000000,
-               'idle_tree_rss_bytes': 150000000}
+               'active_tree_rss_sampled_peak_bytes': 2200000000}
     comparisons = {name: {'value': figures[name], 'target': target,
                           'within_target': figures[name] <= target,
                           'unit': 'bytes' if name.endswith('_bytes') else 'us'}
                    for name, target in targets.items()}
+    tree_idle = memory['idle_tree_rss_bytes']
+    comparisons['idle_tree_rss_bytes'] = {'value': tree_idle, 'target': 150000000, 'unit': 'bytes',
+                                           'within_target': tree_idle <= 150000000 if tree_idle is not None else None}
     daemon_idle = memory['idle_daemon_rss_bytes']
     comparisons['idle_daemon_rss_bytes'] = {'value': daemon_idle, 'target': 30000000, 'unit': 'bytes',
                                              'within_target': daemon_idle < 30000000 if daemon_idle is not None else None}
@@ -1442,7 +1572,7 @@ def _verify_reference_evidence(evidence):
         if decision['disposition'] == 'optimize': pending.append(name)
     accuracy_ok = golden['accuracy_pass'] and overall_completion['pass']
     oq01_resolved = decisions.get('oq01') == '0.5B-cpu'
-    if daemon_idle is None: unresolved.append('idle_daemon_rss_bytes')
+    if daemon_idle is None: unresolved.extend(('idle_daemon_rss_bytes', 'idle_tree_rss_bytes'))
     status = ('accuracy or completion failed' if not accuracy_ok else
               'owner decisions pending' if unresolved or not oq01_resolved else
               'optimization pending' if pending else 'verified')
