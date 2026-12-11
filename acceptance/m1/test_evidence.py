@@ -49,7 +49,16 @@ def synthetic_package():
             for cohort,count in (('controlled_cold',50),('actual_idle',1)):
                 for _ in range(count):
                     ident=add(corpus['clips'][0],cohort=cohort); requests[-1]['band']='short'; bench.append({'collection':idx,'utterance_id':ident,'band':'short'})
-        collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000,'finished_ns':1150000000,'process_samples':samples,'gpu_samples':gpu,'requests':requests,'results':results}))
+        if idx:
+            shift = idx * 1000000000
+            local_samples = [{**x, 'monotonic_ns': x['monotonic_ns'] + shift} for x in samples]
+            local_gpu = [{**x, 'start_ns': x['start_ns'] + shift, 'end_ns': x['end_ns'] + shift} for x in gpu]
+            for result in results:
+                for key in ('pretrigger_monotonic_ns', 'stop_monotonic_ns', 'terminal_monotonic_ns'):
+                    result[key] += shift
+        else:
+            shift = 0; local_samples = samples; local_gpu = gpu
+        collections.append(seal({'provenance':prov,'packet_before':packets,'packet_after':packets,'sample_interval_ms':50,'started_ns':1000000000+shift,'finished_ns':1150000000+shift,'process_samples':local_samples,'gpu_samples':local_gpu,'requests':requests,'results':results}))
     rows=[{'case_id':c['id'],'input':c['asr_reference'],'first':c['asr_reference'],'second':c['asr_reference'],'fallback_chunks':0,'asr_adapter':'injected','requests':0} for c in corpus['clips']]
     source=harness.file_digest(ROOT/'acceptance/m1/driver/src/main.rs'); rule=seal({'kind':'at33_stage','rows':rows,'corpus_sha256':build['corpus_sha256'],'source_sha256':source,'binary_sha256':h})
     text=' '.join(['word']*450); faults=seal({'kind':'stage_faults','binary_sha256':h,'source_sha256':source,'results':{'at34c':{'input':text,'output':text+' ','rule_output':text+' ','profile':'default','rule_fallback_chunks':0,'rule_total_chunks':1,'rule_asr_adapter':'injected','requests':0,'fallback_reason':'llm_unavailable','fallback_chunks':1,'total_chunks':1,'duration_ms':70000,'asr_adapter':'injected'},'at43a':{'output':'safe text','rule_output':'safe text','fallback_reason':'truncated','fallback_chunks':1,'completion_requests':1,'asr_adapter':'injected'}}})
@@ -121,6 +130,76 @@ class EvidenceSchemaTests(unittest.TestCase):
         bad=copy.deepcopy(package); result=bad['collections'][0]['results'][1]
         result['warm_observation']=copy.deepcopy(result['warm_observation']); result['warm_observation']['workers']['llm']['pid']=99
         seal(bad['collections'][0]); self.assertFalse(schema_only(seal(bad))['reference_pass'])
+
+    def test_replayed_collections_are_rejected_even_when_resealed(self):
+        package = synthetic_package()
+        duplicate = copy.deepcopy(package['collections'][0])
+        package['collections'].append(duplicate)
+        with self.assertRaises(ValueError): harness.validate_unique_collections(package['collections'])
+        self.assertFalse(schema_only(seal(package))['reference_pass'])
+        duplicate['provenance']['profile'] = 'code'
+        seal(duplicate)
+        with self.assertRaises(ValueError): harness.validate_unique_collections(package['collections'])
+        self.assertFalse(schema_only(seal(package))['reference_pass'])
+
+    def test_accuracy_failure_retains_provisional_comparisons(self):
+        package = synthetic_package()
+        row = package['collections'][0]['results'][1]
+        row['text'] = row['text'].replace('not ', '')
+        seal(package['collections'][0])
+        report = schema_only(seal(package))
+        self.assertEqual(report['status'], 'accuracy or completion failed')
+        self.assertEqual(report['comparisons']['warm_short_p95']['target'], 1750000)
+        self.assertEqual(report['comparisons']['device_vram_sampled_peak_bytes']['target'], 3200000000)
+        self.assertIn('timings', report)
+        self.assertIn('memory', report)
+        missed = copy.deepcopy(package)
+        for sample in missed['collections'][0]['gpu_samples']:
+            sample['device_bytes'] = 3200000001
+        seal(missed['collections'][0])
+        key = 'device_vram_sampled_peak_bytes'
+        missed['decisions']['oq03'][key]['measurement_digest'] = harness.record_digest({'name': key, 'value': 3200000001})
+        missed['decisions']['oq03'][key]['disposition'] = 'optimize'
+        report = schema_only(seal(missed))
+        self.assertFalse(report['comparisons'][key]['within_target'])
+        self.assertIn(key, report['pending_optimization'])
+        self.assertFalse(report['golden']['accuracy_pass'])
+
+    def test_shifted_collection_cannot_replay_paced_measurement(self):
+        package = synthetic_package()
+        duplicate = copy.deepcopy(package['collections'][0])
+        duplicate['started_ns'] -= 1
+        duplicate['finished_ns'] += 1
+        duplicate['requests'][1]['id'] = 999999
+        duplicate['results'][1]['utterance_id'] = 999999
+        seal(duplicate)
+        with self.assertRaises(ValueError):
+            harness.validate_unique_collections([package['collections'][0], duplicate])
+
+    def test_unresolved_owner_decisions_keep_measurements_visible(self):
+        package = synthetic_package()
+        package['decisions'] = {'oq01': None, 'oq03': {}}
+        report = schema_only(seal(package))
+        self.assertFalse(report['reference_pass'])
+        self.assertEqual(report['status'], 'owner decisions pending')
+        self.assertEqual(report['comparisons']['warm_short_p95']['target'], 1750000)
+        self.assertIn('memory', report)
+        self.assertIn('warm_short_p95', report['unresolved_dispositions'])
+
+    def test_assembler_rejects_duplicate_collection_file(self):
+        package = synthetic_package()
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            def write(name, obj):
+                path = root / name
+                path.write_text(json.dumps(obj)); path.chmod(0o600)
+                return str(path)
+            build = write('build.json', package['build'])
+            collection = write('collection.json', package['collections'][0])
+            plan = write('plan.json', {'build': build, 'collections': [collection, collection]})
+            with self.assertRaisesRegex(ValueError, 'duplicate collection'):
+                assemble.assemble(SimpleNamespace(plan=plan, directory=root, output='out.json'))
+
 
     def test_dictation_timeouts_cannot_be_relabelled_as_command(self):
         package=synthetic_package(); collection=package['collections'][0]

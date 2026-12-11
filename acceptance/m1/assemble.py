@@ -53,6 +53,7 @@ def assemble(args):
     if build['source_sha256'] != harness.source_identity():
         raise ValueError('source changed since build snapshot')
     collections = [read_private(path) for path in spec['collections']]
+    harness.validate_unique_collections(collections)
     golden_refs, benchmark_refs = [], []
     for index, collection in enumerate(collections):
         for request in collection['requests']:

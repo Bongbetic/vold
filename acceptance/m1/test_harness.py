@@ -82,6 +82,19 @@ class CorpusTests(unittest.TestCase):
         self.assertIn('dash dash', flag['spoken'])
         self.assertNotEqual(flag['pcm_sha256'], '77d8bf72081c94225f5f4d8aaa8c4d64fc6797943e5ef663e00c15f56994eba3')
 
+    def test_rule_safety_protects_signed_numbers_identifiers_and_scope(self):
+        for before, after in [('use 5 items', 'use -5 items'),
+                              ('read foo_bar now', 'read foo_baz now'),
+                              ('read foo-bar now', 'read foo-baz now'),
+                              ("don't delete files and send mail", "delete files and don't send mail")]:
+            self.assertTrue(harness.rule_safety(before, before))
+            self.assertFalse(harness.rule_safety(before, after))
+
+    def test_negation_allows_cleaner_filler_and_immediate_repetition(self):
+        self.assertTrue(harness.rule_safety('do not um remove the file', 'do not remove the file'))
+        self.assertTrue(harness.rule_safety('do not remove the the file', 'do not remove the file'))
+        self.assertFalse(harness.rule_safety("don't um delete files and send mail", "delete files and don't send mail"))
+
     def test_provisional_miss_is_not_accuracy_failure(self):
         self.assertEqual(harness.classify_provisional(2000, 1800), 'owner_decision_required')
         self.assertEqual(harness.classify_provisional(1200, 1800), 'owner_decision_required')

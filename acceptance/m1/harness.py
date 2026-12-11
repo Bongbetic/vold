@@ -671,17 +671,33 @@ def rule_safety(input_text, output):
         return False
     before, after = words(input_text), words(output)
     numerals = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split())
-    numbers = lambda items: [x for x in items if x.isdecimal() or x in numerals]
-    flags = lambda text: re.findall(r'(?<![\w-])--[A-Za-z0-9][A-Za-z0-9_-]*(?![\w-])', text)
-    if numbers(before) != numbers(after) or flags(input_text) != flags(output):
+    protected = re.compile(r"(?<![\w])(?:[+-]?\d+(?:[.,]\d+)*|--[\w-]+|[\w]*[-_][\w_-]+)(?![\w])")
+    def fields(text):
+        return protected.findall(text)
+    if fields(input_text) != fields(output):
         return False
-    if any(before.count(token) != after.count(token) for token in ('not', 'no', 'never', 'cannot', "don't", 'dont')) or before.count('like') != after.count('like'):
+    if [x for x in before if x in numerals] != [x for x in after if x in numerals]:
+        return False
+    if before.count('like') != after.count('like'):
         return False
     if sum(before[i:i+2] == ['you', 'know'] for i in range(len(before))) != sum(after[i:i+2] == ['you', 'know'] for i in range(len(after))):
         return False
-    for i, token in enumerate(before):
-        if token == 'not' and i + 2 < len(before) and not _contains_sequence(after, ' '.join(before[i:i+3])):
-            return False
+    # Rule cleaning may remove fillers and punctuation, but cannot move a
+    # negation to a different proposition. Preserve its entire lexical suffix.
+    negations = {'not', 'no', 'never', 'cannot', "don't", 'dont', 'neither', 'nor'}
+    def negated_suffixes(tokens):
+        fillers = {'um', 'uh', 'er', 'ah', 'mm', 'hmm'}
+        repeatable = set('the a an i to and of in it is that we you'.split())
+        projected = []
+        for token in tokens:
+            if token in fillers or (projected and token == projected[-1] and token in repeatable):
+                continue
+            projected.append(token)
+        tokens = projected
+        return [tokens[i:] for i, token in enumerate(tokens)
+                if token in negations or token.endswith("n't")]
+    if negated_suffixes(before) != negated_suffixes(after):
+        return False
     return True
 
 
@@ -1085,6 +1101,31 @@ def _unchanged_packet_counters(before, after):
                for name, value in before.items())
 
 
+def validate_unique_collections(items):
+    digests, observations, paced_observations = set(), set(), set()
+    for item in items:
+        _digest_checked(item)
+        digest = item['digest']
+        if digest in digests:
+            raise ValueError('duplicate collection digest')
+        digests.add(digest)
+        provenance = item['provenance']
+        for request in item['requests']:
+            identity = (provenance['boot_id'], item['started_ns'], item['finished_ns'], request['id'])
+            if identity in observations:
+                raise ValueError('duplicate underlying observation')
+            observations.add(identity)
+        if provenance.get('runner') == 'paced':
+            current = set()
+            for result in item['results']:
+                stamp = (result.get('pretrigger_monotonic_ns'), result.get('stop_monotonic_ns'), result.get('terminal_monotonic_ns'))
+                if type(stamp[0]) is int and type(stamp[2]) is int:
+                    current.add((provenance['boot_id'], *stamp))
+            if current & paced_observations:
+                raise ValueError('duplicate paced observation')
+            paced_observations.update(current)
+
+
 def _reference_collection(collection, baseline, build):
     _digest_checked(collection)
     provenance = collection.get('provenance')
@@ -1251,6 +1292,7 @@ def _verify_reference_evidence(evidence):
     collections = evidence['collections']
     if not isinstance(collections, list) or not collections:
         raise ValueError('missing collections')
+    validate_unique_collections(collections)
     indexed = [_reference_collection(item, baseline, build) for item in collections]
     expected_golden, expected_bench = set(), set()
     for index, collection in enumerate(collections):
@@ -1348,16 +1390,13 @@ def _verify_reference_evidence(evidence):
                 raise ValueError('inconsistent replay reference')
             dictation_runs[key] = row
     overall_completion = completion_report(dictation_runs, evidence.get('replay_pins'))
-    if not golden['accuracy_pass'] or not overall_completion['pass']:
-        return {'reference_pass': False, 'status': 'accuracy or completion failed', 'golden': golden, 'completion': overall_completion}
     try:
         timings = benchmark(bench_runs, evidence.get('replay_pins'))
         memory = _reference_memory(collections, used_collections, bench_runs, build)
     except (ValueError, KeyError, TypeError, IndexError):
         return {'reference_pass': False, 'status': 'missing benchmark observations', 'golden': golden, 'completion': overall_completion}
-    decisions = evidence['decisions']
-    if decisions.get('oq01') != '0.5B-cpu':
-        raise ValueError('OQ-01 unresolved for passing 0.5B')
+    decisions = evidence.get('decisions') or {}
+    dispositions = decisions.get('oq03') or {}
     figures = {'warm_short_p50': timings['warm']['short']['p50_us'], 'warm_short_p95': timings['warm']['short']['p95_us'],
                'warm_medium_p50': timings['warm']['medium']['p50_us'], 'warm_medium_p95': timings['warm']['medium']['p95_us'],
                'warm_long_p50': timings['warm']['long']['p50_us'], 'warm_long_p95': timings['warm']['long']['p95_us'],
@@ -1365,17 +1404,41 @@ def _verify_reference_evidence(evidence):
                'warm_command_p50': timings['warm']['command']['p50_us'], 'warm_command_p95': timings['warm']['command']['p95_us'],
                'cold_p50': timings['controlled_cold']['short']['p50_us'], 'cold_p95': timings['controlled_cold']['short']['p95_us'],
                'actual_idle_samples': timings['actual_idle']['short']['samples_us'], **memory}
-    pending = []
+    targets = {'warm_short_p50': 1050000, 'warm_short_p95': 1750000,
+               'warm_medium_p50': 2450000, 'warm_medium_p95': 3950000,
+               'warm_command_p50': 4450000, 'warm_command_p95': 8450000,
+               'cold_p50': 3950000, 'cold_p95': 3950000,
+               'device_vram_sampled_peak_bytes': 3200000000,
+               'active_tree_rss_sampled_peak_bytes': 2200000000,
+               'idle_tree_rss_bytes': 150000000}
+    comparisons = {name: {'value': figures[name], 'target': target,
+                          'within_target': figures[name] <= target,
+                          'unit': 'bytes' if name.endswith('_bytes') else 'us'}
+                   for name, target in targets.items()}
+    comparisons['actual_idle_samples'] = {'value': figures['actual_idle_samples'], 'target': 3950000,
+                                          'within_target': all(x <= 3950000 for x in figures['actual_idle_samples']), 'unit': 'us'}
+    long_runs = [r for r in bench_runs if r['band'] == 'long' and r['cohort'] == 'warm' and r.get('stop_to_stage2_done_us') is not None]
+    comparisons['warm_long_total'] = {'runs': len(long_runs), 'misses': sum(r['stop_to_stage2_done_us'] > r['total_chunks'] * 6000000 - 50000 for r in long_runs),
+                                      'target': 'N * 6000000 - 50000', 'unit': 'us'}
+    pending, unresolved = [], []
     for name, value in figures.items():
-        decision = decisions['oq03'][name]
-        if decision.get('disposition') not in ('accepted', 'optimize', 'optimization_completed') or decision.get('measurement_digest') != record_digest({'name': name, 'value': value}) or not isinstance(decision.get('owner'), str) or not decision['owner'].strip():
-            raise ValueError('missing or mismatched owner disposition')
+        decision = dispositions.get(name)
+        if not isinstance(decision, dict) or decision.get('disposition') not in ('accepted', 'optimize', 'optimization_completed') or decision.get('measurement_digest') != record_digest({'name': name, 'value': value}) or not isinstance(decision.get('owner'), str) or not decision['owner'].strip():
+            unresolved.append(name)
+            continue
         if decision['disposition'] == 'optimization_completed' and (not isinstance(decision.get('prior_measurement_digest'), str) or not HEX.fullmatch(decision['prior_measurement_digest']) or decision['prior_measurement_digest'] == decision['measurement_digest'] or not isinstance(decision.get('resolution'), str) or not decision['resolution'].strip()):
-            raise ValueError('optimized measurement lacks revision evidence')
+            unresolved.append(name)
+            continue
         if decision['disposition'] == 'optimize': pending.append(name)
-    return {'reference_pass': not pending, 'status': 'optimization pending' if pending else 'verified',
-            'golden': golden, 'completion': overall_completion, 'timings': timings, 'memory': memory, 'pending_optimization': pending,
-            'at34c_token_count': at34_count}
+    accuracy_ok = golden['accuracy_pass'] and overall_completion['pass']
+    oq01_resolved = decisions.get('oq01') == '0.5B-cpu'
+    status = ('accuracy or completion failed' if not accuracy_ok else
+              'owner decisions pending' if unresolved or not oq01_resolved else
+              'optimization pending' if pending else 'verified')
+    return {'reference_pass': accuracy_ok and oq01_resolved and not unresolved and not pending, 'status': status,
+            'golden': golden, 'completion': overall_completion, 'timings': timings, 'memory': memory,
+            'comparisons': comparisons, 'owner_dispositions': dispositions, 'oq01_resolved': oq01_resolved,
+            'unresolved_dispositions': unresolved, 'pending_optimization': pending, 'at34c_token_count': at34_count}
 
 
 def verify_evidence(evidence):
