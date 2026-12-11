@@ -23,12 +23,39 @@ class CorpusTests(unittest.TestCase):
             harness.selected_manifest('../cuda')
 
     def test_embedded_manifest_mismatch_cannot_be_bound(self):
+        with self.assertRaises(ValueError):
+            harness.check_embedded_manifest('/usr/bin/true', 'cpu')
+
+    def test_manifest_reader_bounds_output_and_reaps_on_timeout(self):
+        import subprocess
         from unittest import mock
-        with mock.patch('harness.subprocess.run') as run:
-            run.return_value.returncode = 0
-            run.return_value.stdout = b'wrong manifest'
-            with self.assertRaises(ValueError):
-                harness.check_embedded_manifest('/usr/bin/true', 'cpu')
+        original = subprocess.Popen
+        with tempfile.TemporaryDirectory() as temp:
+            script = pathlib.Path(temp) / 'fake-cli'
+            for program, ok in [
+                ("os.write(1, b'known')", True),
+                ("os.write(1, b'kn'); os.write(1, b'own')", True),
+                ("os.write(1, b'known'); os._exit(2)", False),
+                ("os.write(1, b'x' * 1000000); time.sleep(30)", False),
+                ("os.write(1, b'known'); time.sleep(30)", False),
+                ("os.close(1); time.sleep(30)", False),
+            ]:
+                script.write_text('#!/usr/bin/python3\nimport os, time\n' + program + '\n')
+                script.chmod(0o700)
+                children = []
+                def spawn(*args, **kwargs):
+                    child = original(*args, **kwargs); children.append(child); return child
+                with self.subTest(program=program), \
+                     mock.patch('harness.selected_manifest', return_value=b'known'), \
+                     mock.patch('harness.MANIFEST_TIMEOUT', 0.3, create=True), \
+                     mock.patch('harness.subprocess.Popen', side_effect=spawn):
+                    if ok:
+                        self.assertEqual(harness.check_embedded_manifest(script, 'cpu'), b'known')
+                    else:
+                        with self.assertRaises(ValueError): harness.check_embedded_manifest(script, 'cpu')
+                self.assertEqual(len(children), 1)
+                self.assertIsNotNone(children[0].returncode)
+                with self.assertRaises(ChildProcessError): os.waitpid(children[0].pid, os.WNOHANG)
 
     def test_cuda_offline_collection_binds_exact_profile_and_cli(self):
         import hashlib
@@ -41,10 +68,9 @@ class CorpusTests(unittest.TestCase):
             calls = []
             def run(args, **kwargs):
                 calls.append(args)
-                if args[1:3] == ['models', 'manifest']:
-                    return SimpleNamespace(returncode=0, stdout=document)
                 return SimpleNamespace(returncode=0, stdout=b'')
             with mock.patch('harness.subprocess.run', side_effect=run), \
+                 mock.patch('harness.check_embedded_manifest', return_value=document), \
                  mock.patch('harness.validate_namespace_baseline'), \
                  mock.patch('harness.namespace_observation', return_value={}), \
                  mock.patch('harness._packet_snapshot', return_value={}), \
@@ -52,8 +78,8 @@ class CorpusTests(unittest.TestCase):
                 record = harness.collect_offline_models('/usr/bin/true', home, source, {'digest':'baseline'}, 'cuda')
             self.assertEqual(record['pins_sha256'], hashlib.sha256(document).hexdigest())
             self.assertEqual(record['model_profile'], 'cuda')
-            self.assertEqual(calls[1][1:], ['models', 'install', '--cuda-qwen-1.5b', '--from-dir', str(source)])
-            self.assertEqual(calls[2][1:], ['models', 'verify'])
+            self.assertEqual(calls[0][1:], ['models', 'install', '--cuda-qwen-1.5b', '--from-dir', str(source)])
+            self.assertEqual(calls[1][1:], ['models', 'verify'])
 
     @classmethod
     def setUpClass(cls):

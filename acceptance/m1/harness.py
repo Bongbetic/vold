@@ -9,6 +9,7 @@ import math
 import os
 import pathlib
 import re
+import selectors
 import subprocess
 import stat
 import signal
@@ -27,6 +28,7 @@ TOKEN = re.compile(r"--[\w-]+|[\w]+(?:[-_\'’][\w]+)*", re.UNICODE)
 AT34_TRANSCRIPT = ' '.join(['word'] * 450)
 AT34_FIXTURE_SHA256 = '7a9d524556ddf66fb0a5f4ce03f6198c2a852cb95188b3c37f9c0fc4a8cc0acd'
 AT34_TOKEN_PROOF_SHA256 = '9a3e6a62c3ea971d9cc6346dc5159ecc242bc50ec3966479f8e0abec40bfb216'
+MANIFEST_TIMEOUT = 5
 
 CPU_LLAMA_NAMES = frozenset(('qwen-cleanup', 'llama-server', 'libggml-base.so.0', 'libggml-cpu.so.0',
     'libggml.so.0', 'libllama-common.so.0', 'libllama-server-impl.so', 'libllama.so.0', 'libmtmd.so.0'))
@@ -80,11 +82,44 @@ def selected_manifest(profile):
 def check_embedded_manifest(voldctl, profile):
     expected = selected_manifest(profile)
     args = ['models', 'manifest'] + (['--cuda-qwen-1.5b'] if profile == 'cuda' else [])
-    result = subprocess.run([str(voldctl), *args], env={}, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-    if result.returncode != 0 or result.stdout != expected:
-        raise ValueError('embedded manifest mismatch')
-    return expected
+    deadline = time.monotonic() + MANIFEST_TIMEOUT
+    process = subprocess.Popen([str(voldctl), *args], env={}, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True, bufsize=0)
+    reaped = False
+    try:
+        output = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise ValueError('embedded manifest deadline')
+                chunk = os.read(process.stdout.fileno(), len(expected) + 1 - len(output))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > len(expected):
+                    raise ValueError('embedded manifest too large')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('embedded manifest deadline')
+        try:
+            result = process.wait(timeout=remaining)
+            reaped = True
+        except subprocess.TimeoutExpired as error:
+            raise ValueError('embedded manifest deadline') from error
+        if result != 0 or output != expected:
+            raise ValueError('embedded manifest mismatch')
+        return expected
+    finally:
+        process.stdout.close()
+        if not reaped:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
 
 
 def at34_token_count(transcript, artifacts, proof):
