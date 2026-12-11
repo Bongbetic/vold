@@ -22,7 +22,12 @@ struct FlagContext {
 impl FlagContext {
     fn has_flag(&mut self, text: &str) -> bool {
         let mut outside = String::new();
-        for c in text.chars() {
+        for (index, c) in text.char_indices() {
+            let previous = text[..index].chars().next_back();
+            let next = text[index + c.len_utf8()..].chars().next();
+            let apostrophe = matches!(c, '\'' | '’')
+                && previous.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric);
             match (self.quote, c) {
                 (None, '"') => {
                     self.quote = Some('"');
@@ -32,7 +37,15 @@ impl FlagContext {
                     self.quote = Some('”');
                     outside.push('\n');
                 }
-                (Some(end), c) if c == end => {
+                (None, '‘') => {
+                    self.quote = Some('’');
+                    outside.push('\n');
+                }
+                (None, '\'' | '`') if !previous.is_some_and(char::is_alphanumeric) => {
+                    self.quote = Some(c);
+                    outside.push('\n');
+                }
+                (Some(end), c) if c == end && !apostrophe => {
                     self.quote = None;
                     outside.push('\n');
                 }
@@ -591,6 +604,11 @@ mod deadline_tests {
                 "run tool with “a pause” dash dash quiet",
                 "run the mixer with dash dash of salt",
                 "run tool\nwith dash dash quiet",
+                "She said ‘set flag double dash verbose’ aloud",
+                "She said 'set flag double dash verbose' aloud",
+                "She said `set flag double dash verbose` aloud",
+                "She said 'don't set flag double dash verbose' aloud",
+                "She said ‘don’t set flag double dash verbose’ aloud",
             ] {
                 assert_eq!(
                     pipeline.prompt_for(ordinary, &mut FlagContext::default()),
@@ -608,6 +626,9 @@ mod deadline_tests {
                 "run command with dash dash dry dash run",
                 "invoke cli with dash dash cache dash control",
                 "set flag double dash verbose",
+                "don't forget flag double dash verbose",
+                "don’t forget flag double dash verbose",
+                "say 'hello' then set flag double dash verbose",
             ] {
                 let flag = pipeline.prompt_for(text, &mut FlagContext::default());
                 assert!(flag.starts_with(base));
