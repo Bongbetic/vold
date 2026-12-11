@@ -756,12 +756,14 @@ _RULE_PROTECTED = set(('no not never none zero one two three four five six seven
     'nothing nobody nowhere cannot without').split())
 _RULE_FILLERS = set('um uh er ah mm hmm'.split())
 _RULE_REPEATS = set('the a an i to and of in it is that we you'.split())
+# Unicode White_Space, matching Rust's char::is_whitespace (not Python's extra C0 controls).
+_RULE_WHITESPACE = re.compile(r'[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+')
 _RULE_ASCII = str.maketrans({**dict.fromkeys('‘’‚‛', "'"), **dict.fromkeys('“”„‟', '"'),
                             **dict.fromkeys('–—−', '-'), '…': '...'})
 
 
 def _rule_normalize(text):
-    text = unicodedata.normalize('NFKC', text).lower()
+    text = ''.join(char.lower() for char in unicodedata.normalize('NFKC', text))
     start, end = 0, len(text)
     while start < end and not text[start].isalnum(): start += 1
     while end > start and not text[end - 1].isalnum(): end -= 1
@@ -770,7 +772,7 @@ def _rule_normalize(text):
 
 def _rule_protected(word):
     normalized = _rule_normalize(word)
-    return (any(char in '-_' or char.isnumeric() for char in word) or
+    return (any(char in '-_' or unicodedata.category(char).startswith('N') for char in word) or
             normalized.endswith(("n't", "n’t")) or normalized in _RULE_PROTECTED)
 
 
@@ -784,7 +786,7 @@ def rule_expected(input_text, profile):
     """Derive empty-dictionary output solely from the actual input and profile."""
     if not isinstance(input_text, str) or profile not in ('default', 'code', 'prompt', 'document'):
         raise ValueError('invalid rule-cleaner input or profile')
-    pending = input_text.split()
+    pending = [word for word in _RULE_WHITESPACE.split(input_text) if word]
     cleaned = []
     previous = ''
     previous_protected = False
