@@ -15,6 +15,47 @@ pub enum LlmAvailability {
     Unavailable,
     Ready,
 }
+#[derive(Default)]
+struct FlagContext {
+    quote: Option<char>,
+}
+impl FlagContext {
+    fn has_flag(&mut self, text: &str) -> bool {
+        let mut outside = String::new();
+        for c in text.chars() {
+            match (self.quote, c) {
+                (None, '"') => {
+                    self.quote = Some('"');
+                    outside.push('\n');
+                }
+                (None, '“') => {
+                    self.quote = Some('”');
+                    outside.push('\n');
+                }
+                (Some(end), c) if c == end => {
+                    self.quote = None;
+                    outside.push('\n');
+                }
+                (Some(_), _) => (),
+                (None, '.' | '!' | '?' | '\n' | '\r') => outside.push('\n'),
+                (None, c) if c.is_alphanumeric() => outside.extend(c.to_lowercase()),
+                (None, _) => outside.push(' '),
+            }
+        }
+        outside.lines().any(|line| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            words.windows(4).enumerate().any(|(i, w)| {
+                let frame = w[0] == "flag"
+                    || (w[0] == "with"
+                        && i >= 2
+                        && words[..i - 1]
+                            .iter()
+                            .any(|w| matches!(*w, "run" | "invoke" | "execute" | "launch")));
+                frame && matches!(w[1], "dash" | "double") && w[2] == "dash"
+            })
+        })
+    }
+}
 pub struct CleanupPipeline {
     profile: Profile,
     entries: Vec<Entry>,
@@ -66,37 +107,9 @@ impl CleanupPipeline {
             _ => "Clean speech disfluencies while preserving meaning. Capitalize sentences and add final punctuation. Preserve all snippet sentinels exactly.",
         }
     }
-    fn prompt_for(&self, transcript: &str) -> String {
-        let mut outside = String::new();
-        let mut quote = None;
-        for c in transcript.chars() {
-            match (quote, c) {
-                (None, '"') => {
-                    quote = Some('"');
-                    outside.push(' ');
-                }
-                (None, '“') => {
-                    quote = Some('”');
-                    outside.push(' ');
-                }
-                (Some(end), c) if c == end => {
-                    quote = None;
-                    outside.push(' ');
-                }
-                (Some(_), _) => outside.push(' '),
-                (None, c) => outside.extend(c.to_lowercase()),
-            }
-        }
+    fn prompt_for(&self, transcript: &str, context: &mut FlagContext) -> String {
         let mut prompt = self.prompt().to_owned();
-        let words: Vec<_> = outside
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-            .collect();
-        if words.windows(4).any(|w| {
-            matches!(w[0], "with" | "flag")
-                && ((w[1] == "dash" && w[2] == "dash") || (w[1] == "double" && w[2] == "dash"))
-                && !w[3].is_empty()
-        }) {
+        if context.has_flag(transcript) {
             prompt.push_str(" In a CLI flag, spoken “dash dash” or “double dash” denotes “--”, and spoken “dash” between flag-name components denotes “-”. Keep the dictated name; do not invent components. Example: “run tool with dash dash dry dash run” → “run tool with --dry-run”. Ordinary dash punctuation is not a CLI flag.");
         }
         prompt
@@ -218,6 +231,7 @@ impl CleanupPipeline {
         )
         .0;
         let mut chunks = Vec::with_capacity(total);
+        let mut flag_context = FlagContext::default();
         let mut unavailable = unavailable_during_planning;
         for (i, (begin, end)) in spans.into_iter().enumerate() {
             if self.cancellation.is_cancelled() {
@@ -231,6 +245,7 @@ impl CleanupPipeline {
             // This is the existing per-chunk deadline anchor; global planning
             // and slice construction precede it.
             let chunk_started = Instant::now();
+            let prompt = self.prompt_for(part.raw(), &mut flag_context);
             let limit = chunk_started
                 .checked_add(Duration::from_secs(6))
                 .unwrap_or(total_deadline)
@@ -247,7 +262,7 @@ impl CleanupPipeline {
                     .collect::<Vec<_>>();
                 BudgetPlanner::new(transport)
                     .plan_matching(
-                        &self.prompt_for(part.raw()),
+                        &prompt,
                         part.input(),
                         part.raw(),
                         &candidates,
@@ -371,7 +386,7 @@ impl CleanupPipeline {
         let band = dictation_budget(self.duration);
         let initial_deadline = bounded_deadline(start, band, deadline);
         let plan = planner.plan_matching(
-            &self.prompt_for(transcript),
+            &self.prompt_for(transcript, &mut FlagContext::default()),
             prepared.input(),
             transcript,
             &candidates,
@@ -569,8 +584,16 @@ mod deadline_tests {
                 "say \"run with dash dash quiet\" aloud",
                 "she said “with dash dash quiet” aloud",
                 "a dash dash of salt",
+                "Season with dash dash of salt",
+                "She ended with “a pause” dash dash then continued",
+                "run tool. with dash dash quiet",
+                "run tool with “a pause” dash dash quiet",
             ] {
-                assert_eq!(pipeline.prompt_for(ordinary), base, "{ordinary}");
+                assert_eq!(
+                    pipeline.prompt_for(ordinary, &mut FlagContext::default()),
+                    base,
+                    "{ordinary}"
+                );
             }
             let style = if profile == Profile::Code {
                 "Keep original casing and final punctuation."
@@ -583,7 +606,7 @@ mod deadline_tests {
                 "invoke server with dash dash cache dash control",
                 "set flag double dash verbose",
             ] {
-                let flag = pipeline.prompt_for(text);
+                let flag = pipeline.prompt_for(text, &mut FlagContext::default());
                 assert!(flag.starts_with(base));
                 assert!(flag.contains("In a CLI flag"), "{text}");
             }

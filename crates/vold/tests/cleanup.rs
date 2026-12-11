@@ -859,6 +859,81 @@ fn pipeline_discards_length_completion_at_43a() {
 }
 
 #[test]
+fn chunked_prompt_keeps_quote_state_across_raw_parts() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use vold::cleanup::{CleanupPipeline, LlmAvailability};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let captured = prompts.clone();
+    let server = std::thread::spawn(move || {
+        while !done.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(value) => value,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let (path, body) = read_http_request(&mut stream);
+            if path.starts_with("POST /tokenize ") {
+                let count = if body["add_special"] == true {
+                    3
+                } else {
+                    body["content"].as_str().unwrap().split_whitespace().count()
+                };
+                respond(
+                    &mut stream,
+                    &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
+                );
+            } else if path.starts_with("POST /apply-template ") {
+                respond(&mut stream, r#"{"prompt":"rendered"}"#);
+            } else if path.starts_with("POST /v1/chat/completions ") {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(body["messages"][0]["content"].as_str().unwrap().to_owned());
+                let content = body["messages"][1]["content"].as_str().unwrap();
+                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string());
+            }
+        }
+    });
+    let transcript = format!(
+        "\"{}. run tool with dash dash quiet.\"",
+        vec!["word"; 299].join(" ")
+    );
+    let mut pipeline = CleanupPipeline::new(
+        Profile::Code,
+        vec![],
+        &fixture.path,
+        LlmAvailability::Ready,
+        Duration::from_secs(60),
+    );
+    let result = pipeline
+        .clean_dictation(
+            1,
+            &transcript,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert_eq!(result.total_chunks(), 2);
+    let prompts = prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts
+        .iter()
+        .all(|prompt| !prompt.contains("In a CLI flag")));
+}
+
+#[test]
 fn pipeline_chunks_301_exact_tokens_and_reports_progress() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
