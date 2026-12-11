@@ -6,7 +6,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
 - Active tickets: #9–#21 open. #2–#8 closed after checks and independent review.
-- Current milestone / goal: #9 reference benchmark and model decisions. The #8 acceptance harness is on `bong/spec-1`. The reference run needs an owner decision on the host's observed Ryzen 5 7535HS versus the SRS's Ryzen 7 7535HS, plus authorization for isolated-network execution. M1 exit requires explicit owner approval before M2.
+- Current milestone / goal: #9 reference benchmark and model decisions. The #8 acceptance harness is on `bong/spec-1`. The reference run awaits an owner-provisioned network namespace and measured hardware evidence. M1 exit requires explicit owner approval before M2.
 
 ## Architecture Snapshot
 
@@ -17,6 +17,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. The owner restored the previous disabled NVIDIA accounting setting after the standalone worker measurement.
 
 ## Decision Log (ADRs)
+
+- 2026-12-11: The owner designated this Void laptop (AMD Ryzen 5 7535HS and RTX 2050) as the M1 reference and approved a temporary network-only namespace for AT-22a. Run the benchmark as the normal UID in its original user namespace. All acceptance thresholds apply.
 
 - 2026-12-10: CUDA is the primary GPU backend. Vulkan may be an alternative build backend; SRS runtime failure behavior is preserved.
 - 2026-12-10: Use Herdr with Codex roles and an enabled advisor for architecture consultation and failure escalation.

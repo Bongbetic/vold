@@ -14,7 +14,7 @@ def synthetic_package():
     pins = {x['name']:x['sha256'] for x in tomllib.loads(mp.read_text())['artifacts']}; h = harness.file_digest('/usr/bin/true')
     roles=('stream','paced','asr','voldctl','at49','gpu_monitor','stage_driver')
     revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    hardware={'cpu_model':'AMD Ryzen 7 7535HS with Radeon Graphics','boot_id':'1'*36}
+    hardware={'cpu_model':'AMD Ryzen 5 7535HS with Radeon Graphics','boot_id':'1'*36}
     build = {'source_sha256':harness.source_identity(),'corpus_sha256':harness.file_digest(cp),'manifest_sha256':harness.file_digest(mp),'artifacts':pins,'revision':revision,'source_build_attestation':'synthetic schema test','gpu_uuid':'GPU-aaaa','hardware':hardware,'executables':{x:h for x in roles},'executable_paths':{x:'/usr/bin/true' for x in roles}}
     base=seal({'schema':1,'uid':123,'userns_inode':10,'netns_inode':20}); ns={'uid':123,'userns_inode':10,'netns_inode':30,'namespace_baseline_digest':base['digest']}
     packets={'lo':{'rx_packets':0,'tx_packets':0}}; sock={'socket':True,'mode':0o600,'uid':123,'dev':1,'ino':5}
@@ -95,6 +95,16 @@ def schema_only(package):
         return {'reference_pass':False,'status':'invalid or incomplete reference evidence'}
 
 class EvidenceSchemaTests(unittest.TestCase):
+    def test_reference_cpu_matches_owner_approved_model(self):
+        package = synthetic_package()
+        self.assertTrue(schema_only(package)['reference_pass'])
+        for cpu_model in ('AMD Ryzen 7 7535HS with Radeon Graphics', 'AMD Ryzen 5 7535HSX'):
+            with self.subTest(cpu_model=cpu_model):
+                invalid = copy.deepcopy(package)
+                invalid['build']['hardware']['cpu_model'] = cpu_model
+                with self.assertRaisesRegex(ValueError, 'reference CPU identity missing'):
+                    harness._verify_reference_evidence(seal(invalid))
+
     def test_known_wrong_revision_is_rejected(self):
         package = synthetic_package()
         package['build']['revision'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^'], cwd=ROOT, text=True).strip()

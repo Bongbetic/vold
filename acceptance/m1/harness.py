@@ -1521,7 +1521,8 @@ def _verify_reference_evidence(evidence):
     corpus = json.loads(corpus_path.read_text())
     validate_corpus(corpus)
     build = evidence['build']
-    if 'AMD Ryzen 7 7535HS' not in build['hardware']['cpu_model'] or not re.fullmatch(r'[0-9a-f-]{36}', build['hardware']['boot_id']):
+    if (not re.fullmatch(r'AMD Ryzen 5 7535HS(?: with Radeon Graphics)?', build['hardware']['cpu_model']) or
+        not re.fullmatch(r'[0-9a-f-]{36}', build['hardware']['boot_id'])):
         raise ValueError('reference CPU identity missing')
     manifest_path = root / 'models/reference-models.toml'
     artifacts = tomllib.loads(manifest_path.read_text())['artifacts']

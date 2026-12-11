@@ -10,7 +10,7 @@
 
 **Reference Hardware Profile:**
 
-* **CPU:** AMD Ryzen 7 7535HS (Zen 3+, 6 Cores / 12 Threads, AVX2)
+* **CPU:** AMD Ryzen 5 7535HS (Zen 3+, 6 Cores / 12 Threads, AVX2)
 
 * **iGPU:** AMD Radeon 660M (Niri Wayland Compositor & DMS UI Rendering)
 
@@ -216,7 +216,7 @@ The remaining questions need measurements, not decisions. Each has an owner-appr
 
 1. **Daemon Language:** **Rust** (`vold` + `voldctl`) using `niri-ipc`, `evdev`, Wayland data-control, and PipeWire bindings (`< 30 MB` idle RSS).
 
-2. **Compute Split:** **Stage 1 ASR (`Parakeet TDT 0.6B`, ONNX/CUDA)** pinned on **RTX 2050**; **Stage 2 Cleanup (`Qwen2.5-0.5B-Instruct Q4_K_M`, `llama-server`)** on **Ryzen 7 7535HS CPU (AVX2)** by default (`n_gpu_layers = 0`).
+2. **Compute Split:** **Stage 1 ASR (`Parakeet TDT 0.6B`, ONNX/CUDA)** pinned on **RTX 2050**; **Stage 2 Cleanup (`Qwen2.5-0.5B-Instruct Q4_K_M`, `llama-server`)** on **Ryzen 5 7535HS CPU (AVX2)** by default (`n_gpu_layers = 0`).
 
    * **Model escalation (per `OQ-01`):** If the Milestone 1 accuracy run requires `Qwen2.5-1.5B-Instruct`, Stage 2 moves to the RTX 2050 with all layers offloaded. The CPU default applies only to the 0.5B model.
 
@@ -292,7 +292,7 @@ The remaining questions need measurements, not decisions. Each has an owner-appr
 | ----- | ----- | ----- | ----- | 
 | **VAD** | **Silero VAD v5** | ONNX Runtime (CPU, in-process) | CPU (`< 50 MB` RAM) | 
 | **Stage 1: ASR** | **NVIDIA Parakeet TDT 0.6B** *(v1 English)* | ONNX Runtime (CUDA EP) over `asr.sock` (NDJSON) | **RTX 2050 (CUDA)** | 
-| **Stage 2: Cleanup / Command** | **Qwen2.5-0.5B-Instruct (`Q4_K_M` GGUF)** | `llama-server` over `llm.sock` (**HTTP-over-UDS**) | **Ryzen 7 7535HS CPU (AVX2)** (`n_ctx = 1024`) | 
+| **Stage 2: Cleanup / Command** | **Qwen2.5-0.5B-Instruct (`Q4_K_M` GGUF)** | `llama-server` over `llm.sock` (**HTTP-over-UDS**) | **Ryzen 5 7535HS CPU (AVX2)** (`n_ctx = 1024`) |
 
 * **Offline Provisioning:** Milestone 1 delivers `~/.config/vold/models.toml` (pinned revisions, filenames, runtime versions, `sha256` digests), `voldctl models install --from-dir <path>`, and `voldctl models verify`. Zero outbound network calls at runtime.
 
@@ -939,7 +939,7 @@ Each milestone's exit criteria use only tests whose subject is delivered in that
 
 1. **Milestone 1 — Core CUDA Pipeline, Rule-Cleaner, Manifest & Reference Benchmark:**
 
-   * *Deliverables:* PipeWire + Silero VAD + `vold-asr` (Parakeet TDT 0.6B ONNX/CUDA) + managed `llama-server` (`llm.sock`), Rule-Cleaner, `models.toml` + offline installer, and a measured benchmark report on the Ryzen 7 7535HS + RTX 2050 closing `OQ-01` to `OQ-03`.
+   * *Deliverables:* PipeWire + Silero VAD + `vold-asr` (Parakeet TDT 0.6B ONNX/CUDA) + managed `llama-server` (`llm.sock`), Rule-Cleaner, `models.toml` + offline installer, and a measured benchmark report on the Ryzen 5 7535HS + RTX 2050 closing `OQ-01` to `OQ-03`.
 
    * *Exit Criteria:* `AT-07a`, `AT-22a`, `AT-33`, `AT-34c`, `AT-43a`, `AT-49` *(verified via the stage-pipeline test harness; `events.sock` wire verification deferred to Milestone 2)* pass; `OQ-01` resolved by its rule; the benchmark report (latency, VRAM, RSS) delivered to the owner and each provisional figure either accepted or assigned for optimisation (`OQ-03`).
 
