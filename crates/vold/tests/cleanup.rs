@@ -475,6 +475,7 @@ fn uds_tokenizer_and_chat_exchange_json_and_finish_reason() {
         assert_eq!(body["messages"][0]["content"], "synthetic system");
         assert_eq!(body["messages"][1]["content"], "synthetic input");
         assert_eq!(body["max_tokens"], 120);
+        assert_eq!(body["temperature"], serde_json::json!(0.05));
         assert_eq!(body["stream"], false);
         respond(
             &mut stream,

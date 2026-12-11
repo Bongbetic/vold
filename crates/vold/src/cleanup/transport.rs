@@ -158,7 +158,7 @@ impl LlmTransport {
         if system.len().saturating_add(input.len()) > MAX_BODY {
             return Err(TransportError::TooLarge);
         }
-        let value = self.request("/v1/chat/completions", Some(json!({"messages": [{"role":"system", "content":system}, {"role":"user", "content":input}], "max_tokens": max_tokens, "stream":false})), deadline)?;
+        let value = self.request("/v1/chat/completions", Some(json!({"messages": [{"role":"system", "content":system}, {"role":"user", "content":input}], "max_tokens": max_tokens, "temperature": 0.05, "stream":false})), deadline)?;
         let choices = value
             .get("choices")
             .and_then(Value::as_array)
