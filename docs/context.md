@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #8–#21 open. #2–#7 closed after checks and independent review.
-- Current milestone / goal: M1 golden and benchmark harness in #8. The native pipeline, verified model store and CUDA ASR landed on `bong/spec-1`. The reference stream delivered two public clips through a shared ASR and cleanup worker without fallback. The controlled AT-49 probe timed out in 3.953 seconds and delivered the next dictation through the real CUDA worker. Full M1 reference acceptance remains open.
+- Active tickets: #9–#21 open. #2–#8 closed after checks and independent review.
+- Current milestone / goal: #9 reference benchmark and model decisions. The #8 acceptance harness is on `bong/spec-1`. The reference run needs an owner decision on the host's observed Ryzen 5 7535HS versus the SRS's Ryzen 7 7535HS, plus authorization for isolated-network execution. M1 exit requires explicit owner approval before M2.
 
 ## Architecture Snapshot
 
@@ -35,5 +35,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - First-install durability includes new ancestor directory links. [Sync first-install directory entries](learnings/sync-first-install-directory-entries.md)
 - ONNX Runtime must initialize its CUDA provider before the worker verifies its mapping. [Initialize the CUDA provider through ONNX Runtime](learnings/initialize-cuda-provider-through-ort.md)
 - A duplicate descriptor can keep a test listener live after the original closes. [Shut down test listeners before asserting socket reclaim](learnings/shut-down-test-listener-before-reclaim.md)
+
+- Check deterministic output against an independent exact oracle. [Verify deterministic output byte for byte](learnings/verify-deterministic-output-byte-for-byte.md)
 
 <!-- One line per active gotcha, linking its lesson file: - <gotcha>: docs/learnings/<slug>.md. The detail (root cause, evidence, fix, prevention) lives in docs/learnings/, not here; link only the lessons that matter now. -->
