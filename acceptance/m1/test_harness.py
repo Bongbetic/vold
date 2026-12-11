@@ -87,20 +87,20 @@ class CorpusTests(unittest.TestCase):
                               ('read foo_bar now', 'read foo_baz now'),
                               ('read foo-bar now', 'read foo-baz now'),
                               ("don't delete files and send mail", "delete files and don't send mail")]:
-            self.assertTrue(harness.rule_safety(before, before))
-            self.assertFalse(harness.rule_safety(before, after))
+            self.assertTrue(harness.rule_safety(before, before, 'code'))
+            self.assertFalse(harness.rule_safety(before, after, 'code'))
 
     def test_rule_safety_protects_larger_number_words(self):
         for before, after in [('port8080', 'port9090'),
                               ('send thirty items', 'send forty items'),
                               ('one hundred files', 'one thousand files'),
                               ('one million files', 'one billion files')]:
-            self.assertTrue(harness.rule_safety(before, before))
-            self.assertFalse(harness.rule_safety(before, after))
+            self.assertTrue(harness.rule_safety(before, before, 'code'))
+            self.assertFalse(harness.rule_safety(before, after, 'code'))
 
     def test_negation_allows_cleaner_filler_and_immediate_repetition(self):
-        self.assertTrue(harness.rule_safety('do not um remove the file', 'do not remove the file'))
-        self.assertTrue(harness.rule_safety('do not remove the the file', 'do not remove the file'))
+        self.assertTrue(harness.rule_safety('do not um remove the file', 'do not remove the file', 'code'))
+        self.assertTrue(harness.rule_safety('do not remove the the file', 'do not remove the file', 'code'))
         self.assertFalse(harness.rule_safety("don't um delete files and send mail", "delete files and don't send mail"))
 
     def test_provisional_miss_is_not_accuracy_failure(self):
@@ -195,13 +195,13 @@ class CorpusTests(unittest.TestCase):
 
     def test_rule_safety_compares_actual_input_and_detects_corruption(self):
         original = 'do not remove two files with --force like you know'
-        self.assertTrue(harness.rule_safety(original, original))
+        self.assertTrue(harness.rule_safety(original, original, 'code'))
         for bad in ('do remove two files with --force like you know',
                     'do not remove three files with --force like you know',
                     'do not remove two files with --Force like you know',
                     'do not remove two files with --force you know',
                     'do not remove two files with --force like'):
-            self.assertFalse(harness.rule_safety(original, bad))
+            self.assertFalse(harness.rule_safety(original, bad, 'code'))
 
     def test_at33_public_stage_full_suite(self):
         runs = [{'case_id': case['id'], 'raw_asr': case['oracle']} for case in self.corpus['clips']]
@@ -217,10 +217,48 @@ class CorpusTests(unittest.TestCase):
         self.assertTrue(harness.verify_rule_runs(self.corpus, rows))
         for source, output in [('do not read the server', 'Pretend to not read the server'),
                                ('five point six', 'five and six'),
-                               ('HTTPServer', 'HTTPClient'), ('1port', '1 port')]:
+                               ('HTTPServer', 'HTTPClient'), ('1port', '1 port'),
+                               ('use 1/2', 'use 1:2'), ('keep flag-', 'keep flag')]:
             altered = copy.deepcopy(rows)
-            altered[0].update(input=source, first=output, second=output)
+            altered[0].update(input=source, first=output + ' ', second=output + ' ')
             self.assertFalse(harness.verify_rule_runs(self.corpus, altered), source)
+
+    def test_at33_exact_oracle_counterexamples(self):
+        for source, expected in [('use 1/2', 'use 1/2 '), ('keep flag-', 'keep flag- '),
+                                 ('um/uh', 'um/uh '), ('left new um line right', 'left\nright ')]:
+            profile = 'document' if source.startswith('left') else 'default'
+            self.assertTrue(harness.rule_safety(source, expected, profile), source)
+        for source, corrupted in [('use 1/2', 'use 1:2 '), ('keep flag-', 'keep flag ')]:
+            self.assertFalse(harness.rule_safety(source, corrupted), source)
+
+    def test_at33_literal_oracle_and_real_pipeline_cases(self):
+        cases = [
+            ('default', 'use 1/2', 'use 1/2 '),
+            ('default', 'keep flag-', 'keep flag- '),
+            ('default', 'um/uh', 'um/uh '),
+            ('document', 'left new um line right', 'left\nright '),
+            ('default', 'hello, um, world', 'hello, world '),
+            ('default', 'hello, um world', 'hello world '),
+            ('default', 'hello um , world', 'hello world '),
+            ('default', 'the, the! cat', 'the,! cat '),
+            ('code', '“hello” — world…', '\"hello\" - world...'),
+            ('code', '“foo-bar” “1/2”', '“foo-bar” “1/2”'),
+            ('prompt', 'um like you know', 'like you know'),
+            ('document', 'a new paragraph b new line c', 'a\n\nb\nc '),
+            ('document', 'xnew line new line_y', 'xnew line new line_y '),
+        ]
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            root = pathlib.Path(temp)
+            requests = [{'id': i + 1, 'mode': 'stage_disabled', 'profile': profile,
+                         'runtime': str(root), 'socket': str(root / 'absent.sock'),
+                         'duration_ms': 1000, 'text': source}
+                        for i, (profile, source, _) in enumerate(cases)]
+            results = harness.run_driver(requests)
+        for (profile, source, expected), result in zip(cases, results):
+            with self.subTest(profile=profile, source=source):
+                self.assertEqual(harness.rule_expected(source, profile), expected)
+                self.assertEqual(result['text'], expected)
+                self.assertTrue(harness.rule_safety(source, result['text'], profile))
 
     def test_at33_real_profile_formatting_and_identifier_boundaries(self):
         cases = [('default', 'um do not read HTTPServer 1port and and five point six'),

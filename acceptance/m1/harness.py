@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import unicodedata
 import xml.etree.ElementTree as ET
 
 CATEGORIES = ('negation', 'number', 'identifier', 'literal_like', 'self_correction')
@@ -744,45 +745,120 @@ def collect_idle_memory(binary, home, runtime, asr, llama, pcm, profile, private
     return observation
 
 
+# These words are protected by the deterministic cleaner alongside numbers,
+# contractions, and any whitespace token containing a hyphen or underscore.
+_RULE_PROTECTED = set(('no not never none zero one two three four five six seven eight nine ten '
+    'eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty '
+    'fifty sixty seventy eighty ninety hundred thousand million billion trillion first second third '
+    'fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth '
+    'sixteenth seventeenth eighteenth nineteenth twentieth thirtieth fortieth fiftieth sixtieth '
+    'seventieth eightieth ninetieth hundredth thousandth millionth billionth trillionth neither nor '
+    'nothing nobody nowhere cannot without').split())
+_RULE_FILLERS = set('um uh er ah mm hmm'.split())
+_RULE_REPEATS = set('the a an i to and of in it is that we you'.split())
+_RULE_ASCII = str.maketrans({**dict.fromkeys('‘’‚‛', "'"), **dict.fromkeys('“”„‟', '"'),
+                            **dict.fromkeys('–—−', '-'), '…': '...'})
+
+
+def _rule_normalize(text):
+    text = unicodedata.normalize('NFKC', text).lower()
+    start, end = 0, len(text)
+    while start < end and not text[start].isalnum(): start += 1
+    while end > start and not text[end - 1].isalnum(): end -= 1
+    return text[start:end]
+
+
+def _rule_protected(word):
+    normalized = _rule_normalize(word)
+    return (any(char in '-_' or char.isnumeric() for char in word) or
+            normalized.endswith(("n't", "n’t")) or normalized in _RULE_PROTECTED)
+
+
+def _rule_core_bounds(word):
+    positions = [i for i, char in enumerate(word)
+                 if char.isalnum() or unicodedata.category(char).startswith('M')]
+    return (positions[0], positions[-1] + 1) if positions else None
+
+
+def rule_expected(input_text, profile):
+    """Derive empty-dictionary output solely from the actual input and profile."""
+    if not isinstance(input_text, str) or profile not in ('default', 'code', 'prompt', 'document'):
+        raise ValueError('invalid rule-cleaner input or profile')
+    pending = input_text.split()
+    cleaned = []
+    previous = ''
+    previous_protected = False
+    index = 0
+    while index < len(pending):
+        word = pending[index]
+        index += 1
+        bounds = _rule_core_bounds(word)
+        token = _rule_normalize(word[bounds[0]:bounds[1]]) if bounds else ''
+        protected = _rule_protected(word)
+        if not protected and token in _RULE_FILLERS:
+            prefix, suffix = word[:bounds[0]], word[bounds[1]:]
+            if suffix.startswith(','):
+                suffix = suffix[1:]
+            elif prefix.endswith(','):
+                prefix = prefix[:-1]
+            elif cleaned and not _rule_protected(cleaned[-1]) and cleaned[-1].endswith(','):
+                cleaned[-1] = cleaned[-1][:-1]
+                if not cleaned[-1]: cleaned.pop()
+            elif index < len(pending) and pending[index] == ',':
+                index += 1
+            punctuation = prefix + suffix
+            if punctuation:
+                if cleaned and not _rule_protected(cleaned[-1]): cleaned[-1] += punctuation
+                else: cleaned.append(punctuation)
+            continue
+        if not protected and token in _RULE_REPEATS and token == previous and not previous_protected:
+            if bounds and cleaned: cleaned[-1] += word[:bounds[0]] + word[bounds[1]:]
+            continue
+        previous, previous_protected = token, protected
+        cleaned.append(word)
+
+    if profile in ('code', 'prompt'):
+        cleaned = [word if _rule_protected(word) else word.translate(_RULE_ASCII) for word in cleaned]
+    text = ' '.join(cleaned)
+    if profile == 'document':
+        # Protected tokens are opaque to document phrase recognition.
+        protected_chars = set()
+        offset = 0
+        for word in cleaned:
+            if _rule_protected(word): protected_chars.update(range(offset, offset + len(word)))
+            offset += len(word) + 1
+        def identifier(char):
+            return char.isalnum() or char == '_' or unicodedata.category(char).startswith('M')
+        out = []
+        pos = 0
+        while pos < len(text):
+            found = None
+            if pos == 0 or not identifier(text[pos - 1]):
+                for phrase, replacement in (('new paragraph', '\n\n'), ('new line', '\n')):
+                    end = pos + len(phrase)
+                    if (text[pos:end].lower() == phrase and
+                        (end == len(text) or not identifier(text[end])) and
+                        not any(i in protected_chars for i in range(pos, end))):
+                        found = (end, replacement)
+                        break
+            if found:
+                if out and out[-1] == ' ': out.pop()
+                out.append(found[1])
+                pos = found[0]
+                if pos < len(text) and text[pos] == ' ': pos += 1
+            else:
+                out.append(text[pos]); pos += 1
+        text = ''.join(out)
+    return text + (' ' if profile in ('default', 'document') else '')
+
+
 def rule_safety(input_text, output, profile='default'):
-    """Compare the complete ordered lexicon, allowing only Rule-Cleaner removals."""
     if not isinstance(input_text, str) or not isinstance(output, str):
         return False
-    # Retain case, signs, apostrophes, digits, flags and identifier separators.
-    lexeme = re.compile(r"--[\w-]+|[+-]?[\w]+(?:[-_'’][\w]+|[.,](?=\d)\d+)*", re.UNICODE)
-    fillers = {'um', 'uh', 'er', 'ah', 'mm', 'hmm'}
-    repeats = set('the a an i to and of in it is that we you'.split())
-
-    def projection(text, source):
-        text = text.replace('’', "'").replace('‘', "'")
-        if profile in ('code', 'prompt'):
-            text = text.translate(str.maketrans({'–': '-', '—': '-', '−': '-'}))
-        tokens = []
-        if profile == 'document':
-            breaks = (re.compile(r'(?<![\w-])new (paragraph|line)(?![\w-])', re.IGNORECASE)
-                      if source else re.compile(r'\r?\n\r?\n|[\r\n]'))
-            pos = 0
-            for match in breaks.finditer(text):
-                tokens.extend(('word', word) for word in lexeme.findall(text[pos:match.start()]))
-                kind = (match.group(1).lower() if source else
-                        'paragraph' if match.group().count('\n') == 2 else 'line')
-                tokens.append(('break', kind))
-                pos = match.end()
-            text = text[pos:]
-        tokens.extend(('word', word) for word in lexeme.findall(text))
-        if not source:
-            return tokens
-        result = []
-        for kind, token in tokens:
-            lower = token.casefold()
-            if kind == 'word' and lower in fillers:
-                continue
-            if (kind == 'word' and result and result[-1][0] == 'word' and
-                lower in repeats and lower == result[-1][1].casefold()):
-                continue
-            result.append((kind, token))
-        return result
-    return projection(input_text, True) == projection(output, False)
+    try:
+        return output == rule_expected(input_text, profile)
+    except ValueError:
+        return False
 
 
 def verify_rule_runs(corpus, runs):
