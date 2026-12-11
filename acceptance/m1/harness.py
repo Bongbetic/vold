@@ -744,42 +744,45 @@ def collect_idle_memory(binary, home, runtime, asr, llama, pcm, profile, private
     return observation
 
 
-def rule_safety(input_text, output):
-    """Compare protected Stage 2 input fields; never substitute the ASR oracle."""
+def rule_safety(input_text, output, profile='default'):
+    """Compare the complete ordered lexicon, allowing only Rule-Cleaner removals."""
     if not isinstance(input_text, str) or not isinstance(output, str):
         return False
-    before, after = words(input_text), words(output)
-    numerals = set('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion trillion quadrillion quintillion sextillion septillion octillion nonillion decillion'.split())
-    protected = re.compile(r"(?<![\w])(?:[+-]?\d+(?:[.,]\d+)*|--[\w-]+|[\w]*[-_][\w_-]+)(?![\w])")
-    def fields(text):
-        return protected.findall(text)
-    if re.findall(r'\d+', input_text) != re.findall(r'\d+', output):
-        return False
-    if fields(input_text) != fields(output):
-        return False
-    if [x for x in before if x in numerals] != [x for x in after if x in numerals]:
-        return False
-    if before.count('like') != after.count('like'):
-        return False
-    if sum(before[i:i+2] == ['you', 'know'] for i in range(len(before))) != sum(after[i:i+2] == ['you', 'know'] for i in range(len(after))):
-        return False
-    # Rule cleaning may remove fillers and punctuation, but cannot move a
-    # negation to a different proposition. Preserve its entire lexical suffix.
-    negations = {'not', 'no', 'never', 'cannot', "don't", 'dont', 'neither', 'nor'}
-    def negated_suffixes(tokens):
-        fillers = {'um', 'uh', 'er', 'ah', 'mm', 'hmm'}
-        repeatable = set('the a an i to and of in it is that we you'.split())
-        projected = []
-        for token in tokens:
-            if token in fillers or (projected and token == projected[-1] and token in repeatable):
+    # Retain case, signs, apostrophes, digits, flags and identifier separators.
+    lexeme = re.compile(r"--[\w-]+|[+-]?[\w]+(?:[-_'’][\w]+|[.,](?=\d)\d+)*", re.UNICODE)
+    fillers = {'um', 'uh', 'er', 'ah', 'mm', 'hmm'}
+    repeats = set('the a an i to and of in it is that we you'.split())
+
+    def projection(text, source):
+        text = text.replace('’', "'").replace('‘', "'")
+        if profile in ('code', 'prompt'):
+            text = text.translate(str.maketrans({'–': '-', '—': '-', '−': '-'}))
+        tokens = []
+        if profile == 'document':
+            breaks = (re.compile(r'(?<![\w-])new (paragraph|line)(?![\w-])', re.IGNORECASE)
+                      if source else re.compile(r'\r?\n\r?\n|[\r\n]'))
+            pos = 0
+            for match in breaks.finditer(text):
+                tokens.extend(('word', word) for word in lexeme.findall(text[pos:match.start()]))
+                kind = (match.group(1).lower() if source else
+                        'paragraph' if match.group().count('\n') == 2 else 'line')
+                tokens.append(('break', kind))
+                pos = match.end()
+            text = text[pos:]
+        tokens.extend(('word', word) for word in lexeme.findall(text))
+        if not source:
+            return tokens
+        result = []
+        for kind, token in tokens:
+            lower = token.casefold()
+            if kind == 'word' and lower in fillers:
                 continue
-            projected.append(token)
-        tokens = projected
-        return [tokens[i:] for i, token in enumerate(tokens)
-                if token in negations or token.endswith("n't")]
-    if negated_suffixes(before) != negated_suffixes(after):
-        return False
-    return True
+            if (kind == 'word' and result and result[-1][0] == 'word' and
+                lower in repeats and lower == result[-1][1].casefold()):
+                continue
+            result.append((kind, token))
+        return result
+    return projection(input_text, True) == projection(output, False)
 
 
 def verify_rule_runs(corpus, runs):
@@ -789,10 +792,11 @@ def verify_rule_runs(corpus, runs):
     by_id = {item.get('case_id'): item for item in runs if isinstance(item, dict)}
     if len(by_id) != len(runs) or set(by_id) != {case['id'] for case in corpus['clips']}:
         raise ValueError('invalid disabled cleanup coverage')
+    profiles = {case['id']: case['profile'] for case in corpus['clips']}
     for run in runs:
         if (run.get('asr_adapter') != 'injected' or run.get('fallback_chunks') != 0 or
             run.get('requests') != 0 or run.get('first') != run.get('second') or
-            not rule_safety(run.get('input'), run.get('first'))):
+            not rule_safety(run.get('input'), run.get('first'), profiles[run['case_id']])):
             return False
     return True
 
@@ -1167,13 +1171,50 @@ def benchmark(records, replay_pins=None):
     return result
 
 
-def source_identity():
+def _source_in_scope(name):
+    parts = pathlib.PurePosixPath(name).parts
+    if any(part in ('target', '__pycache__') or part.startswith('tmp') for part in parts):
+        return False
+    return name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml') or any(
+        name.startswith(prefix + '/') for prefix in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'))
+
+
+def source_identity(revision=None):
     root = pathlib.Path(__file__).resolve().parents[2]
-    files = [root / 'Cargo.toml', root / 'Cargo.lock', root / 'models/reference-models.toml']
-    for directory in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'):
-        files.extend(path for path in (root / directory).rglob('*')
-                     if path.is_file() and not any(part in ('target', '__pycache__') or part.startswith('tmp') for part in path.relative_to(root).parts))
-    manifest = {str(path.relative_to(root)): file_digest(path) for path in sorted(set(files))}
+    if revision is None:
+        files = [root / 'Cargo.toml', root / 'Cargo.lock', root / 'models/reference-models.toml']
+        for directory in ('crates', 'acceptance/m1', 'acceptance/fixtures/golden'):
+            files.extend(path for path in (root / directory).rglob('*')
+                         if path.is_file() and _source_in_scope(path.relative_to(root).as_posix()))
+        manifest = {path.relative_to(root).as_posix(): file_digest(path) for path in sorted(set(files))}
+    else:
+        listing = subprocess.check_output(['git', 'ls-tree', '-rz', '--full-tree', revision], cwd=root, timeout=30)
+        entries = []
+        for entry in listing.split(b'\0'):
+            if not entry:
+                continue
+            meta, raw_name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.split(b' ')
+            name = raw_name.decode('utf-8')
+            if _source_in_scope(name):
+                if kind != b'blob' or mode not in (b'100644', b'100755'):
+                    raise ValueError('unsupported source tree entry')
+                entries.append((name, oid))
+        data = subprocess.check_output(['git', 'cat-file', '--batch'], cwd=root,
+                                       input=b''.join(oid + b'\n' for _, oid in entries), timeout=30)
+        manifest = {}
+        offset = 0
+        for name, oid in entries:
+            end = data.index(b'\n', offset)
+            actual, kind, size = data[offset:end].split(b' ')
+            if actual != oid or kind != b'blob':
+                raise ValueError('invalid source tree blob')
+            start = end + 1
+            end = start + int(size)
+            manifest[name] = hashlib.sha256(data[start:end]).hexdigest()
+            if data[end:end + 1] != b'\n':
+                raise ValueError('invalid source tree blob framing')
+            offset = end + 1
     return record_digest(manifest)
 
 
@@ -1423,6 +1464,8 @@ def _verify_reference_evidence(evidence):
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
     if revision_check.returncode != 0:
         raise ValueError('build revision unavailable')
+    if build['source_sha256'] != source_identity(build['revision']):
+        raise ValueError('build revision source mismatch')
     baseline = evidence['namespace_baseline']
     collections = evidence['collections']
     if not isinstance(collections, list) or not collections:

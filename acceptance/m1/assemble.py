@@ -39,11 +39,16 @@ def snapshot(args):
     model_manifest = ROOT/'models/reference-models.toml'
     artifacts = {row['name']: row['sha256'] for row in tomllib.loads(model_manifest.read_text())['artifacts']}
     revision = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
-    build = {'source_sha256':harness.source_identity(), 'revision':revision,
+    source = harness.source_identity()
+    if source != harness.source_identity(revision):
+        raise ValueError('source differs from recorded revision')
+    build = {'source_sha256':source, 'revision':revision,
              'corpus_sha256':harness.file_digest(ROOT/'acceptance/fixtures/golden/corpus.json'),
              'manifest_sha256':harness.file_digest(model_manifest), 'artifacts':artifacts,
              'gpu_uuid':args.gpu_uuid, 'hardware':harness.host_identity(), 'source_build_attestation':args.attestation,
              'executable_paths':paths, 'executables':{role:harness.file_digest(path) for role,path in paths.items()}}
+    if source != harness.source_identity() or revision != subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip():
+        raise ValueError('source changed during snapshot')
     write_private(args.directory, args.output, build)
     print('private source and executable snapshot written')
 

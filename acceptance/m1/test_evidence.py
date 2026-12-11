@@ -95,6 +95,48 @@ def schema_only(package):
         return {'reference_pass':False,'status':'invalid or incomplete reference evidence'}
 
 class EvidenceSchemaTests(unittest.TestCase):
+    def test_known_wrong_revision_is_rejected(self):
+        package = synthetic_package()
+        package['build']['revision'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^'], cwd=ROOT, text=True).strip()
+        self.assertFalse(schema_only(seal(package))['reference_pass'])
+
+    def test_tree_identity_accepts_evidence_only_commit_and_rejects_changed_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.DEVNULL).decode().strip()
+            git('init', '-q')
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@example.invalid')
+            for name in ('Cargo.toml', 'Cargo.lock', 'models/reference-models.toml', 'acceptance/m1/harness.py'):
+                path = root / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(name)
+            git('add', '.'); git('commit', '-qm', 'source')
+            original = git('rev-parse', 'HEAD')
+            (root / 'evidence.txt').write_text('evidence')
+            git('add', '.'); git('commit', '-qm', 'evidence')
+            evidence = git('rev-parse', 'HEAD')
+            with mock.patch.object(harness, '__file__', str(root / 'acceptance/m1/harness.py')):
+                self.assertEqual(harness.source_identity(), harness.source_identity(original))
+                self.assertEqual(harness.source_identity(), harness.source_identity(evidence))
+                (root / 'Cargo.toml').write_text('changed')
+                self.assertNotEqual(harness.source_identity(), harness.source_identity(evidence))
+                git('add', '.'); git('commit', '-qm', 'source change')
+                self.assertNotEqual(harness.source_identity(original), harness.source_identity(git('rev-parse', 'HEAD')))
+
+    def test_snapshot_rejects_uncommitted_scoped_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            args = SimpleNamespace(directory=root, output='build.json', gpu_uuid='GPU-aaaa', attestation='controlled test',
+                **{role:pathlib.Path('/usr/bin/true') for role in assemble.ROLES})
+            probe = ROOT / 'acceptance/m1/snapshot-dirty-probe'
+            try:
+                with probe.open('x') as stream: stream.write('uncommitted source')
+                with self.assertRaisesRegex(ValueError, 'source differs'):
+                    assemble.snapshot(args)
+                self.assertFalse((root / 'build.json').exists())
+            finally:
+                probe.unlink(missing_ok=True)
+
     def test_private_snapshot_and_observation_permissions(self):
         with tempfile.TemporaryDirectory() as temp:
             root=pathlib.Path(temp); args=SimpleNamespace(directory=root,output='build.json',gpu_uuid='GPU-aaaa',attestation='controlled test',

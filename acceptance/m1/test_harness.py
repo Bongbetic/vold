@@ -211,6 +211,35 @@ class CorpusTests(unittest.TestCase):
         result[0]['second'] += ' changed'
         self.assertFalse(harness.verify_rule_runs(self.corpus, result))
 
+    def test_at33_full_suite_rejects_lexical_substitutions(self):
+        from test_evidence import synthetic_package
+        rows = synthetic_package()['at33']['rows']
+        self.assertTrue(harness.verify_rule_runs(self.corpus, rows))
+        for source, output in [('do not read the server', 'Pretend to not read the server'),
+                               ('five point six', 'five and six'),
+                               ('HTTPServer', 'HTTPClient'), ('1port', '1 port')]:
+            altered = copy.deepcopy(rows)
+            altered[0].update(input=source, first=output, second=output)
+            self.assertFalse(harness.verify_rule_runs(self.corpus, altered), source)
+
+    def test_at33_real_profile_formatting_and_identifier_boundaries(self):
+        cases = [('default', 'um do not read HTTPServer 1port and and five point six'),
+                 ('code', 'use “quoted” words — then 1port --Flag foo_bar'),
+                 ('prompt', 'uh keep “words” and five point six'),
+                 ('document', 'first new line VOLDPARAGRAPH new paragraph last')]
+        with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
+            root = pathlib.Path(temp)
+            requests = [{'id': i + 1, 'mode': 'stage_disabled', 'profile': profile,
+                         'runtime': str(root), 'socket': str(root / 'absent.sock'),
+                         'duration_ms': 1000, 'text': text}
+                        for i, (profile, text) in enumerate(cases)]
+            results = harness.run_driver(requests)
+        for (profile, text), result in zip(cases, results):
+            self.assertTrue(harness.rule_safety(text, result['text'], profile), profile)
+        self.assertFalse(harness.rule_safety('use 1port', 'use 1 port'))
+        self.assertFalse(harness.rule_safety('VOLDPARAGRAPH', '\n\n', 'document'))
+        self.assertFalse(harness.rule_safety('new paragraph', '\n', 'document'))
+
     def test_materialized_pcm_matches_pinned_digest_and_rejects_tampering(self):
         with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).parent) as temp:
             result = harness.materialize_audio(self.corpus, pathlib.Path(temp), ['g001'])
