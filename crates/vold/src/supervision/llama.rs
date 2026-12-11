@@ -331,6 +331,7 @@ struct CudaEvidence {
     kv: u32,
     model_buffer: bool,
     kv_buffer: bool,
+    embedding_buffer: bool,
     reference_device: bool,
     embedding_move: bool,
     line: Vec<u8>,
@@ -416,28 +417,37 @@ impl CudaEvidence {
             }
             self.kv |= 1 << index;
         }
-        for (marker, target) in [
-            ("model buffer size =", &mut self.model_buffer),
-            ("KV buffer size =", &mut self.kv_buffer),
-        ] {
+        for marker in ["model buffer size =", "KV buffer size ="] {
             if let Some((left, right)) = line.split_once(marker) {
-                if left.split_whitespace().last() == Some("CUDA0") {
-                    let mut parts = right.split_whitespace();
-                    let value = parts
-                        .next()
-                        .ok_or_else(invalid)?
-                        .parse::<f64>()
-                        .map_err(|_| invalid())?;
-                    if !value.is_finite()
-                        || value <= 0.0
-                        || parts.next() != Some("MiB")
-                        || parts.next().is_some()
-                        || *target
-                    {
-                        return Err(invalid());
-                    }
-                    *target = true;
+                let mut parts = right.split_whitespace();
+                let amount = parts.next().ok_or_else(invalid)?;
+                let value = amount.parse::<f64>().map_err(|_| invalid())?;
+                if !value.is_finite()
+                    || value <= 0.0
+                    || parts.next() != Some("MiB")
+                    || parts.next().is_some()
+                {
+                    return Err(invalid());
                 }
+                let device = left.split_whitespace().last().ok_or_else(invalid)?;
+                let target = match (marker, device) {
+                    ("model buffer size =", "CUDA0") if left.contains("load_tensors:") => {
+                        &mut self.model_buffer
+                    }
+                    ("KV buffer size =", "CUDA0") if left.contains("llama_kv_cache:") => {
+                        &mut self.kv_buffer
+                    }
+                    ("model buffer size =", "CPU_Mapped")
+                        if amount == "125.19" && left.contains("load_tensors:") =>
+                    {
+                        &mut self.embedding_buffer
+                    }
+                    _ => return Err(invalid()),
+                };
+                if *target {
+                    return Err(invalid());
+                }
+                *target = true;
             }
         }
         Ok(())
@@ -448,6 +458,7 @@ impl CudaEvidence {
             && self.model_buffer
             && self.kv_buffer
             && self.reference_device
+            && self.embedding_buffer == self.embedding_move
             && self.line.is_empty()
     }
 }
@@ -455,9 +466,11 @@ impl CudaEvidence {
 fn read_startup(
     stderr: &mut std::process::ChildStderr,
     evidence: &mut CudaEvidence,
+    deadline: Deadline,
 ) -> io::Result<()> {
     let mut buf = [0; 8192];
     loop {
+        check_startup_deadline(deadline)?;
         match stderr.read(&mut buf) {
             Ok(0) => return Err(invalid()),
             Ok(n) => evidence.consume(&buf[..n])?,
@@ -465,6 +478,16 @@ fn read_startup(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(invalid()),
         }
+    }
+}
+fn check_startup_deadline(deadline: Deadline) -> io::Result<()> {
+    if Instant::now() >= deadline.0 {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "llama startup deadline",
+        ))
+    } else {
+        Ok(())
     }
 }
 /// Keeps the trusted model generation and descriptor view until successful reap.
@@ -498,6 +521,14 @@ impl ManagedLlama {
         generation: VerifiedGeneration,
         runtime: &Path,
         deadline: Deadline,
+    ) -> io::Result<Self> {
+        Self::spawn_verified_with_hook(generation, runtime, deadline, || {})
+    }
+    fn spawn_verified_with_hook(
+        generation: VerifiedGeneration,
+        runtime: &Path,
+        deadline: Deadline,
+        mut after_health: impl FnMut(),
     ) -> io::Result<Self> {
         if Instant::now() >= deadline.0 {
             return Err(io::Error::new(
@@ -637,7 +668,7 @@ impl ManagedLlama {
                     ));
                 }
                 if let Some(pipe) = stderr.as_mut() {
-                    read_startup(pipe, &mut evidence)?;
+                    read_startup(pipe, &mut evidence, deadline)?;
                 }
                 let before = match socket_metadata(&socket) {
                     Ok(id) => id,
@@ -683,6 +714,8 @@ impl ManagedLlama {
                     .health(deadline)
                     .unwrap_or(false)
                 {
+                    after_health();
+                    check_startup_deadline(deadline)?;
                     if child.try_wait()?.is_some()
                         || !endpoint_parent_matches(&endpoint, &tree.vold)
                     {
@@ -698,7 +731,7 @@ impl ManagedLlama {
                     }
                     verify_maps(child.id(), &fds, assets)?;
                     if let Some(pipe) = stderr.as_mut() {
-                        read_startup(pipe, &mut evidence)?;
+                        read_startup(pipe, &mut evidence, deadline)?;
                         if !evidence.complete() {
                             std::thread::sleep(Duration::from_millis(10));
                             continue;
@@ -727,14 +760,20 @@ impl ManagedLlama {
                             .name("llama-stderr-drain".into())
                             .spawn(move || {
                                 let mut buf = [0; 8192];
-                                while let Ok(n) = pipe.read(&mut buf) {
-                                    if n == 0 {
-                                        break;
+                                loop {
+                                    match pipe.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(_) => (),
+                                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                            continue
+                                        }
+                                        Err(_) => break,
                                     }
                                 }
                             })
                             .map_err(|_| invalid())?;
                     }
+                    check_startup_deadline(deadline)?;
                     return Ok(before);
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -932,6 +971,10 @@ mod tests {
             good.replace("layer   7: dev = CUDA0", "layer   7: dev = CPU"),
             good.replace("CUDA0 model buffer size = 1000.00", "CUDA0 model buffer size = 0.00"),
             format!("{good}done_getting_tensors: tensor cannot be used with preferred buffer type CUDA0, using CPU instead\n"),
+            format!("{good}llama_kv_cache: CPU KV buffer size = 1.00 MiB\n"),
+            format!("{good}load_tensors: CPU model buffer size = 1.00 MiB\n"),
+            format!("{good}load_tensors: CUDA0 model buffer size = 1000.00 MiB\n"),
+            format!("{good}llama_kv_cache: CUDA0 KV buffer size = 64.00 MiB\n"),
         ] {
             assert!(CudaEvidence::default().consume(bad.as_bytes()).is_err());
         }
@@ -945,12 +988,30 @@ mod tests {
         assert!(!partial.complete());
         assert!(CudaEvidence::default().consume(&vec![b'x'; 4097]).is_err());
         let moved = "done_getting_tensors: tensor 'token_embd.weight' (q4_K) (and 0 others) cannot be used with preferred buffer type CUDA_Host, using CPU instead\n";
+        let cpu_buffer = "load_tensors: CPU_Mapped model buffer size = 125.19 MiB\n";
         let mut allowed = CudaEvidence::default();
         allowed
-            .consume(format!("{good}{moved}").as_bytes())
+            .consume(format!("{good}{moved}{cpu_buffer}").as_bytes())
             .unwrap();
         assert!(allowed.complete());
         assert!(allowed.consume(moved.as_bytes()).is_err());
+        let mut orphan = CudaEvidence::default();
+        orphan
+            .consume(format!("{good}{cpu_buffer}").as_bytes())
+            .unwrap();
+        assert!(!orphan.complete());
+        let mut orphan = CudaEvidence::default();
+        orphan.consume(format!("{good}{moved}").as_bytes()).unwrap();
+        assert!(!orphan.complete());
+        for extra in [
+            cpu_buffer,
+            "load_tensors: CPU_Mapped model buffer size = 125.20 MiB\n",
+        ] {
+            let mut evidence = CudaEvidence::default();
+            assert!(evidence
+                .consume(format!("{good}{moved}{cpu_buffer}{extra}").as_bytes())
+                .is_err());
+        }
         let mut wrong_gpu = CudaEvidence::default();
         assert!(wrong_gpu
             .consume(good.replace("0000:01:00.0", "0000:02:00.0").as_bytes())
@@ -1041,9 +1102,10 @@ int main(int argc,char **argv) {
             fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        for (content, success) in [
-            (b"fixture model".as_slice(), true),
-            (b"xixture model".as_slice(), false),
+        for (content, success, expire_after_health) in [
+            (b"fixture model".as_slice(), true, false),
+            (b"xixture model".as_slice(), false, false),
+            (b"fixture model".as_slice(), false, true),
         ] {
             fs::write(models.join(CUDA_MODEL), content).unwrap();
             fs::set_permissions(models.join(CUDA_MODEL), fs::Permissions::from_mode(0o600))
@@ -1056,12 +1118,28 @@ int main(int argc,char **argv) {
             let store = ModelStore::new(&models, Manifest::parse(&manifest).unwrap());
             let mut generation = store.verified_generation().unwrap();
             generation.fixture_cuda();
-            let launched = ManagedLlama::spawn_verified(
-                generation,
-                &runtime,
-                Deadline(Instant::now() + Duration::from_secs(5)),
+            let deadline = Deadline(
+                Instant::now() + Duration::from_secs(if expire_after_health { 2 } else { 5 }),
             );
+            let health_seen = std::cell::Cell::new(false);
+            let launched =
+                ManagedLlama::spawn_verified_with_hook(generation, &runtime, deadline, || {
+                    if expire_after_health {
+                        health_seen.set(true);
+                        std::thread::sleep(
+                            deadline.0.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(1),
+                        );
+                    }
+                });
             assert_eq!(launched.is_ok(), success);
+            if expire_after_health {
+                assert!(health_seen.get());
+                assert_eq!(
+                    launched.as_ref().err().unwrap().kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
             if let Ok(mut worker) = launched {
                 worker.terminate().unwrap();
             }
