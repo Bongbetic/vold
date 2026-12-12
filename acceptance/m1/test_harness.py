@@ -103,6 +103,31 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             harness.validate_corpus(broken)
 
+    def test_g023_preserves_exact_quantity_and_noun_with_disambiguating_context(self):
+        pears = next(case for case in self.corpus['clips'] if case['id'] == 'g023')
+        self.assertEqual(pears['asr_reference'], 'for the fruit basket please order three pears')
+        self.assertEqual(pears['required'], ['three', 'pears'])
+        diagnostics = json.loads((ROOT / 'g023-diagnostics.json').read_text())
+        self.assertFalse(diagnostics['scored'])
+        original, homophone, pairs = diagnostics['clips']
+        self.assertEqual(original['pcm_sha256'], homophone['pcm_sha256'])
+        self.assertEqual(original['pcm_bytes'], homophone['pcm_bytes'])
+        self.assertEqual(pairs['required'], ['three', 'pairs'])
+        self.assertEqual(pairs['asr_reference'], 'for the costume closet please order three pairs of gloves')
+        self.assertEqual(len({original['pcm_sha256'], pears['pcm_sha256'], pairs['pcm_sha256']}), 3)
+        self.assertTrue({clip['id'] for clip in diagnostics['clips']}.isdisjoint(
+            clip['id'] for clip in self.corpus['clips']
+        ))
+
+        for case, swapped_noun in ((pears, 'pairs'), (pairs, 'pears')):
+            with self.subTest(case=case['id']):
+                oracle = case['oracle']
+                noun = case['required'][1]
+                self.assertTrue(harness.golden_case(case, oracle, case['asr_reference']))
+                self.assertTrue(harness.golden_case(case, oracle.replace('three', '3'), case['asr_reference']))
+                for corruption in (oracle.replace(noun, swapped_noun), oracle.replace('three', 'four'), oracle + ' Two.'):
+                    self.assertFalse(harness.golden_case(case, corruption, case['asr_reference']))
+
     def test_raw_wer_and_cleanup_are_separate(self):
         self.assertEqual(harness.word_error_counts('we need ten tests', 'we need nine tests'), (1, 4))
         self.assertEqual(harness.word_error_counts('not now', 'not now'), (0, 2))

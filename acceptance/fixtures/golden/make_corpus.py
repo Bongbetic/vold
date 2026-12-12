@@ -34,7 +34,10 @@ def cases():
     for subject, verb in zip(SUBJECTS, VERBS):
         add('negation', 'default', f'do not {verb} the {subject}', f'Do not {verb} the {subject}.', ['not', verb, subject])
     for value, obj in zip(VALUES, OBJECTS):
-        add('number', 'default', f'please order {value} {obj}', f'Please order {value} {obj}.', [value, obj])
+        spoken = f'please order {value} {obj}'
+        if obj == 'pears':
+            spoken = 'for the fruit basket ' + spoken
+        add('number', 'default', spoken, spoken.capitalize() + '.', [value, obj])
     for flag, subject in zip(FLAGS, SUBJECTS):
         spoken_flag = 'dash dash ' + flag[2:].replace('-', ' dash ')
         add('identifier', 'default', f'run {subject} with {spoken_flag}', f'Run {subject} with {flag}.', [subject, flag])
@@ -52,6 +55,20 @@ def cases():
             oracle = text if profile == 'code' else text.capitalize() + '.'
             add('profile', profile, text, oracle, [subject, OBJECTS[i]])
     return clips
+
+
+def g023_diagnostics():
+    return [
+        {
+            'id': ident, 'category': 'number', 'spoken': spoken, 'asr_reference': spoken,
+            'oracle': spoken.capitalize() + '.', 'required': ['three', noun],
+        }
+        for ident, spoken, noun in (
+            ('g023-original', 'please order three pears', 'pears'),
+            ('g023-homophone', 'please order three pairs', 'pairs'),
+            ('g023-context-pairs', 'for the costume closet please order three pairs of gloves', 'pairs'),
+        )
+    ]
 
 
 def digest(path):
@@ -78,14 +95,17 @@ def synthesize(text, destination):
 def main():
     verify_tools()
     clips = cases()
+    diagnostics = g023_diagnostics()
     with tempfile.TemporaryDirectory(dir=HERE) as tmp:
-        for clip in clips:
+        for clip in clips + diagnostics:
             pcm = pathlib.Path(tmp) / (clip['id'] + '.pcm')
             synthesize(clip['spoken'], pcm)
             clip['pcm_sha256'] = digest(pcm)
             clip['pcm_bytes'] = pcm.stat().st_size
     result = {'schema': 1, 'source': 'synthetic-public-flite', 'voice': 'slt', 'sample_rate': 16000, 'channels': 1, 'format': 's16le', 'tools_sha256': TOOLS, 'voice_sha256': ASSETS, 'clips': clips}
     (HERE / 'corpus.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+    diagnostic_report = {'scored': False, 'clips': diagnostics}
+    (HERE / 'g023-diagnostics.json').write_text(json.dumps(diagnostic_report, indent=2, ensure_ascii=False) + '\n')
     print(f'Generated metadata for {len(clips)} synthetic clips')
 
 if __name__ == '__main__':

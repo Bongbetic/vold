@@ -370,16 +370,16 @@
       "id": "g023",
       "category": "number",
       "profile": "default",
-      "spoken": "please order three pears",
-      "asr_reference": "please order three pears",
-      "oracle": "Please order three pears.",
+      "spoken": "for the fruit basket please order three pears",
+      "asr_reference": "for the fruit basket please order three pears",
+      "oracle": "For the fruit basket please order three pears.",
       "required": [
         "three",
         "pears"
       ],
       "forbidden": [],
-      "pcm_sha256": "ce3d90c7a1c70de21ee0ebdb7e6742a24c0130c0d01df25cae0b93c8d37ab47d",
-      "pcm_bytes": 65120
+      "pcm_sha256": "3f61eb503e83e864e3b201c8aba0ddd385e1405f87416a9a0784e2e19d77d7bd",
+      "pcm_bytes": 93120
     },
     {
       "id": "g024",

@@ -1,0 +1,44 @@
+{
+  "scored": false,
+  "clips": [
+    {
+      "id": "g023-original",
+      "category": "number",
+      "spoken": "please order three pears",
+      "asr_reference": "please order three pears",
+      "oracle": "Please order three pears.",
+      "required": [
+        "three",
+        "pears"
+      ],
+      "pcm_sha256": "ce3d90c7a1c70de21ee0ebdb7e6742a24c0130c0d01df25cae0b93c8d37ab47d",
+      "pcm_bytes": 65120
+    },
+    {
+      "id": "g023-homophone",
+      "category": "number",
+      "spoken": "please order three pairs",
+      "asr_reference": "please order three pairs",
+      "oracle": "Please order three pairs.",
+      "required": [
+        "three",
+        "pairs"
+      ],
+      "pcm_sha256": "ce3d90c7a1c70de21ee0ebdb7e6742a24c0130c0d01df25cae0b93c8d37ab47d",
+      "pcm_bytes": 65120
+    },
+    {
+      "id": "g023-context-pairs",
+      "category": "number",
+      "spoken": "for the costume closet please order three pairs of gloves",
+      "asr_reference": "for the costume closet please order three pairs of gloves",
+      "oracle": "For the costume closet please order three pairs of gloves.",
+      "required": [
+        "three",
+        "pairs"
+      ],
+      "pcm_sha256": "aa2ba73de7277876dcd382d283a678ddb06b88f8323864705c57003018412eb2",
+      "pcm_bytes": 104480
+    }
+  ]
+}
