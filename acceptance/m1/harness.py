@@ -29,6 +29,15 @@ AT34_TRANSCRIPT = ' '.join(['word'] * 450)
 AT34_FIXTURE_SHA256 = '7a9d524556ddf66fb0a5f4ce03f6198c2a852cb95188b3c37f9c0fc4a8cc0acd'
 AT34_TOKEN_PROOF_SHA256 = '9a3e6a62c3ea971d9cc6346dc5159ecc242bc50ec3966479f8e0abec40bfb216'
 MANIFEST_TIMEOUT = 5
+MAX_EVIDENCE_BYTES = 128_000_000
+
+
+def read_bounded_evidence(path, limit=MAX_EVIDENCE_BYTES):
+    with open(path, 'rb') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('oversized evidence')
+    return json.loads(data)
 
 CPU_LLAMA_NAMES = frozenset(('qwen-cleanup', 'llama-server', 'libggml-base.so.0', 'libggml-cpu.so.0',
     'libggml.so.0', 'libllama-common.so.0', 'libllama-server-impl.so', 'libllama.so.0', 'libmtmd.so.0'))
@@ -497,6 +506,7 @@ def _exiting_child(base, pid, start_ticks, uid):
 
 def _process_sample(root_pid, runtime, known=None, metadata=None, exiting=None):
     """A sampled tree snapshot; transient exits make this sample incomplete."""
+    started_ns = time.monotonic_ns()
     pending, seen, processes = [root_pid], set(), []
     complete, terminal, root_missing = True, False, False
     observed = {}
@@ -604,7 +614,7 @@ def _process_sample(root_pid, runtime, known=None, metadata=None, exiting=None):
             known.update(observed)
             if metadata is not None:
                 metadata.update({p['pid']: dict(p) for p in processes if p['pid'] in observed})
-    sample = {'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
+    sample = {'started_ns': started_ns, 'monotonic_ns': time.monotonic_ns(), 'complete': complete, 'processes': processes, 'sockets': sockets}
     if known is not None:
         sample['terminal'] = terminal
         sample['root_missing'] = root_missing
@@ -744,16 +754,51 @@ def collect_offline_models(voldctl, home, artifacts, baseline, model_profile='cp
               'netns_inode': os.stat('/proc/self/ns/net').st_ino, 'namespace_baseline_digest': baseline['digest'], **host_identity()}
     if model_profile == 'cuda':
         result['model_profile'] = model_profile
+        result['embedded_manifest_sha256'] = hashlib.sha256(pins).hexdigest()
     result['digest'] = record_digest(result)
     return result
 
 
-def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None, *, runner='stream', dictionary=None, gpu_binary=None, gpu_uuid=None):
+def observe_cuda_generation(home, asr, manifest):
+    """Read stable config/server identities; the managed runner verifies the generation."""
+    rows = _manifest_rows(manifest)
+    server, = [row for row in rows if row['name'] == 'llama-server']
+    def read_identity(path, expected):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError('invalid generation artifact')
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            after = os.fstat(fd)
+            path_stat = os.stat(path, follow_symlinks=False)
+            identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            if identity(before) != identity(after) or identity(after) != identity(path_stat) or digest != expected:
+                raise ValueError('generation artifact changed')
+            return after
+        finally:
+            os.close(fd)
+    manifest_sha256 = hashlib.sha256(manifest).hexdigest()
+    home = pathlib.Path(home)
+    read_identity(home / '.config/vold/models.toml', manifest_sha256)
+    server_stat = read_identity(home / '.local/share/vold/models' / server['filename'], server['sha256'])
+    asr_stat = os.stat(asr)
+    if not stat.S_ISREG(asr_stat.st_mode):
+        raise ValueError('invalid ASR executable')
+    return {'model_profile': 'cuda', 'manifest_sha256': manifest_sha256, 'server_sha256': server['sha256'],
+            'server_dev': server_stat.st_dev, 'server_ino': server_stat.st_ino,
+            'asr_dev': asr_stat.st_dev, 'asr_ino': asr_stat.st_ino}
+
+
+def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, mode, baseline=None, *, runner='stream', dictionary=None, gpu_binary=None, gpu_uuid=None, model_profile='cpu'):
     """Run one persistent production stream; controlled fixtures are labelled separately."""
     if mode not in ('reference', 'controlled') or profile not in ('default', *PROFILES):
         raise ValueError('invalid collector mode')
     if runner not in ('stream', 'paced') or (runner == 'paced' and (dictionary is None or not pathlib.Path(dictionary).is_absolute())):
         raise ValueError('invalid runner')
+    if model_profile not in ('cpu', 'cuda') or (model_profile == 'cuda' and runner != 'paced'):
+        raise ValueError('invalid model profile')
     if (gpu_binary is None) != (gpu_uuid is None) or (gpu_binary is not None and (not pathlib.Path(gpu_binary).is_absolute() or not re.fullmatch(r'GPU-[0-9A-Fa-f-]+', gpu_uuid))):
         raise ValueError('invalid GPU monitor')
     private = _private_directory(private_dir)
@@ -779,6 +824,7 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
     if ids != sorted(set(ids)):
         raise ValueError('request IDs must be unique and increasing')
     binary_hash, asr_hash = file_digest(binary), file_digest(asr)
+    generation_before = observe_cuda_generation(home, asr, selected_manifest('cuda')) if model_profile == 'cuda' else None
     dictionary_hash = file_digest(dictionary) if runner == 'paced' else None
     gpu_hash = file_digest(gpu_binary) if gpu_binary is not None else None
     keys = ('id', 'pcm_path', 'mode', 'cohort', 'source') if runner == 'paced' else ('id', 'pcm_path')
@@ -858,12 +904,16 @@ def collect_stream(binary, home, runtime, asr, profile, requests, private_dir, m
         validate_paced_sequence(results, os.geteuid())
     if file_digest(binary) != binary_hash or file_digest(asr) != asr_hash or (runner == 'paced' and file_digest(dictionary) != dictionary_hash) or (gpu_binary is not None and file_digest(gpu_binary) != gpu_hash) or any(file_digest(item['pcm_path']) != item['pcm_sha256'] for item in requests):
         raise ValueError('reference inputs changed during collection')
+    generation_after = observe_cuda_generation(home, asr, selected_manifest('cuda')) if model_profile == 'cuda' else None
+    if generation_before != generation_after:
+        raise ValueError('model generation changed during collection')
     return {'provenance': {'mode': mode, 'binary_sha256': binary_hash, 'asr_sha256': asr_hash,
                            'profile': profile, 'runner': runner, 'dictionary_sha256': dictionary_hash, 'gpu_monitor_sha256': gpu_hash, 'gpu_uuid': gpu_uuid, 'namespace_baseline_digest': baseline.get('digest') if baseline else None, 'netns_inode': os.stat('/proc/self/ns/net').st_ino,
                            'userns_inode': os.stat('/proc/self/ns/user').st_ino, 'uid': os.geteuid(), **host_identity()},
             'packet_before': packet_before, 'packet_after': packet_after,
             'sample_interval_ms': 50, 'started_ns': started_ns, 'finished_ns': finished_ns, 'process_samples': samples, 'gpu_samples': gpu_samples,
-            'requests': requests, 'results': results}
+            'requests': requests, 'results': results,
+            **({'generation_before': generation_before, 'generation_after': generation_after} if model_profile == 'cuda' else {})}
 
 
 def run_driver(requests, *, with_identity=False):
@@ -1233,6 +1283,13 @@ def collect_fault_runs(*, with_identity=False):
     return (evidence, driver_sha256) if with_identity else evidence
 
 
+def golden_accuracy_pass(totals, failures):
+    return (all(failures[x] == 0 for x in ('negation', 'number', 'identifier')) and
+            failures['literal_like'] * 100 <= totals['literal_like'] * 5 and
+            failures['self_correction'] * 100 <= totals['self_correction'] * 10 and
+            all(failures[p] * 100 <= totals[p] * 10 for p in PROFILES))
+
+
 def score_golden(corpus, runs, replay_pins=None):
     validate_corpus(corpus)
     if not isinstance(runs, list):
@@ -1265,14 +1322,39 @@ def score_golden(corpus, runs, replay_pins=None):
             word_count += n_words
         if run['status'] != 'delivered' or run['fallback_chunks'] != 0 or not golden_case(case, run['text'], raw):
             failures[label] += 1
-    accuracy_pass = all(failures[x] == 0 for x in ('negation', 'number', 'identifier'))
-    accuracy_pass &= failures['literal_like'] * 100 <= totals['literal_like'] * 5
-    accuracy_pass &= failures['self_correction'] * 100 <= totals['self_correction'] * 10
-    accuracy_pass &= all(failures[p] * 100 <= totals[p] * 10 for p in PROFILES)
+    accuracy_pass = golden_accuracy_pass(totals, failures)
     return {'accuracy_pass': bool(accuracy_pass), 'totals': dict(totals), 'failures': dict(failures),
             'raw_wer_edits': edits, 'raw_wer_words': word_count, 'raw_wer_missing': missing_raw,
             'completed': completed, 'eligible': eligible,
             'completion_pass': eligible > 0 and completed * 10 >= eligible * 9}
+
+
+def qualifying_prior_accuracy_failure(original, current, runs):
+    """Count only delivered, nonfallback errors on exactly unchanged fixtures."""
+    try:
+        validate_corpus(original)
+        original_cases = {case['id']: case for case in original['clips']}
+        current_cases = {case['id']: case for case in current['clips']}
+        if len(current_cases) != len(current['clips']) or not isinstance(runs, list):
+            return False
+        observed = {row['case_id']: row for row in runs}
+        if len(observed) != len(runs) or set(observed) != set(original_cases):
+            return False
+        totals = collections.Counter()
+        failures = collections.Counter()
+        for ident, case in original_cases.items():
+            label = case['profile'] if case['category'] == 'profile' else case['category']
+            totals[label] += 1
+            row = observed[ident]
+            if (current_cases.get(ident) == case and row.get('status') == 'delivered' and
+                row.get('fallback_chunks') == 0 and row.get('fallback_reason') is None and
+                isinstance(row.get('raw_asr'), str) and bool(row['raw_asr'].strip()) and
+                isinstance(row.get('text'), str) and bool(row['text'].strip()) and
+                not golden_case(case, row['text'], row['raw_asr'])):
+                failures[label] += 1
+        return not golden_accuracy_pass(totals, failures)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def validate_warm_observation(warm, uid):
@@ -1645,6 +1727,85 @@ def _reference_collection(collection, baseline, build):
     return dict(zip(ids, zip(requests, results)))
 
 
+def validate_prior_cpu_evidence(prior, current_corpus, current_build):
+    """Re-score source-bound prior CPU observations without executing historical artifacts."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    build = prior['build']
+    revision = build['revision']
+    current_revision = current_build['revision']
+    if (build.get('model_profile', 'cpu') != 'cpu' or 'embedded_manifest_sha256' in build or
+        not re.fullmatch(r'[0-9a-f]{40}', revision) or
+        not re.fullmatch(r'[0-9a-f]{40}', current_revision) or
+        not re.fullmatch(r'AMD Ryzen 5 7535HS(?: with Radeon Graphics)?', build['hardware']['cpu_model']) or
+        build.get('gpu_uuid') != current_build.get('gpu_uuid') or
+        not isinstance(build.get('source_build_attestation'), str) or not build['source_build_attestation'].strip()):
+        raise ValueError('prior CPU source mismatch')
+    try:
+        ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', revision, current_revision], cwd=root,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        if ancestor.returncode != 0 or build['source_sha256'] != source_identity(revision):
+            raise ValueError('prior CPU revision mismatch')
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError('prior CPU revision unavailable') from error
+    def blob(name):
+        try:
+            return subprocess.check_output(['git', 'show', revision + ':' + name], cwd=root,
+                                           stderr=subprocess.DEVNULL, timeout=30)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise ValueError('prior CPU source unavailable') from error
+    corpus_bytes = blob('acceptance/fixtures/golden/corpus.json')
+    manifest = blob('models/reference-models.toml')
+    original = json.loads(corpus_bytes)
+    validate_corpus(original)
+    pins = {row['name']: row['sha256'] for row in _manifest_rows(manifest)}
+    if (hashlib.sha256(corpus_bytes).hexdigest() != build['corpus_sha256'] or
+        hashlib.sha256(manifest).hexdigest() != build['manifest_sha256'] or build['artifacts'] != pins or
+        manifest != selected_manifest('cpu')):
+        raise ValueError('prior CPU artifact mismatch')
+    overrides = prior.get('executable_paths', {})
+    for role in ('stream', 'paced', 'asr', 'voldctl', 'at49', 'gpu_monitor', 'stage_driver'):
+        digest = build['executables'][role]
+        path = pathlib.Path(overrides.get(role, build['executable_paths'][role]))
+        if not HEX.fullmatch(digest) or not path.is_absolute() or not path.is_file() or file_digest(path) != digest:
+            raise ValueError('prior executable unavailable or changed')
+    baseline = prior['namespace_baseline']
+    offline = prior['offline_models']
+    _digest_checked(offline)
+    if (offline.get('kind') != 'offline_models' or offline.get('model_profile', 'cpu') != 'cpu' or
+        'embedded_manifest_sha256' in offline or
+        offline.get('install_exit') != 0 or offline.get('verify_exit') != 0 or
+        offline.get('binary_sha256') != build['executables']['voldctl'] or
+        offline.get('pins_sha256') != build['manifest_sha256'] or
+        offline.get('namespace_baseline_digest') != baseline['digest'] or
+        not _unchanged_packet_counters(offline.get('packet_before'), offline.get('packet_after')) or
+        any(offline.get(key) != value for key, value in build['hardware'].items())):
+        raise ValueError('prior offline CPU installation mismatch')
+    validate_namespace_baseline(baseline, offline)
+    collections = prior['collections']
+    if any('generation_before' in item or 'generation_after' in item for item in collections):
+        raise ValueError('prior CPU generation mismatch')
+    validate_unique_collections(collections)
+    indexed = [_reference_collection(item, baseline, build) for item in collections]
+    inventory = {(i, request['id'], request['case_id']) for i, collection in enumerate(collections)
+                 for request in collection['requests'] if 'case_id' in request}
+    refs = [(ref['collection'], ref['utterance_id'], ref['case_id']) for ref in prior['golden_refs']]
+    if len(refs) != len(set(refs)) or set(refs) != inventory:
+        raise ValueError('prior golden inventory mismatch')
+    cases = {case['id']: case for case in original['clips']}
+    runs = []
+    for index, ident, case_id in refs:
+        request, result = indexed[index][ident]
+        case = cases[case_id]
+        if (request.get('pcm_sha256') != case['pcm_sha256'] or request.get('pcm_bytes') != case['pcm_bytes'] or
+            collections[index]['provenance']['profile'] != case['profile'] or request.get('cohort') == 'prime' or
+            request.get('mode') != 'dictation' or result.get('mode') != 'dictation'):
+            raise ValueError('prior golden fixture mismatch')
+        runs.append({**result, 'case_id': case_id})
+    if not qualifying_prior_accuracy_failure(original, current_corpus, runs):
+        raise ValueError('prior CPU accuracy failure not established')
+    return True
+
+
 def validate_idle_memory(record, baseline, build):
     """Validate a held standalone stream and return its post-idle RSS."""
     _digest_checked(record)
@@ -1705,6 +1866,176 @@ def validate_idle_memory(record, baseline, build):
             'idle_tree_rss_bytes': sum(p['rss_bytes'] for p in after['processes'])}
 
 
+def validate_cuda_generation(collection, manifest_sha256, pins):
+    """Bind each observed worker to the same checked CUDA generation."""
+    before = collection['generation_before']
+    after = collection['generation_after']
+    if (not isinstance(before, dict) or before != after or before.get('model_profile') != 'cuda' or
+        before.get('manifest_sha256') != manifest_sha256 or before.get('server_sha256') != pins['llama-server'] or
+        any(type(before.get(key)) is not int or before[key] <= 0 for key in ('server_dev', 'server_ino', 'asr_dev', 'asr_ino')) or
+        (before.get('server_dev'), before.get('server_ino')) == (before.get('asr_dev'), before.get('asr_ino'))):
+        raise ValueError('CUDA generation changed or unverified')
+    saw_llama = False
+    for result in collection['results']:
+        if (result.get('mode') == 'dictation' and result.get('status') == 'delivered' and
+            result.get('fallback_reason') is None and result.get('fallback_chunks') == 0):
+            terminal = result.get('terminal_workers')
+            if (not isinstance(terminal, dict) or any(not isinstance(terminal.get(role), dict) or
+                any(type(terminal[role].get(key)) is not int or terminal[role][key] <= 0
+                    for key in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')) for role in ('asr', 'llm')) or
+                terminal['asr']['pid'] == terminal['llm']['pid']):
+                raise ValueError('successful CUDA worker identity missing')
+            sockets = result.get('terminal_sockets')
+            if not isinstance(sockets, dict):
+                raise ValueError('successful CUDA sockets missing')
+            for role in ('asr', 'llm'):
+                socket_info = sockets.get(role)
+                if (not isinstance(socket_info, dict) or socket_info.get('socket') is not True or
+                    socket_info.get('uid') != collection['provenance']['uid'] or socket_info.get('mode') != 0o600 or
+                    any(type(socket_info.get(key)) is not int or socket_info[key] <= 0 for key in ('dev', 'ino'))):
+                    raise ValueError('successful CUDA socket identity invalid')
+            if (sockets['asr']['dev'], sockets['asr']['ino']) == (sockets['llm']['dev'], sockets['llm']['ino']):
+                raise ValueError('CUDA socket identities overlap')
+            if result.get('cohort') == 'warm':
+                warm = result.get('warm_observation') or {}
+                if warm.get('workers') != terminal or warm.get('sockets') != sockets:
+                    raise ValueError('CUDA warm worker changed during request')
+        warm = result.get('warm_observation') or {}
+        for workers in (result.get('terminal_workers'), warm.get('workers')):
+            if not isinstance(workers, dict):
+                continue
+            for role, prefix in (('asr', 'asr'), ('llm', 'server')):
+                worker = workers.get(role)
+                if worker is None:
+                    continue
+                if (not isinstance(worker, dict) or
+                    worker.get('exe_dev') != before[prefix + '_dev'] or worker.get('exe_ino') != before[prefix + '_ino']):
+                    raise ValueError('CUDA worker generation mismatch')
+                if role == 'llm':
+                    saw_llama = True
+    if not saw_llama:
+        raise ValueError('CUDA managed worker not observed')
+    return True
+
+
+def validate_cuda_worker_observations(collection):
+    """Observe each successful worker/socket generation during one of its requests."""
+    provenance = collection['provenance']
+    samples = collection['process_samples']
+    starts = [sample['started_ns'] for sample in samples]
+    if starts != sorted(starts):
+        raise ValueError('invalid process observation ordering')
+    observed = set()
+    required = set()
+    for result in collection['results']:
+        if (result.get('mode') != 'dictation' or result.get('status') != 'delivered' or
+            result.get('fallback_reason') is not None or result.get('fallback_chunks') != 0):
+            continue
+        workers, sockets = result['terminal_workers'], result['terminal_sockets']
+        key = tuple(workers[role][field] for role in ('asr', 'llm') for field in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')) + tuple(
+            sockets[role][field] for role in ('asr', 'llm') for field in ('dev', 'ino'))
+        required.add(key)
+        if key in observed:
+            continue
+        begin, end = result.get('pretrigger_monotonic_ns'), result.get('terminal_monotonic_ns')
+        if type(begin) is not int or type(end) is not int or begin >= end:
+            raise ValueError('CUDA request interval missing')
+        for sample in samples[bisect.bisect_left(starts, begin):]:
+            if sample['started_ns'] > end:
+                break
+            if sample.get('complete') is not True or sample['monotonic_ns'] > end:
+                continue
+            processes = sample.get('processes')
+            if not isinstance(processes, list) or not processes or processes[0].get('pid') in (workers['asr']['pid'], workers['llm']['pid']):
+                continue
+            matches = True
+            for role in ('asr', 'llm'):
+                worker = workers[role]
+                found = [p for p in processes if p.get('pid') == worker['pid']]
+                if (len(found) != 1 or any(found[0].get(field) != worker[field] for field in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')) or
+                    any(found[0].get(field) != provenance[field] for field in ('uid', 'userns_inode', 'netns_inode')) or
+                    sample.get('sockets', {}).get(role + '.sock') != sockets[role]):
+                    matches = False
+                    break
+            if matches:
+                observed.add(key)
+                break
+    if not required or required != observed:
+        raise ValueError('CUDA worker launch not independently observed')
+    return True
+
+
+def cuda_residency_evidence(collection, gpu_uuid, *, required=True):
+    """Return a same-sample two-worker peak bracketed by stable process observations."""
+    provenance = collection['provenance']
+    if provenance.get('gpu_uuid') != gpu_uuid:
+        raise ValueError('GPU identity mismatch')
+    process_samples = collection['process_samples']
+    gpu_samples = collection['gpu_samples']
+    requests, results = collection['requests'], collection['results']
+    if len(requests) != len(results) or not process_samples or not gpu_samples:
+        raise ValueError('missing residency observations')
+    starts = [sample['started_ns'] for sample in process_samples]
+    ends = [sample['monotonic_ns'] for sample in process_samples]
+    if (any(type(a) is not int or type(b) is not int or a > b for a, b in zip(starts, ends)) or
+        starts != sorted(starts) or ends != sorted(ends) or
+        any(end > start for end, start in zip(ends, starts[1:]))):
+        raise ValueError('invalid process intervals')
+
+    def stable(sample, warm):
+        if sample.get('complete') is not True:
+            return False
+        for role in ('asr', 'llm'):
+            worker = warm['workers'][role]
+            matches = [p for p in sample['processes'] if p.get('pid') == worker['pid']]
+            if len(matches) != 1 or any(matches[0].get(k) != worker[k] for k in ('pid', 'start_ticks', 'exe_dev', 'exe_ino')):
+                return False
+            if any(matches[0].get(k) != provenance[k] for k in ('uid', 'userns_inode', 'netns_inode')):
+                return False
+            if sample['sockets'].get(role + '.sock') != warm['sockets'][role]:
+                return False
+        return True
+
+    peak = 0
+    for request, result in zip(requests, results):
+        if (request.get('id') != result.get('utterance_id') or request.get('mode') != 'dictation' or
+            request.get('cohort') != 'warm' or result.get('cohort') != 'warm' or result.get('mode') != 'dictation' or
+            result.get('status') != 'delivered' or result.get('fallback_reason') is not None or
+            result.get('fallback_chunks') != 0):
+            continue
+        warm = result.get('warm_observation')
+        try:
+            validate_warm_observation(warm, provenance['uid'])
+            if result.get('terminal_workers') != warm['workers'] or result.get('terminal_sockets') != warm['sockets']:
+                continue
+            stop, terminal, duration = result['stop_monotonic_ns'], result['terminal_monotonic_ns'], result['stop_to_stage2_done_us']
+            if any(type(x) is not int for x in (stop, terminal, duration)) or duration <= 0:
+                continue
+            end_active = min(terminal, stop + duration * 1000)
+            for gpu in gpu_samples:
+                start, end = gpu['start_ns'], gpu['end_ns']
+                if (type(start) is not int or type(end) is not int or not stop <= start < end <= end_active or
+                    gpu.get('product_name') != 'NVIDIA GeForce RTX 2050'):
+                    continue
+                before = bisect.bisect_right(ends, start) - 1
+                after = bisect.bisect_left(starts, end)
+                if (before < 0 or after >= len(process_samples) or
+                    start - ends[before] > 250_000_000 or starts[after] - end > 250_000_000 or
+                    not stable(process_samples[before], warm) or not stable(process_samples[after], warm)):
+                    continue
+                allocations = gpu['process_bytes']
+                sizes = [allocations.get(str(warm['workers'][role]['pid'])) for role in ('asr', 'llm')]
+                device = gpu['device_bytes']
+                if any(type(size) is not int or size <= 0 for size in sizes) or type(device) is not int or sum(sizes) > device:
+                    continue
+                peak = max(peak, sum(sizes))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    if peak <= 0 and required:
+        raise ValueError('CUDA worker co-residency not observed')
+    return peak
+
+
 def _reference_memory(collections, used_collections, bench_runs, build):
     device_peak = owned_peak = active_rss = daemon_rss = 0
     for index in used_collections:
@@ -1763,16 +2094,25 @@ def _verify_reference_evidence(evidence):
     corpus = json.loads(corpus_path.read_text())
     validate_corpus(corpus)
     build = evidence['build']
-    if build.get('model_profile', 'cpu') != 'cpu':
-        raise ValueError('CUDA reference qualification is not yet supported')
+    profile = build.get('model_profile', 'cpu')
+    if profile not in ('cpu', 'cuda'):
+        raise ValueError('invalid reference model profile')
+    if profile == 'cuda' and ('prior_cpu' not in evidence or 'embedded_manifest_sha256' not in build):
+        raise ValueError('CUDA reference qualification evidence missing')
+    if profile == 'cpu' and (evidence.get('prior_cpu') is not None or 'embedded_manifest_sha256' in build or
+                             evidence.get('offline_models', {}).get('model_profile', 'cpu') != 'cpu' or
+                             any('generation_before' in c or 'generation_after' in c for c in evidence.get('collections', []))):
+        raise ValueError('CPU reference profile evidence mismatch')
     if (not re.fullmatch(r'AMD Ryzen 5 7535HS(?: with Radeon Graphics)?', build['hardware']['cpu_model']) or
         not re.fullmatch(r'[0-9a-f-]{36}', build['hardware']['boot_id'])):
         raise ValueError('reference CPU identity missing')
-    manifest_path = root / 'models/reference-models.toml'
-    artifacts = tomllib.loads(manifest_path.read_text())['artifacts']
+    manifest = selected_manifest(profile)
+    manifest_digest = hashlib.sha256(manifest).hexdigest()
+    artifacts = _manifest_rows(manifest)
     pins = {item['name']: item['sha256'] for item in artifacts}
     if (build['source_sha256'] != source_identity() or build['corpus_sha256'] != file_digest(corpus_path) or
-        build['manifest_sha256'] != file_digest(manifest_path) or build['artifacts'] != pins or
+        build['manifest_sha256'] != manifest_digest or build['artifacts'] != pins or
+        (profile == 'cuda' and build.get('embedded_manifest_sha256') != manifest_digest) or
         not re.fullmatch(r'[0-9a-f]{40}', build['revision']) or not isinstance(build.get('source_build_attestation'), str) or not build['source_build_attestation'].strip()):
         raise ValueError('source or artifact binding mismatch')
     executables = build['executables']
@@ -1795,6 +2135,18 @@ def _verify_reference_evidence(evidence):
         raise ValueError('missing collections')
     validate_unique_collections(collections)
     indexed = [_reference_collection(item, baseline, build) for item in collections]
+    if profile == 'cuda':
+        validate_prior_cpu_evidence(evidence['prior_cpu'], corpus, build)
+        validate_unique_collections(evidence['prior_cpu']['collections'] + collections)
+        asr_stat = os.stat(executable_paths['asr'])
+        for collection in collections:
+            if collection['provenance'].get('runner') != 'paced':
+                raise ValueError('CUDA reference requires paced collections')
+            validate_cuda_generation(collection, manifest_digest, pins)
+            validate_cuda_worker_observations(collection)
+            generation = collection['generation_before']
+            if (generation['asr_dev'], generation['asr_ino']) != (asr_stat.st_dev, asr_stat.st_ino):
+                raise ValueError('CUDA ASR executable identity mismatch')
     expected_golden, expected_bench = set(), set()
     for index, collection in enumerate(collections):
         for request in collection['requests']:
@@ -1828,7 +2180,9 @@ def _verify_reference_evidence(evidence):
     for ref in evidence['golden_refs']:
         collection, request, result = lookup(ref)
         case = cases[ref['case_id']]
-        if request.get('pcm_sha256') != case['pcm_sha256'] or request.get('pcm_bytes') != case['pcm_bytes'] or collection['provenance']['profile'] != case['profile'] or request.get('cohort') == 'prime':
+        if (request.get('pcm_sha256') != case['pcm_sha256'] or request.get('pcm_bytes') != case['pcm_bytes'] or
+            collection['provenance']['profile'] != case['profile'] or request.get('cohort') == 'prime' or
+            (profile == 'cuda' and (request.get('mode') != 'dictation' or result.get('mode') != 'dictation'))):
             raise ValueError('golden fixture binding mismatch')
         row = {**result, 'case_id': case['id'], 'pcm_sha256': request['pcm_sha256']}
         if 'eligibility_replay' in ref:
@@ -1846,14 +2200,16 @@ def _verify_reference_evidence(evidence):
     if faults.get('kind') != 'stage_faults' or faults.get('binary_sha256') != executables['stage_driver'] or faults.get('source_sha256') != file_digest(root / 'acceptance/m1/driver/src/main.rs'):
         raise ValueError('fault runner identity mismatch')
     a, b = faults['results']['at34c'], faults['results']['at43a']
-    at34_count = at34_token_count(a['input'], artifacts, (root / 'acceptance/m1/at34c-token-count.txt').read_bytes())
+    at34_count = at34_token_count(a['input'], _manifest_rows(selected_manifest('cpu')), (root / 'acceptance/m1/at34c-token-count.txt').read_bytes())
     if (a['asr_adapter'] != 'injected' or a['rule_asr_adapter'] != 'injected' or a['rule_fallback_chunks'] != 0 or a['rule_total_chunks'] != 1 or a['duration_ms'] < 60000 or a['profile'] != 'default' or a['input'] != AT34_TRANSCRIPT or a['rule_output'] != a['output'] or a['output'].strip() != AT34_TRANSCRIPT or not rule_safety(a['input'], a['output']) or a['requests'] != 0 or a['fallback_reason'] != 'llm_unavailable' or a['fallback_chunks'] != 1 or a['total_chunks'] != 1 or
         at34_count <= 300 or
         b['asr_adapter'] != 'injected' or b['output'] != b['rule_output'] or 'REJECTED_CANARY' in b['output'] or b['fallback_reason'] != 'truncated' or b['fallback_chunks'] < 1 or b['completion_requests'] != 1):
         raise ValueError('controlled stage fault failed')
     models = evidence['offline_models']; _digest_checked(models)
     if (models['kind'] != 'offline_models' or models['install_exit'] != 0 or models['verify_exit'] != 0 or
-        models['binary_sha256'] != executables['voldctl'] or models['pins_sha256'] != file_digest(manifest_path) or
+        models['binary_sha256'] != executables['voldctl'] or models['pins_sha256'] != manifest_digest or
+        models.get('model_profile', 'cpu') != profile or
+        (profile == 'cuda' and models.get('embedded_manifest_sha256') != manifest_digest) or
         not _unchanged_packet_counters(models['packet_before'], models['packet_after']) or models['namespace_baseline_digest'] != baseline['digest']):
         raise ValueError('offline install/verify failed')
     validate_namespace_baseline(baseline, models)
@@ -1893,7 +2249,22 @@ def _verify_reference_evidence(evidence):
     overall_completion = completion_report(dictation_runs, evidence.get('replay_pins'))
     try:
         timings = benchmark(bench_runs, evidence.get('replay_pins'))
-        memory = _reference_memory(collections, used_collections, bench_runs, build)
+        memory_runs = list(bench_runs)
+        memory_collections = set(used_collections)
+        if profile == 'cuda':
+            for index, collection in enumerate(collections):
+                if index in memory_collections:
+                    continue
+                for result in collection['results']:
+                    if result.get('cohort') != 'prime' and result.get('status') != 'cancelled':
+                        memory_runs.append({**result, 'id': f"{index}:{result['utterance_id']}"})
+                memory_collections.add(index)
+        memory = _reference_memory(collections, memory_collections, memory_runs, build)
+        if profile == 'cuda':
+            concurrent = max(cuda_residency_evidence(collection, build['gpu_uuid'], required=False) for collection in collections)
+            if concurrent <= 0:
+                raise ValueError('CUDA worker co-residency not observed')
+            memory['concurrent_worker_vram_sampled_peak_bytes'] = concurrent
     except (ValueError, KeyError, TypeError, IndexError):
         return {'reference_pass': False, 'status': 'missing benchmark observations', 'golden': golden, 'completion': overall_completion}
     try:
@@ -1945,7 +2316,7 @@ def _verify_reference_evidence(evidence):
             continue
         if decision['disposition'] == 'optimize': pending.append(name)
     accuracy_ok = golden['accuracy_pass'] and overall_completion['pass']
-    oq01_resolved = decisions.get('oq01') == '0.5B-cpu'
+    oq01_resolved = decisions.get('oq01') == ('1.5B-cuda' if profile == 'cuda' else '0.5B-cpu')
     if daemon_idle is None: unresolved.extend(('idle_daemon_rss_bytes', 'idle_tree_rss_bytes'))
     status = ('accuracy or completion failed' if not accuracy_ok else
               'owner decisions pending' if unresolved or not oq01_resolved else

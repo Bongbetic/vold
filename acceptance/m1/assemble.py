@@ -15,21 +15,39 @@ import harness
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ROLES = ('stream', 'paced', 'asr', 'voldctl', 'at49', 'gpu_monitor', 'stage_driver')
 
-def read_private(path):
+def read_private(path, budget=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'r') as stream:
         meta = os.fstat(stream.fileno())
         if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_size > 50_000_000:
             raise ValueError('unsafe observation file')
-        return json.load(stream)
+        raw = stream.buffer.read(50_000_001)
+        if len(raw) > 50_000_000:
+            raise ValueError('oversized observation file')
+        if budget is not None:
+            budget[0] -= len(raw)
+            if budget[0] < 0:
+                raise ValueError('aggregate inputs too large')
+        return json.loads(raw)
 
-def write_private(directory, name, value):
+def write_private(directory, name, value, limit=None):
     directory = harness._private_directory(directory)
     if pathlib.PurePath(name).name != name or name in ('.', '..'):
         raise ValueError('invalid output name')
     fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(value, stream, sort_keys=True, separators=(',', ':'), allow_nan=False); stream.write('\n')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            size = 0
+            encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False)
+            for part in encoder.iterencode(value):
+                data = part.encode('utf-8'); size += len(data)
+                if limit is not None and size + 1 > limit:
+                    raise ValueError('aggregate evidence too large')
+                stream.write(data)
+            stream.write(b'\n')
+    except Exception:
+        (directory / name).unlink(missing_ok=True)
+        raise
 
 def snapshot(args):
     paths = {role: str(getattr(args, role)) for role in ROLES}
@@ -57,17 +75,20 @@ def snapshot(args):
     if model_profile == 'cuda':
         if build['executables']['voldctl'] != before_cli: raise ValueError('model CLI changed')
         build['model_profile'] = model_profile
+        build['embedded_manifest_sha256'] = hashlib.sha256(manifest).hexdigest()
     if source != harness.source_identity() or revision != subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip():
         raise ValueError('source changed during snapshot')
     write_private(args.directory, args.output, build)
     print('private source and executable snapshot written')
 
 def assemble(args):
-    spec = read_private(args.plan)
-    build = read_private(spec['build'])
+    budget = [harness.MAX_EVIDENCE_BYTES]
+    def read(path): return read_private(path, budget=budget)
+    spec = read(args.plan)
+    build = read(spec['build'])
     if build['source_sha256'] != harness.source_identity():
         raise ValueError('source changed since build snapshot')
-    collections = [read_private(path) for path in spec['collections']]
+    collections = [read(path) for path in spec['collections']]
     harness.validate_unique_collections(collections)
     golden_refs, benchmark_refs = [], []
     for index, collection in enumerate(collections):
@@ -78,22 +99,33 @@ def assemble(args):
             if 'band' in request:
                 benchmark_refs.append({**ref, 'band':request['band']})
     package = {'schema':1, 'mode':'reference', 'build':build,
-               'namespace_baseline':read_private(spec['namespace_baseline']), 'collections':collections,
+               'namespace_baseline':read(spec['namespace_baseline']), 'collections':collections,
                'golden_refs':golden_refs, 'benchmark_refs':benchmark_refs,
-               'at33':read_private(spec['at33']), 'stage_faults':read_private(spec['stage_faults']),
-               'offline_models':read_private(spec['offline_models']), 'at49':read_private(spec['at49']),
-               'decisions':read_private(spec['decisions'])}
+               'at33':read(spec['at33']), 'stage_faults':read(spec['stage_faults']),
+               'offline_models':read(spec['offline_models']), 'at49':read(spec['at49']),
+               'decisions':read(spec['decisions'])}
+    if 'prior_cpu' in spec:
+        prior_spec = spec['prior_cpu']
+        prior_collections = [read(path) for path in prior_spec['collections']]
+        prior_refs = [{'collection': index, 'utterance_id': request['id'], 'case_id': request['case_id']}
+                      for index, collection in enumerate(prior_collections)
+                      for request in collection['requests'] if 'case_id' in request]
+        package['prior_cpu'] = {'build': read(prior_spec['build']),
+                                'namespace_baseline': read(prior_spec['namespace_baseline']),
+                                'offline_models': read(prior_spec['offline_models']),
+                                'collections': prior_collections, 'golden_refs': prior_refs,
+                                'executable_paths': prior_spec.get('executable_paths', {})}
     if 'idle_memory' in spec:
-        package['idle_memory'] = read_private(spec['idle_memory'])
+        package['idle_memory'] = read(spec['idle_memory'])
     if 'replay_pins' in spec:
-        package['replay_pins'] = read_private(spec['replay_pins'])
+        package['replay_pins'] = read(spec['replay_pins'])
         for item in spec.get('replays', []):
             refs = golden_refs if item['kind'] == 'golden' else benchmark_refs if item['kind'] == 'benchmark' else []
             matches = [ref for ref in refs if ref['collection'] == item['collection'] and ref['utterance_id'] == item['utterance_id']]
             if len(matches) != 1: raise ValueError('unmatched replay')
-            matches[0]['eligibility_replay'] = read_private(item['observation'])
+            matches[0]['eligibility_replay'] = read(item['observation'])
     package['digest'] = harness.record_digest(package)
-    write_private(args.directory, args.output, package)
+    write_private(args.directory, args.output, package, limit=harness.MAX_EVIDENCE_BYTES)
     result = harness.verify_evidence(package)
     print(json.dumps({'reference_pass':result['reference_pass'], 'status':result['status']}, sort_keys=True))
 

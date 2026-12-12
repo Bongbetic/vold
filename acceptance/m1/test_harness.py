@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import pathlib
 import os
@@ -78,6 +79,7 @@ class CorpusTests(unittest.TestCase):
                 record = harness.collect_offline_models('/usr/bin/true', home, source, {'digest':'baseline'}, 'cuda')
             self.assertEqual(record['pins_sha256'], hashlib.sha256(document).hexdigest())
             self.assertEqual(record['model_profile'], 'cuda')
+            self.assertEqual(record['embedded_manifest_sha256'], hashlib.sha256(document).hexdigest())
             self.assertEqual(calls[0][1:], ['models', 'install', '--cuda-qwen-1.5b', '--from-dir', str(source)])
             self.assertEqual(calls[1][1:], ['models', 'verify'])
 

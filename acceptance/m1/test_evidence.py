@@ -87,6 +87,63 @@ def synthetic_package():
     decisions={'oq01':'0.5B-cpu','oq03':{k:{'disposition':'accepted','owner':'schema test','measurement_digest':harness.record_digest({'name':k,'value':v})} for k,v in figs.items()}}
     return seal({'schema':1,'mode':'self_test','build':build,'namespace_baseline':base,'idle_memory':idle_memory,'collections':collections,'golden_refs':golden,'benchmark_refs':bench,'at33':rule,'stage_faults':faults,'offline_models':models,'at49':at49,'decisions':decisions})
 
+def synthetic_cuda_package():
+    package = synthetic_package()
+    prior = {key: copy.deepcopy(package[key]) for key in ('build', 'namespace_baseline', 'collections', 'offline_models', 'golden_refs')}
+    prior['build']['source_sha256'] = harness.source_identity(prior['build']['revision'])
+    prior['build']['hardware']['boot_id'] = '2' * 36
+    prior['offline_models']['boot_id'] = '2' * 36; seal(prior['offline_models'])
+    for collection in prior['collections']:
+        collection['provenance']['boot_id'] = '2' * 36
+        keep = {r['id'] for r in collection['requests'] if r.get('cohort') == 'prime' or 'case_id' in r}
+        collection['requests'] = [r for r in collection['requests'] if r['id'] in keep]
+        collection['results'] = [r for r in collection['results'] if r['utterance_id'] in keep]
+        seal(collection)
+    corpus = json.loads((ROOT/'acceptance/fixtures/golden/corpus.json').read_text())
+    number = next(c['id'] for c in corpus['clips'] if c['category'] == 'number')
+    ref = next(r for r in prior['golden_refs'] if r['case_id'] == number)
+    collection = prior['collections'][ref['collection']]
+    next(r for r in collection['results'] if r['utterance_id'] == ref['utterance_id'])['text'] = 'unrelated words'
+    seal(collection)
+    package['prior_cpu'] = prior
+    document = harness.selected_manifest('cuda'); digest = hashlib.sha256(document).hexdigest()
+    pins = {r['name']:r['sha256'] for r in tomllib.loads(document.decode())['artifacts']}
+    package['build'].update(model_profile='cuda',manifest_sha256=digest,embedded_manifest_sha256=digest,artifacts=pins)
+    package['offline_models'].update(model_profile='cuda',pins_sha256=digest,embedded_manifest_sha256=digest)
+    seal(package['offline_models'])
+    st = os.stat('/usr/bin/true'); server_st = os.stat('/usr/bin/false')
+    generation = {'model_profile':'cuda','manifest_sha256':digest,'server_sha256':pins['llama-server'],
+                  'server_dev':server_st.st_dev,'server_ino':server_st.st_ino,'asr_dev':st.st_dev,'asr_ino':st.st_ino}
+    workers = {'asr':{'pid':11,'start_ticks':10,'exe_dev':st.st_dev,'exe_ino':st.st_ino},
+               'llm':{'pid':12,'start_ticks':11,'exe_dev':server_st.st_dev,'exe_ino':server_st.st_ino}}
+    for index, collection in enumerate(package['collections']):
+        collection['generation_before'] = copy.deepcopy(generation); collection['generation_after'] = copy.deepcopy(generation)
+        socket_pair = {role:copy.deepcopy(collection['results'][0]['terminal_sockets'][role]) for role in ('asr','llm')}; socket_pair['llm']['ino'] += 1
+        for result in collection['results']:
+            if result.get('warm_observation'):
+                result['warm_observation'] = copy.deepcopy(result['warm_observation']); result['warm_observation']['workers'] = copy.deepcopy(workers); result['warm_observation']['sockets'] = copy.deepcopy(socket_pair)
+            if result['status'] == 'delivered':
+                result['terminal_workers'] = copy.deepcopy(workers)
+                result['terminal_sockets'] = copy.deepcopy(socket_pair)
+        for sample in collection['process_samples']:
+            sample['started_ns'] = sample['monotonic_ns'] - 1000
+            sample['processes'] = [dict(pid=10,start_ticks=9,exe_dev=st.st_dev,exe_ino=st.st_ino,uid=123,netns_inode=30,userns_inode=10,rss_bytes=524288)] + [dict(workers[r],uid=123,netns_inode=30,userns_inode=10,rss_bytes=262144) for r in ('asr','llm')]
+            sample['sockets'] = {'asr.sock':copy.deepcopy(collection['results'][0]['terminal_sockets']['asr']),
+                                 'llm.sock':copy.deepcopy(collection['results'][0]['terminal_sockets']['llm'])}
+        for sample in collection['gpu_samples']:
+            sample['process_bytes'] = {'11':4*1048576,'12':4*1048576}
+        if index == 0:
+            sample = copy.deepcopy(collection['gpu_samples'][0]);sample['start_ns']=1_110_000_000;sample['end_ns']=1_110_001_000
+            collection['gpu_samples'].insert(1,sample)
+        seal(collection)
+    package['idle_memory']['llama_sha256'] = pins['llama-server']; seal(package['idle_memory'])
+    root_rss = 524288
+    package['decisions']['oq03']['paced_root_rss_sampled_peak_bytes']['measurement_digest'] = harness.record_digest({'name':'paced_root_rss_sampled_peak_bytes','value':root_rss})
+    package['decisions']['oq01'] = '1.5B-cuda'
+    package['decisions']['oq03']['concurrent_worker_vram_sampled_peak_bytes'] = {
+        'disposition':'accepted','owner':'schema test','measurement_digest':harness.record_digest({'name':'concurrent_worker_vram_sampled_peak_bytes','value':8*1048576})}
+    return seal(package)
+
 def schema_only(package):
     try:
         with mock.patch('harness.validate_cold_observation', return_value=True):
@@ -107,8 +164,81 @@ class EvidenceSchemaTests(unittest.TestCase):
             document = harness.selected_manifest('cuda')
             self.assertEqual(build['model_profile'], 'cuda')
             self.assertEqual(build['manifest_sha256'], hashlib.sha256(document).hexdigest())
+            self.assertEqual(build['embedded_manifest_sha256'], hashlib.sha256(document).hexdigest())
             self.assertEqual(build['artifacts'], {row['name']: row['sha256'] for row in tomllib.loads(document.decode())['artifacts']})
             check.assert_called_once_with('/usr/bin/true', 'cuda')
+
+    def test_prior_cpu_trigger_requires_source_bound_real_accuracy_failure(self):
+        package = synthetic_package()
+        prior = {key: copy.deepcopy(package[key]) for key in ('build', 'namespace_baseline', 'collections', 'offline_models', 'golden_refs')}
+        prior['build']['source_sha256'] = harness.source_identity(prior['build']['revision'])
+        for collection in prior['collections']:
+            keep = {r['id'] for r in collection['requests'] if r.get('cohort') == 'prime' or 'case_id' in r}
+            collection['requests'] = [r for r in collection['requests'] if r['id'] in keep]
+            collection['results'] = [r for r in collection['results'] if r['utterance_id'] in keep]
+            seal(collection)
+        corpus = json.loads((ROOT / 'acceptance/fixtures/golden/corpus.json').read_text())
+        target = next(ref for ref in prior['golden_refs'] if corpus['clips'][int(ref['case_id'][1:]) - 1]['category'] == 'number')
+        result = next(r for r in prior['collections'][target['collection']]['results'] if r['utterance_id'] == target['utterance_id'])
+        result['text'] = 'unrelated words'
+        seal(prior['collections'][target['collection']])
+        self.assertTrue(harness.validate_prior_cpu_evidence(prior, corpus, package['build']))
+        for change in ('source', 'offline', 'cpu_profile', 'duplicate', 'no_accuracy', 'fallback', 'cpu_model', 'gpu', 'revision', 'command', 'cuda_generation', 'cuda_embedded'):
+            bad = copy.deepcopy(prior)
+            collection = bad['collections'][target['collection']]
+            row = next(r for r in collection['results'] if r['utterance_id'] == target['utterance_id'])
+            if change == 'source': bad['build']['source_sha256'] = '0' * 64
+            elif change == 'offline': bad['offline_models']['pins_sha256'] = '0' * 64; seal(bad['offline_models'])
+            elif change == 'cpu_profile': bad['build']['model_profile'] = 'cuda'
+            elif change == 'duplicate': bad['golden_refs'].append(copy.deepcopy(target))
+            elif change == 'cpu_model': bad['build']['hardware']['cpu_model'] = 'wrong CPU'
+            elif change == 'gpu': bad['build']['gpu_uuid'] = 'GPU-bbbb'
+            elif change == 'revision': bad['build']['revision'] = '0' * 40
+            elif change == 'cuda_generation': collection['generation_before'] = {'model_profile':'cuda'}; seal(collection)
+            elif change == 'cuda_embedded': bad['offline_models']['embedded_manifest_sha256'] = bad['build']['manifest_sha256']; seal(bad['offline_models'])
+            elif change == 'command':
+                request = next(r for r in collection['requests'] if r['id'] == target['utterance_id'])
+                request['mode'] = row['mode'] = 'command'; seal(collection)
+            elif change == 'no_accuracy': row['text'] = corpus['clips'][int(target['case_id'][1:]) - 1]['oracle']; seal(collection)
+            else: row['fallback_chunks'] = 1; seal(collection)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                harness.validate_prior_cpu_evidence(bad, corpus, package['build'])
+
+    def test_complete_cuda_package_preserves_all_gates_and_rejects_relabeling(self):
+        package = synthetic_cuda_package()
+        self.assertTrue(schema_only(package)['reference_pass'])
+        for change in ('prior', 'embedded', 'offline', 'generation', 'resident', 'owner', 'cpu_relabel', 'golden_monitor', 'golden_runner', 'golden_command', 'reused_history', 'unobserved_worker', 'terminal_identity', 'root_alias'):
+            bad = copy.deepcopy(package)
+            if change == 'prior': bad.pop('prior_cpu')
+            elif change == 'embedded': bad['build']['embedded_manifest_sha256'] = '0' * 64
+            elif change == 'offline': bad['offline_models']['model_profile'] = 'cpu'; seal(bad['offline_models'])
+            elif change == 'generation': bad['collections'][0]['generation_after']['server_ino'] += 1; seal(bad['collections'][0])
+            elif change == 'resident':
+                for collection in bad['collections']:
+                    for sample in collection['gpu_samples']: sample['process_bytes']['12'] = 0
+                    seal(collection)
+            elif change == 'owner': bad['decisions']['oq01'] = '0.5B-cpu'
+            elif change == 'golden_monitor': bad['collections'][1]['provenance']['gpu_monitor_sha256'] = '0' * 64; seal(bad['collections'][1])
+            elif change == 'golden_runner': bad['collections'][1]['provenance']['runner'] = 'stream'; seal(bad['collections'][1])
+            elif change == 'reused_history':
+                bad['prior_cpu']['build']['hardware']['boot_id'] = bad['build']['hardware']['boot_id']
+                bad['prior_cpu']['offline_models']['boot_id'] = bad['build']['hardware']['boot_id']; seal(bad['prior_cpu']['offline_models'])
+                for col in bad['prior_cpu']['collections']: col['provenance']['boot_id'] = bad['build']['hardware']['boot_id']; seal(col)
+            elif change == 'unobserved_worker':
+                for sample in bad['collections'][1]['process_samples']: sample['processes'] = [p for p in sample['processes'] if p['pid'] != 12]
+                seal(bad['collections'][1])
+            elif change == 'terminal_identity':
+                row = next(r for r in bad['collections'][1]['results'] if r.get('cohort') == 'warm')
+                row['terminal_workers']['llm']['start_ticks'] += 1; seal(bad['collections'][1])
+            elif change == 'root_alias':
+                for sample in bad['collections'][1]['process_samples']: sample['processes'][0]['pid'] = 11
+                seal(bad['collections'][1])
+            elif change == 'golden_command':
+                ref = bad['golden_refs'][0]; col = bad['collections'][ref['collection']]
+                next(r for r in col['requests'] if r['id'] == ref['utterance_id'])['mode'] = 'command'
+                next(r for r in col['results'] if r['utterance_id'] == ref['utterance_id'])['mode'] = 'command'; seal(col)
+            else: bad['build']['model_profile'] = 'cpu'
+            with self.subTest(change=change): self.assertFalse(schema_only(seal(bad))['reference_pass'])
 
     def test_cuda_profile_alone_cannot_enable_reference_pass(self):
         package = synthetic_package()

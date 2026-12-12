@@ -12,9 +12,7 @@ try:
     if not path.is_file():
         print(json.dumps({'reference_pass': False, 'status': 'missing reference evidence'}, sort_keys=True))
         sys.exit(1)
-    if path.stat().st_size > 50_000_000:
-        raise ValueError('oversized evidence')
-    evidence = json.loads(path.read_text())
+    evidence = harness.read_bounded_evidence(path)
     result = harness.verify_evidence(evidence)
 except (OSError, ValueError, TypeError):
     result = {'reference_pass': False, 'status': 'invalid evidence'}

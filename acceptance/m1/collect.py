@@ -52,6 +52,7 @@ def main():
         stream.add_argument('--output', required=True)
         stream.add_argument('--gpu-monitor', type=pathlib.Path)
         stream.add_argument('--gpu-uuid')
+        stream.add_argument('--model-profile', choices=('cpu', 'cuda'), default='cpu')
         if action == 'paced':
             stream.add_argument('--dictionary', required=True, type=pathlib.Path)
     args = parser.parse_args()
@@ -132,7 +133,7 @@ def main():
     baseline = json.loads(args.namespace_baseline.read_text())
     data = harness.collect_stream(args.binary, args.home, args.runtime, args.asr, args.profile, requests, directory, 'reference', baseline,
                                   runner=args.action, dictionary=getattr(args, 'dictionary', None),
-                                  gpu_binary=args.gpu_monitor, gpu_uuid=args.gpu_uuid)
+                                  gpu_binary=args.gpu_monitor, gpu_uuid=args.gpu_uuid, model_profile=args.model_profile)
     data['digest'] = harness.record_digest(data)
     fd = os.open(directory / args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as stream:
