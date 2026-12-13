@@ -252,6 +252,11 @@ impl ModelStore {
     pub fn verified_generation(&self) -> Result<super::VerifiedGeneration, ModelError> {
         super::transaction::verified_generation(self)
     }
+    /// Candidate-only equivalent verification with bounded parallel hashing.
+    #[cfg(feature = "granite-candidate")]
+    pub fn verified_generation_for_granite(&self) -> Result<super::VerifiedGeneration, ModelError> {
+        super::transaction::verified_generation_for_granite(self)
+    }
     pub fn verify(&self) -> Result<(), ModelError> {
         super::ModelProvisioner::verify(self, &self.manifest.artifacts)
     }

@@ -51,6 +51,17 @@ impl ProductionGeneration {
         })?;
         Ok(Self { guard })
     }
+    #[cfg(feature = "granite-candidate")]
+    pub(crate) fn granite(home: &Path) -> Result<Self, ProviderError> {
+        if !home.is_absolute() {
+            return Err(ProviderError::CudaInitFailed);
+        }
+        let store = ModelStore::production(home).map_err(|_| ProviderError::CudaInitFailed)?;
+        let guard = store
+            .verified_generation_for_granite()
+            .map_err(|_| ProviderError::CudaInitFailed)?;
+        Ok(Self { guard })
+    }
     #[cfg(test)]
     fn from_verified(guard: VerifiedGeneration) -> Self {
         Self { guard }

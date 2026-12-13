@@ -490,7 +490,7 @@ impl Candidate {
     fn ready(&mut self) -> Result<&mut Engine, ProviderError> {
         if self.engine.is_none() {
             let assets = Assets::load(&self.home).map_err(|_| ProviderError::CudaInitFailed)?;
-            let runtime = crate::native::runtime(&self.home, &self.view)?;
+            let runtime = crate::native::granite_runtime(&self.home, &self.view)?;
             let core = crate::cuda::init_core(&self.view.join("libonnxruntime.so.1.22.0"))?;
             let session = open_session(&assets.graph, assets.placement)?;
             runtime.verify_candidate()?;
@@ -500,7 +500,7 @@ impl Candidate {
                 _core: core,
             });
         }
-        crate::native::runtime(&self.home, &self.view)?.verify_candidate()?;
+        crate::native::granite_runtime(&self.home, &self.view)?.verify_candidate()?;
         self.engine.as_mut().ok_or(ProviderError::CudaInitFailed)
     }
 }
@@ -518,7 +518,7 @@ impl Adapter for Candidate {
         let engine = self.ready()?;
         let result = transcribe(&mut engine.session, &engine.decoder, pcm, cancel)
             .map_err(ProviderError::from);
-        crate::native::runtime(&self.home, &self.view)?.verify_candidate()?;
+        crate::native::granite_runtime(&self.home, &self.view)?.verify_candidate()?;
         result
     }
 }

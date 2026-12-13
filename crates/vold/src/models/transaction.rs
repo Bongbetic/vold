@@ -354,6 +354,22 @@ pub(super) fn verified_generation(store: &ModelStore) -> Result<VerifiedGenerati
     })
 }
 
+#[cfg(feature = "granite-candidate")]
+pub(super) fn verified_generation_for_granite(
+    store: &ModelStore,
+) -> Result<VerifiedGeneration, ModelError> {
+    let (parent, name) = parent(store)?;
+    let lock = Lock::take(&parent, false)?;
+    let dir = generation(&parent, name)?;
+    let files = open_exact_files_parallel(&dir, &store.manifest.artifacts)?;
+    Ok(VerifiedGeneration {
+        files,
+        _directory: dir,
+        _lock: lock,
+        profile: store.manifest.profile,
+    })
+}
+
 pub(super) fn install_selected(
     store: &ModelStore,
     source: &Path,
@@ -366,16 +382,7 @@ fn open_exact_files(
     dir: &File,
     pins: &[ModelArtifact],
 ) -> Result<Vec<(OsString, File)>, ModelError> {
-    // procfs exposes this already-open descriptor, not a user-supplied pathname.
-    let mut names = HashSet::new();
-    for entry in
-        fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|_| ModelError::Io)?
-    {
-        names.insert(entry.map_err(|_| ModelError::Io)?.file_name());
-    }
-    if names.len() != pins.len() || !pins.iter().all(|p| names.contains(p.path.as_os_str())) {
-        return Err(ModelError::Verification);
-    }
+    check_inventory(dir, pins)?;
     let mut files = Vec::with_capacity(pins.len());
     for pin in pins {
         let mut file = openat(
@@ -393,6 +400,100 @@ fn open_exact_files(
         files.push((pin.path.as_os_str().to_owned(), file));
     }
     Ok(files)
+}
+fn check_inventory(dir: &File, pins: &[ModelArtifact]) -> Result<(), ModelError> {
+    // procfs exposes this already-open descriptor, not a user-supplied pathname.
+    let mut names = HashSet::new();
+    for entry in
+        fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|_| ModelError::Io)?
+    {
+        names.insert(entry.map_err(|_| ModelError::Io)?.file_name());
+    }
+    if names.len() != pins.len() || !pins.iter().all(|p| names.contains(p.path.as_os_str())) {
+        return Err(ModelError::Verification);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "granite-candidate")]
+fn open_exact_files_parallel(
+    dir: &File,
+    pins: &[ModelArtifact],
+) -> Result<Vec<(OsString, File)>, ModelError> {
+    check_inventory(dir, pins)?;
+    let mut pending = Vec::with_capacity(pins.len());
+    for (index, pin) in pins.iter().enumerate() {
+        let file = openat(
+            dir,
+            pin.path.as_os_str(),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )
+        .map_err(|_| ModelError::Verification)?;
+        private_file_mode(&file, artifact_mode(pin))?;
+        let size = file.metadata().map_err(|_| ModelError::Io)?.len();
+        pending.push((size, index, pin, file));
+    }
+    if pending.is_empty() {
+        return Err(ModelError::Verification);
+    }
+    pending.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4)
+        .min(pending.len());
+    let mut groups: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut bytes = vec![0u128; workers];
+    for item in pending {
+        let i = (0..workers)
+            .min_by_key(|&i| (bytes[i], i))
+            .ok_or(ModelError::Verification)?;
+        bytes[i] += item.0 as u128;
+        groups[i].push(item);
+    }
+    let mut results = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut failed = false;
+        for group in groups {
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut completed = Vec::with_capacity(group.len());
+                for (_, index, pin, mut file) in group {
+                    if !hash_file(&file, pin)? {
+                        return Err(ModelError::Verification);
+                    }
+                    file.rewind().map_err(|_| ModelError::Io)?;
+                    completed.push((index, pin.path.as_os_str().to_owned(), file));
+                }
+                Ok::<_, ModelError>(completed)
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let mut completed = Vec::new();
+        for h in handles {
+            match h.join() {
+                Ok(Ok(mut group)) => completed.append(&mut group),
+                _ => failed = true,
+            }
+        }
+        if failed {
+            Err(ModelError::Verification)
+        } else {
+            Ok(completed)
+        }
+    })?;
+    if results.len() != pins.len() {
+        return Err(ModelError::Verification);
+    }
+    results.sort_by_key(|(index, _, _)| *index);
+    Ok(results
+        .into_iter()
+        .map(|(_, name, file)| (name, file))
+        .collect())
 }
 pub(super) fn list(store: &ModelStore) -> Result<Vec<ModelStatus<'_>>, ModelError> {
     let (parent, name) = parent(store)?;

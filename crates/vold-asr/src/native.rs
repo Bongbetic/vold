@@ -115,9 +115,10 @@ pub(crate) struct NativeRuntime {
     expected: HashMap<String, Identity>,
     required: HashSet<Identity>,
     ready: bool,
+    granite: bool,
 }
 impl NativeRuntime {
-    fn initialize(home: &Path, view: &Path) -> Self {
+    fn initialize(home: &Path, view: &Path, granite: bool) -> Self {
         let mut this = Self {
             generation: None,
             home: home.into(),
@@ -126,8 +127,16 @@ impl NativeRuntime {
             expected: HashMap::new(),
             required: HashSet::new(),
             ready: false,
+            granite,
         };
         let result = (|| -> Result<(), ProviderError> {
+            #[cfg(feature = "granite-candidate")]
+            let generation = if granite {
+                ProductionGeneration::granite(home)?
+            } else {
+                ProductionGeneration::production(home)?
+            };
+            #[cfg(not(feature = "granite-candidate"))]
             let generation = ProductionGeneration::production(home)?;
             for (index, name) in NATIVE_LIBRARIES.iter().enumerate() {
                 let path = generation
@@ -256,9 +265,24 @@ fn verify_system_mappings(
     Ok(())
 }
 pub(crate) fn runtime(home: &Path, view: &Path) -> Result<&'static NativeRuntime, ProviderError> {
+    runtime_with(home, view, false)
+}
+#[cfg(feature = "granite-candidate")]
+pub(crate) fn granite_runtime(
+    home: &Path,
+    view: &Path,
+) -> Result<&'static NativeRuntime, ProviderError> {
+    runtime_with(home, view, true)
+}
+fn runtime_with(
+    home: &Path,
+    view: &Path,
+    granite: bool,
+) -> Result<&'static NativeRuntime, ProviderError> {
     static RUNTIME: OnceLock<NativeRuntime> = OnceLock::new();
-    let runtime = RUNTIME.get_or_init(|| NativeRuntime::initialize(home, view));
-    if !runtime.ready || runtime.home != home || runtime.view != view {
+    let runtime = RUNTIME.get_or_init(|| NativeRuntime::initialize(home, view, granite));
+    if !runtime.ready || runtime.home != home || runtime.view != view || runtime.granite != granite
+    {
         return Err(ProviderError::CudaInitFailed);
     }
     runtime.verify()?;

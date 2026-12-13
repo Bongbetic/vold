@@ -22,6 +22,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - 2026-12-13: The owner selected Granite as the preferred ASR candidate for qualification and approved work on the remaining #9 blockers, including Stage 2. Parakeet remains the production default until a separately reviewed Granite increment and unchanged acceptance gates pass.
 - 2026-12-13: Granite's isolated candidate frontend and CTC decoder are CPU-parity checked against its pinned processor; they do not select a provider or qualify its graph, runtime placement, accuracy, or latency.
 - 2026-12-13: The optional `granite_candidate` worker is built only with the `granite-candidate` feature and reads its separately pinned artifacts from the private HOME candidate directory; it does not change the installed profile or default worker.
+- 2026-12-13: The optional Granite worker verifies the same locked model generation with bounded parallel hashing; the default worker retains serial verification.
 
 - 2026-12-12: The owner approved adding fruit-basket context to scored `g023` after the pinned generator produced identical audio for the original “three pears” and “three pairs.” [Unscored diagnostics](../acceptance/fixtures/golden/g023-diagnostics.json) preserve the original and contextual control. M1 accuracy requires a new integrated run against the revised corpus.
 

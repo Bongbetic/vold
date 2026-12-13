@@ -560,3 +560,66 @@ fn verified_generation_keeps_checked_files_open_and_blocks_writers() {
     ));
     fs::remove_dir_all(base).unwrap();
 }
+
+#[cfg(feature = "granite-candidate")]
+#[test]
+fn granite_generation_verifies_every_pin_and_keeps_lock_and_rewound_offsets() {
+    use std::{
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    };
+    use vold::models::ModelProvisioner;
+    let base = std::env::temp_dir().join(format!("vold-granite-generation-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = base.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("first.bin"), b"abc").unwrap();
+    fs::write(source.join("second.bin"), b"def").unwrap();
+    let root = base.join("models");
+    let mut store = ModelStore::new(&root, Manifest::parse(FIXTURE).unwrap());
+    let pins = Manifest::parse(FIXTURE).unwrap();
+    store.install_from_dir(&source, pins.artifacts()).unwrap();
+    let other = fs::File::open(&base).unwrap();
+    let generation = store.verified_generation_for_granite().unwrap();
+    assert_ne!(
+        unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    for (name, want) in [("first.bin", b"abc"), ("second.bin", b"def")] {
+        let fd = generation.artifact_fd(name.as_ref()).unwrap();
+        let mut got = Vec::new();
+        fs::File::from(fd.try_clone_to_owned().unwrap())
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, want);
+    }
+    drop(generation);
+    assert_eq!(
+        unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(other);
+    fs::write(root.join("second.bin"), b"bad").unwrap();
+    assert!(store.verified_generation_for_granite().is_err());
+    fs::write(root.join("second.bin"), b"def").unwrap();
+    fs::write(root.join("first.bin"), b"bad").unwrap();
+    assert!(store.verified_generation_for_granite().is_err());
+    fs::write(root.join("first.bin"), b"abc").unwrap();
+    fs::set_permissions(root.join("first.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.verified_generation_for_granite().is_err());
+    fs::set_permissions(root.join("first.bin"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(root.join("extra.bin"), b"extra").unwrap();
+    assert!(store.verified_generation_for_granite().is_err());
+    fs::remove_file(root.join("extra.bin")).unwrap();
+    fs::remove_file(root.join("first.bin")).unwrap();
+    std::os::unix::fs::symlink(source.join("first.bin"), root.join("first.bin")).unwrap();
+    assert!(store.verified_generation_for_granite().is_err());
+    let after_failure = fs::File::open(&base).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(after_failure.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(after_failure);
+    fs::remove_dir_all(base).unwrap();
+}

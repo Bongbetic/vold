@@ -5,7 +5,7 @@ edition = "2021"
 default-run = "vold-asr"
 
 [features]
-granite-candidate = []
+granite-candidate = ["vold/granite-candidate"]
 
 [[bin]]
 name = "granite_candidate"

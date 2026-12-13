@@ -16,6 +16,7 @@ pipewire = { version = "=0.9.2", optional = true }
 vold-contract.workspace = true
 
 [features]
+granite-candidate = []
 native-capture = ["dep:pipewire", "dep:ort"]
 pipewire = ["dep:pipewire"]
 ort = ["dep:ort"]
