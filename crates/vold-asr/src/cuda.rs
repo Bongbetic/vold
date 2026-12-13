@@ -54,6 +54,44 @@ fn preflight(path: &Path) -> Result<Library, ProviderError> {
     }
     Ok(library)
 }
+pub(crate) fn init_core(core_path: &Path) -> Result<Library, ProviderError> {
+    static INIT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let core = preflight(core_path).inspect_err(|_| {
+        diagnostic("core", "none");
+    })?;
+    {
+        let mut initialized = INIT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .map_err(|_| ProviderError::CudaInitFailed)?;
+        if let Some(existing) = initialized.as_ref() {
+            if existing != core_path {
+                return Err(ProviderError::CudaInitFailed);
+            }
+        } else {
+            let path = core_path.to_str().ok_or(ProviderError::CudaInitFailed)?;
+            // rc.10 moves the environment logger after passing a pointer to
+            // its builder field to ORT. Never install that custom logger.
+            if !ort::init_from(path).commit().map_err(|_| {
+                diagnostic("environment", "none");
+                ProviderError::CudaInitFailed
+            })? {
+                diagnostic("environment", "none");
+                return Err(ProviderError::CudaInitFailed);
+            }
+            // No model or user input has entered ORT yet. Session-specific
+            // loggers still collect placement; suppress ordinary global logs.
+            ort::environment::get_environment()
+                .map_err(|_| {
+                    diagnostic("environment", "none");
+                    ProviderError::CudaInitFailed
+                })?
+                .set_log_level(LogLevel::Fatal);
+            *initialized = Some(core_path.to_path_buf());
+        }
+    }
+    Ok(core)
+}
 fn capture_placement(
     capture: &Mutex<Option<PlacementGuard>>,
     kind: SessionKind,
@@ -209,14 +247,14 @@ fn session(path: &Path, kind: SessionKind) -> Result<Session, ProviderError> {
     })?;
     Ok(candidate)
 }
-fn init_error(error: &ort::Error) -> ProviderError {
+pub(crate) fn init_error(error: &ort::Error) -> ProviderError {
     match classify_ort(error, false) {
         DecoderError::CudaOom => ProviderError::CudaOom,
         _ => ProviderError::CudaInitFailed,
     }
 }
 // Backend diagnostics are never logged or exposed; recognize only CUDA's explicit allocation error.
-fn classify_ort(error: &ort::Error, cancelled: bool) -> DecoderError {
+pub(crate) fn classify_ort(error: &ort::Error, cancelled: bool) -> DecoderError {
     if cancelled {
         DecoderError::Cancelled
     } else if matches!(
@@ -249,7 +287,7 @@ fn matches_type(value: &ValueType, ty: Ty, dims: &[i64]) -> bool {
         _ => false,
     }
 }
-fn signature(
+pub(crate) fn signature(
     s: &Session,
     inputs: &[(&str, Ty, &[i64])],
     outputs: &[(&str, Ty, &[i64])],
@@ -306,50 +344,13 @@ impl CudaGraphs {
     /// Only trusted provisioning can supply the opaque generation; no public
     /// constructor exists yet. Global ORT initialization must be exclusive.
     pub fn open(generation: VerifiedGeneration) -> Result<Self, ProviderError> {
-        static INIT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
         if !generation.encoder.is_absolute()
             || !generation.decoder.is_absolute()
             || !generation.joiner.is_absolute()
         {
             return Err(ProviderError::CudaInitFailed);
         }
-        let core = preflight(&generation.core).inspect_err(|_| {
-            diagnostic("core", "none");
-        })?;
-        {
-            let mut initialized = INIT
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .map_err(|_| ProviderError::CudaInitFailed)?;
-            if let Some(existing) = initialized.as_ref() {
-                if existing != &generation.core {
-                    return Err(ProviderError::CudaInitFailed);
-                }
-            } else {
-                let path = generation
-                    .core
-                    .to_str()
-                    .ok_or(ProviderError::CudaInitFailed)?;
-                // rc.10 moves the environment logger after passing a pointer to
-                // its builder field to ORT. Never install that custom logger.
-                if !ort::init_from(path).commit().map_err(|_| {
-                    diagnostic("environment", "none");
-                    ProviderError::CudaInitFailed
-                })? {
-                    diagnostic("environment", "none");
-                    return Err(ProviderError::CudaInitFailed);
-                }
-                // No model or user input has entered ORT yet. Session-specific
-                // loggers still collect placement; suppress ordinary global logs.
-                ort::environment::get_environment()
-                    .map_err(|_| {
-                        diagnostic("environment", "none");
-                        ProviderError::CudaInitFailed
-                    })?
-                    .set_log_level(LogLevel::Fatal);
-                *initialized = Some(generation.core.clone());
-            }
-        }
+        let core = init_core(&generation.core)?;
         diagnostic("environment_ready", "none");
         let encoder = session(&generation.encoder, SessionKind::Encoder)?;
         let decoder = session(&generation.decoder, SessionKind::Decoder)?;

@@ -2,6 +2,15 @@
 name = "vold-asr"
 version = "0.1.0"
 edition = "2021"
+default-run = "vold-asr"
+
+[features]
+granite-candidate = []
+
+[[bin]]
+name = "granite_candidate"
+path = "src/bin/granite_candidate.rs"
+required-features = ["granite-candidate"]
 
 [dependencies]
 vold-contract.workspace = true

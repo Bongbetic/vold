@@ -182,6 +182,10 @@ impl CtcDecoder {
             bytes,
         })
     }
+    #[cfg(all(test, feature = "granite-candidate"))]
+    pub(crate) fn parse_test(data: &[u8]) -> Result<Self, DecoderError> {
+        Self::parse(data)
+    }
     pub fn decode(&self, ids: &[i64]) -> Result<String, DecoderError> {
         if ids.len() > MAX_IDS {
             return Err(DecoderError::InvalidGraphOutput);
