@@ -5,9 +5,17 @@ Never records raw transcripts, clipboard contents, or keystrokes (R4).
 """
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 import pathlib
+import shutil
+import stat
+import subprocess
 import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+DATA_CONTROL_PROTOCOLS = frozenset({'ext_data_control_v1', 'zwlr_data_control_v1'})
 
 WITHDRAWN_IDS = frozenset({'AT-06e', 'AT-06j', 'AT-37', 'AT-45a', 'AT-51'})
 CONDITIONAL_AT52_IDS = frozenset({'AT-52b', 'AT-52c', 'AT-52d', 'AT-52g'})
@@ -118,13 +126,107 @@ def verify_evidence(evidence):
     }
 
 
+def evaluate_preflight_summary(oq05_pass, doctor_exit_code, data_control, daemon_online, perms_ok, failing_checks):
+    preflight_pass = (
+        oq05_pass is True
+        and doctor_exit_code == 0
+        and data_control in DATA_CONTROL_PROTOCOLS
+        and perms_ok is True
+        and not failing_checks
+    )
+    return {
+        'preflight_pass': preflight_pass,
+        'oq05_pass': oq05_pass is True,
+        'doctor_exit_code': doctor_exit_code,
+        'data_control': data_control,
+        'daemon_online': daemon_online is True,
+        'runtime_perms_ok': perms_ok is True,
+        'failing_checks': list(failing_checks),
+    }
+
+
+def _check_runtime_perms():
+    xdg_runtime = os.environ.get('XDG_RUNTIME_DIR', '')
+    if not xdg_runtime:
+        return True
+    runtime_dir = pathlib.Path(xdg_runtime) / 'vold'
+    if not runtime_dir.exists():
+        return True
+    if runtime_dir.is_symlink() or stat.S_IMODE(runtime_dir.lstat().st_mode) != 0o700:
+        return False
+    for name in ('ctl.sock', 'events.sock'):
+        sock = runtime_dir / name
+        if sock.exists():
+            if sock.is_symlink() or stat.S_IMODE(sock.lstat().st_mode) != 0o600:
+                return False
+    return True
+
+
+def run_preflight():
+    oq05_path = ROOT / 'acceptance' / 'evidence' / 'desktop-probe' / 'evidence.json'
+    oq05_pass = False
+    if oq05_path.is_file():
+        spec = importlib.util.spec_from_file_location(
+            'desktop_probe', str(ROOT / 'acceptance' / 'desktop-probe' / 'probe.py')
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        try:
+            res = mod.verify_evidence(json.loads(oq05_path.read_text()))
+            oq05_pass = bool(res.get('oq05_pass'))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            oq05_pass = False
+
+    if shutil.which('voldctl'):
+        cmd = ['voldctl', 'doctor']
+    else:
+        cmd = ['cargo', 'run', '--quiet', '--locked', '--bin', 'voldctl', '--', 'doctor']
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        rc = proc.returncode
+        stdout = proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        rc = 1
+        stdout = ''
+
+    data_control = None
+    daemon_online = False
+    failing_checks = []
+    for line in stdout.splitlines():
+        if line.startswith('data_control='):
+            data_control = line.split('=', 1)[1].strip()
+        elif line.startswith('daemon_online='):
+            daemon_online = line.split('=', 1)[1].strip().lower() == 'true'
+        elif ': fail' in line:
+            failing_checks.append(line.split(':', 1)[0].strip())
+
+    config_ok = (ROOT / 'config' / 'reference.toml').is_file()
+    if not config_ok:
+        failing_checks.append('config/reference.toml')
+    perms_ok = _check_runtime_perms()
+    return evaluate_preflight_summary(
+        oq05_pass=oq05_pass,
+        doctor_exit_code=rc,
+        data_control=data_control,
+        daemon_online=daemon_online,
+        perms_ok=perms_ok,
+        failing_checks=failing_checks,
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='V.O.L.D M2 acceptance evidence verifier')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--verify', metavar='EVIDENCE_JSON')
     group.add_argument('--self-test', action='store_true')
     group.add_argument('--list-ids', action='store_true')
+    group.add_argument('--preflight', action='store_true')
     args = parser.parse_args(argv)
+
+    if args.preflight:
+        summary = run_preflight()
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if summary['preflight_pass'] else 1
 
     if args.list_ids:
         print(json.dumps({

@@ -12,11 +12,14 @@ case "${1:-}" in
     EVIDENCE="${2:-$ROOT/.bong/evidence/m2-acceptance.json}"
     exec python3 "$HERE/harness.py" --verify "$EVIDENCE"
     ;;
+  --preflight)
+    exec python3 "$HERE/harness.py" --preflight
+    ;;
   --list-ids)
     exec python3 "$HERE/harness.py" --list-ids
     ;;
   *)
-    echo "usage: $0 --self-test | --verify-evidence [PATH] | --list-ids" >&2
+    echo "usage: $0 --self-test | --preflight | --verify-evidence [PATH] | --list-ids" >&2
     exit 2
     ;;
 esac

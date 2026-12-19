@@ -80,6 +80,16 @@ class M2HarnessTests(unittest.TestCase):
         ev = make_evidence(False, {'AT-52b': 'not_applicable'})
         self.assertTrue(harness.verify_evidence(ev)['m2_pass'])
 
+    def test_evaluate_preflight_summary(self):
+        ok = harness.evaluate_preflight_summary(True, 0, 'ext_data_control_v1', True, True, [])
+        self.assertTrue(ok['preflight_pass'])
+        bad_proto = harness.evaluate_preflight_summary(True, 0, None, True, True, [])
+        self.assertFalse(bad_proto['preflight_pass'])
+        bad_doctor = harness.evaluate_preflight_summary(True, 1, 'ext_data_control_v1', False, True, ['ptt_evdev'])
+        self.assertFalse(bad_doctor['preflight_pass'])
+        bad_perms = harness.evaluate_preflight_summary(True, 0, 'ext_data_control_v1', True, False, [])
+        self.assertFalse(bad_perms['preflight_pass'])
+
 
 if __name__ == '__main__':
     unittest.main()
