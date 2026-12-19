@@ -54,14 +54,16 @@
     "chunk_chars": 4,
     "chunk_delay_ms": 10,
     "measured_span_ms": 8128.0,
-    "reason": "wtype 4.48ms/char floor on Niri 26.04 plus 250x10ms mandatory chunk pause exceeds 5000ms; awaiting owner OQ-03/Q-002 disposition",
+    "owner_accepted": true,
+    "owner_disposition": "Accepted measured 8,128.0 ms Niri 26.04 / wtype floor under OQ-03 / Q-002 (2026-12-19)",
+    "reason": "Owner accepted measured 8,128.0 ms Niri 26.04 / wtype floor under OQ-03 / Q-002",
     "single_batched_wtype_10ms_pause_ms": 6944.2,
     "single_wtype_ghostty_ms": 4483.4,
     "single_wtype_gtk4_ms": 4470.9,
     "target_ms": 5000.0
   },
-  "digest": "cbe9d7baf7e9160e905c4155a54cb5ddf6c14d91b9276f5e8c9ec6f304c601c9",
-  "git_revision": "523d6fd6de1ae60a3316d6c7fe8688f6fb6fb394",
+  "digest": "d141f9cc8f2943c0fe44cbb695291f5203c5a5daa6f97ece663a0cb503aa2456",
+  "git_revision": "0121545499672a0e85e833a6fa56393757049ad6",
   "history_rows_when_disabled": 0,
   "host": {
     "cpu": "AMD Ryzen 5 7535HS",
@@ -78,10 +80,9 @@
     "html_exact": true,
     "plain_exact": true
   },
+  "owner_m2_exit_approved": true,
   "provenance": {
-    "failed_pending_owner_disposition": [
-      "AT-41"
-    ],
+    "failed_pending_owner_disposition": [],
     "live_reference_desktop": [
       "AT-01",
       "AT-03",
@@ -105,10 +106,14 @@
       "AT-35",
       "AT-36b",
       "AT-40",
+      "AT-41",
       "AT-45b",
       "AT-52a",
       "AT-54"
     ],
+    "owner_accepted_notes": {
+      "AT-41": "Owner accepted measured 8,128.0 ms Niri 26.04 / wtype floor under OQ-03 / Q-002 (2026-12-19)"
+    },
     "stubbed_or_single_monitor_integration": [
       "AT-02",
       "AT-04",
@@ -234,7 +239,7 @@
     "AT-38c": "pass",
     "AT-39": "pass",
     "AT-40": "pass",
-    "AT-41": "fail",
+    "AT-41": "pass",
     "AT-42": "pass",
     "AT-43b": "pass",
     "AT-44": "pass",

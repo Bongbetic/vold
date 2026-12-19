@@ -185,15 +185,17 @@ Item {
 
                 // Live 30 Hz RMS waveform (replaced by static level bar under reducedMotion).
                 Row {
+                    id: waveformRow
                     visible: root.model.show_waveform && !root.reducedMotion
                     spacing: 2
+                    Layout.preferredHeight: 16
                     Repeater {
                         model: 5
                         Rectangle {
                             width: 2
                             height: Math.max(4, Math.min(16, Math.round(4 + (root.model.rms * 12) * (0.6 + 0.4 * Math.abs(Math.sin(root.spinAngle * 0.05 + index))))))
                             color: Spec.TOKENS.accentListening
-                            anchors.verticalCenter: parent.verticalCenter
+                            y: (waveformRow.height - height) / 2
                         }
                     }
                 }
