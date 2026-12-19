@@ -1,4 +1,7 @@
 //! SQLite WAL persistence contract matching SRS §8.4 verbatim.
+pub mod sqlite;
+
+pub use sqlite::{normalize_key, SqliteStore};
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS dictionary (
@@ -69,6 +72,18 @@ pub enum StoreError {
     InvalidInput,
     Database(String),
 }
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("record not found"),
+            Self::InvalidInput => f.write_str("invalid store input"),
+            Self::Database(msg) => write!(f, "database error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
 
 pub trait VoldStore {
     fn dict_add(&mut self, spoken: &str, canonical: &str) -> Result<DictionaryRecord, StoreError>;
