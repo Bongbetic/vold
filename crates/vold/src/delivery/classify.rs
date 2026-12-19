@@ -7,7 +7,9 @@ pub const SECRET_CLIPBOARD_MIME: &str = "x-kde-passwordManagerHint";
 pub const SECRET_CLIPBOARD_VALUE: &[u8] = b"secret";
 
 /// Prefer `ext_data_control_v1` over `zwlr_data_control_v1`; fail closed if neither is advertised.
-pub fn select_data_control_protocol(advertised: &[&str]) -> Result<DataControlProtocol, DeliveryError> {
+pub fn select_data_control_protocol(
+    advertised: &[&str],
+) -> Result<DataControlProtocol, DeliveryError> {
     if advertised
         .iter()
         .any(|g| *g == "ext_data_control_manager_v1" || *g == "ext_data_control_v1")

@@ -149,7 +149,9 @@ impl DirectTyper for SystemDirectTyper {
             None => return Err(DeliveryError::BackendUnavailable),
         };
         if !status.success() {
-            return Err(DeliveryError::Io("direct-typing backend exited non-zero".into()));
+            return Err(DeliveryError::Io(
+                "direct-typing backend exited non-zero".into(),
+            ));
         }
         Ok(())
     }

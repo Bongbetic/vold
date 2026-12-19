@@ -68,7 +68,10 @@ pub fn is_ignored_layer(config: &PolicyConfig, namespace: &str) -> bool {
     if is_password_prompt_namespace(namespace) {
         return false;
     }
-    config.layer_ignore_namespaces.iter().any(|n| n == namespace)
+    config
+        .layer_ignore_namespaces
+        .iter()
+        .any(|n| n == namespace)
 }
 
 pub fn is_terminal_app(config: &PolicyConfig, app_id: &str) -> bool {
@@ -93,7 +96,11 @@ pub fn is_sensitive_window(
         }
     }
     if let Some(title) = window.title.as_deref() {
-        if compiled.blacklist_title_res.iter().any(|re| re.is_match(title)) {
+        if compiled
+            .blacklist_title_res
+            .iter()
+            .any(|re| re.is_match(title))
+        {
             return true;
         }
     }
@@ -110,7 +117,11 @@ pub fn select_profile(
     let app_id = window.app_id.as_deref().unwrap_or("");
     let title = window.title.as_deref().unwrap_or("");
 
-    for (rule, title_res) in config.profiles.iter().zip(compiled.profile_title_res.iter()) {
+    for (rule, title_res) in config
+        .profiles
+        .iter()
+        .zip(compiled.profile_title_res.iter())
+    {
         if !app_id.is_empty()
             && rule
                 .title_scope_app_ids

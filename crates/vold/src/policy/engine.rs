@@ -41,7 +41,10 @@ impl std::error::Error for PolicyError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandClipboardProbe {
-    Ready { text_tokens: usize, max_tokens: usize },
+    Ready {
+        text_tokens: usize,
+        max_tokens: usize,
+    },
     Empty,
     NonText,
     Sensitive,
@@ -244,7 +247,10 @@ impl PolicyEngine {
     }
 
     /// SRS §4.1 toggle handler: starts toggle recording in `Idle`/`CommandCopied`, stops in `ListeningToggle`, else `BUSY`.
-    pub fn handle_toggle(&mut self, snapshot: &SessionSnapshot) -> Result<AuthorizedEffect, (u64, State)> {
+    pub fn handle_toggle(
+        &mut self,
+        snapshot: &SessionSnapshot,
+    ) -> Result<AuthorizedEffect, (u64, State)> {
         if self.state == State::ListeningToggle {
             let id = self.active.as_ref().expect("active utterance").id;
             self.state = State::Transcribing;
@@ -286,11 +292,7 @@ impl PolicyEngine {
     pub fn handle_cancel(&mut self) -> (State, Option<AuthorizedEffect>, u8) {
         match self.state {
             State::Idle => (State::Idle, None, ExitCode::Success as u8),
-            State::CommandCopied => (
-                State::CommandCopied,
-                None,
-                ExitCode::AlreadyCommitted as u8,
-            ),
+            State::CommandCopied => (State::CommandCopied, None, ExitCode::AlreadyCommitted as u8),
             State::ListeningPtt
             | State::ListeningToggle
             | State::ListeningCmdDraft
@@ -318,11 +320,7 @@ impl PolicyEngine {
                 (State::StagingDispatch, None, ExitCode::Success as u8)
             }
             State::TypingInProgress => {
-                let chunks_typed = self
-                    .active
-                    .as_ref()
-                    .map(|a| a.chunks_typed)
-                    .unwrap_or(0);
+                let chunks_typed = self.active.as_ref().map(|a| a.chunks_typed).unwrap_or(0);
                 if let Some(active) = self.active.as_mut() {
                     active.latches.cancel_requested = true;
                 }
@@ -409,10 +407,7 @@ impl PolicyEngine {
                         if super::rules::is_ignored_layer(&self.config, &other.namespace) {
                             continue;
                         }
-                        if !matches!(
-                            other.interactivity,
-                            vold_contract::LayerInteractivity::None
-                        ) {
+                        if !matches!(other.interactivity, vold_contract::LayerInteractivity::None) {
                             active.latches.target_lost = true;
                             active.latches.sensitive = true;
                             active.latches.focus_invalidated = true;
@@ -589,11 +584,7 @@ impl PolicyEngine {
 
     /// Evaluate the Pre-Paste Gate (`REQ-INJ-05`) against active latches and live ownership status.
     pub fn evaluate_pre_paste_live(&mut self, ownership_lost: bool) -> PrePasteDecision {
-        let latches = self
-            .active
-            .as_ref()
-            .map(|a| a.latches)
-            .unwrap_or_default();
+        let latches = self.active.as_ref().map(|a| a.latches).unwrap_or_default();
         let decision = resolve_pre_paste_gate(PrePasteInput {
             ownership_lost,
             cancel_requested: latches.cancel_requested,

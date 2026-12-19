@@ -1,5 +1,7 @@
 //! Direct JSON-over-UDS client for Niri (`$NIRI_SOCKET`) with event-driven session cache.
-use super::{LayerSurfaceInfo, SessionCache, SessionSnapshot, SessionSource, SessionUpdate, WindowInfo};
+use super::{
+    LayerSurfaceInfo, SessionCache, SessionSnapshot, SessionSource, SessionUpdate, WindowInfo,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -205,7 +207,10 @@ impl NiriSessionClient {
         Ok(snapshot)
     }
 
-    pub fn poll_layers_if_due(&mut self, now: Instant) -> Result<Option<SessionUpdate>, SessionError> {
+    pub fn poll_layers_if_due(
+        &mut self,
+        now: Instant,
+    ) -> Result<Option<SessionUpdate>, SessionError> {
         if !self.cache.is_connected() || self.layer_events_seen {
             return Ok(None);
         }
@@ -288,13 +293,14 @@ impl NiriSessionClient {
         };
 
         self.cache.set_workspace_outputs(ws_outputs);
-        self.cache.apply_update(SessionUpdate::Snapshot(snapshot.clone()));
+        self.cache
+            .apply_update(SessionUpdate::Snapshot(snapshot.clone()));
         self.cache.set_windows(windows);
         self.last_layer_poll = Some(Instant::now());
 
         // Subscribe to EventStream on a dedicated socket.
-        let mut stream = UnixStream::connect(socket_path)
-            .map_err(|e| SessionError::Io(e.kind().to_string()))?;
+        let mut stream =
+            UnixStream::connect(socket_path).map_err(|e| SessionError::Io(e.kind().to_string()))?;
         stream
             .set_read_timeout(Some(self.config.read_timeout))
             .map_err(|e| SessionError::Io(e.kind().to_string()))?;
@@ -328,8 +334,8 @@ impl NiriSessionClient {
 
     fn send_query(&self, socket_path: &Path, request: &str) -> Result<Value, SessionError> {
         self.ipc_query_count.fetch_add(1, Ordering::Relaxed);
-        let mut stream = UnixStream::connect(socket_path)
-            .map_err(|e| SessionError::Io(e.kind().to_string()))?;
+        let mut stream =
+            UnixStream::connect(socket_path).map_err(|e| SessionError::Io(e.kind().to_string()))?;
         stream
             .set_read_timeout(Some(self.config.read_timeout))
             .map_err(|e| SessionError::Io(e.kind().to_string()))?;
@@ -379,7 +385,10 @@ impl NiriSessionClient {
         }
         if let Some(act_ev) = obj.get("WorkspaceActivated") {
             if let Some(id) = act_ev.get("id").and_then(Value::as_u64) {
-                let focused = act_ev.get("focused").and_then(Value::as_bool).unwrap_or(false);
+                let focused = act_ev
+                    .get("focused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if focused {
                     if let Some(out) = self.cache.workspace_output(id) {
                         updates.push(SessionUpdate::OutputFocusChanged(out.to_string()));

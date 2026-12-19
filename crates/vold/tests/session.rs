@@ -58,7 +58,9 @@ impl MockNiriServer {
                     break;
                 }
                 if let Ok((mut stream, _)) = listener.accept() {
-                    stream.set_read_timeout(Some(Duration::from_millis(50))).ok();
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .ok();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -167,7 +169,10 @@ fn niri_client_hydrates_snapshot_and_uses_focused_window_output() {
     // SRS §6: focused window's output wins over focused_output.
     assert_eq!(client.active_output(), "DP-1");
     assert_eq!(snap.mapped_layers.len(), 1);
-    assert_eq!(snap.mapped_layers[0].interactivity, LayerInteractivity::None);
+    assert_eq!(
+        snap.mapped_layers[0].interactivity,
+        LayerInteractivity::None
+    );
 
     // AT-57: 20 consecutive snapshot reads during typing emit zero IPC queries.
     let before_queries = client.ipc_query_count();
@@ -187,7 +192,13 @@ fn niri_client_hydrates_snapshot_and_uses_focused_window_output() {
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
         if client.next_update().unwrap().is_some()
-            && client.snapshot().unwrap().focused_window.as_ref().map(|w| w.id) == Some(20)
+            && client
+                .snapshot()
+                .unwrap()
+                .focused_window
+                .as_ref()
+                .map(|w| w.id)
+                == Some(20)
         {
             break;
         }

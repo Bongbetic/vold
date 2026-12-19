@@ -77,7 +77,10 @@ pub fn matches_ptt_device(desc: &PttDeviceDescriptor, cfg: &PttConfig) -> Result
     if !desc.supports_key {
         return Ok(false);
     }
-    if cfg.exclude_vid_pid.contains(&(desc.vendor_id, desc.product_id)) {
+    if cfg
+        .exclude_vid_pid
+        .contains(&(desc.vendor_id, desc.product_id))
+    {
         return Ok(false);
     }
     let name_lower = desc.name.to_ascii_lowercase();
@@ -88,8 +91,8 @@ pub fn matches_ptt_device(desc: &PttDeviceDescriptor, cfg: &PttConfig) -> Result
     {
         return Ok(false);
     }
-    let pattern = Pattern::new(&cfg.device_match)
-        .map_err(|e| PttError::InvalidPattern(e.msg.to_string()))?;
+    let pattern =
+        Pattern::new(&cfg.device_match).map_err(|e| PttError::InvalidPattern(e.msg.to_string()))?;
     let opts = MatchOptions {
         case_sensitive: false,
         require_literal_separator: false,
@@ -155,7 +158,12 @@ impl PttFilter {
     }
 
     /// Process a single raw key event. Unrelated keys and key repeats (`value == 2`) are dropped silently.
-    pub fn handle_key_event(&mut self, device_id: &str, key_code: u16, value: i32) -> Option<PttEvent> {
+    pub fn handle_key_event(
+        &mut self,
+        device_id: &str,
+        key_code: u16,
+        value: i32,
+    ) -> Option<PttEvent> {
         if !self.attached_devices.contains(device_id) || key_code != self.config.key_code {
             return None;
         }

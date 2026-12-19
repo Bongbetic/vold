@@ -430,7 +430,9 @@ fn per_chunk_gate_and_command_clip_guards() {
     assert!(PolicyEngine::needs_pending_restore_flush(Mode::CommandClip));
     assert!(!PolicyEngine::needs_pending_restore_flush(Mode::Ptt));
     assert!(!PolicyEngine::needs_pending_restore_flush(Mode::Toggle));
-    assert!(!PolicyEngine::needs_pending_restore_flush(Mode::CommandDraft));
+    assert!(!PolicyEngine::needs_pending_restore_flush(
+        Mode::CommandDraft
+    ));
     assert!(matches!(
         engine.evaluate_trigger_for_command_clip(
             &ok,

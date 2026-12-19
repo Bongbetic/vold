@@ -107,7 +107,9 @@ impl SessionCache {
     }
 
     pub fn workspace_output(&self, workspace_id: u64) -> Option<&str> {
-        self.workspace_outputs.get(&workspace_id).map(String::as_str)
+        self.workspace_outputs
+            .get(&workspace_id)
+            .map(String::as_str)
     }
 
     pub fn set_windows(&mut self, windows: Vec<WindowInfo>) {

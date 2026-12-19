@@ -27,8 +27,7 @@ const TEXT_MIMES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "UTF8_ST
 
 /// Probe advertised Wayland data-control protocols on `$WAYLAND_DISPLAY` in preference order.
 pub fn probe_data_control_protocols() -> Result<Vec<DataControlProtocol>, DeliveryError> {
-    let conn = Connection::connect_to_env()
-        .map_err(|_| DeliveryError::ProtocolUnavailable)?;
+    let conn = Connection::connect_to_env().map_err(|_| DeliveryError::ProtocolUnavailable)?;
     let display = conn.display();
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -99,7 +98,9 @@ fn emit_paste_command(shortcut: PasteShortcut) -> Result<(), DeliveryError> {
             .status()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Wtype), PasteShortcut::CtrlShiftV) => Command::new("wtype")
-            .args(["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"])
+            .args([
+                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
+            ])
             .status()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Ydotool), PasteShortcut::CtrlV) => Command::new("ydotool")
@@ -227,21 +228,18 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         {
             match interface.as_str() {
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
-                        name,
-                        version.min(1),
-                        qh,
-                        (),
-                    ));
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(1), qh, ()));
                 }
                 "ext_data_control_manager_v1" if state.ext_manager.is_none() => {
                     state.ext_manager = Some(
-                        registry.bind::<ext_data_control_manager_v1::ExtDataControlManagerV1, _, _>(
-                            name,
-                            version.min(1),
-                            qh,
-                            (),
-                        ),
+                        registry
+                            .bind::<ext_data_control_manager_v1::ExtDataControlManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ),
                     );
                 }
                 "zwlr_data_control_manager_v1" if state.wlr_manager.is_none() => {
@@ -363,7 +361,11 @@ impl Dispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for WaylandS
         _qh: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.offer_mimes.entry(proxy.id()).or_default().push(mime_type);
+            state
+                .offer_mimes
+                .entry(proxy.id())
+                .or_default()
+                .push(mime_type);
         }
     }
 }
@@ -378,7 +380,11 @@ impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for Waylan
         _qh: &QueueHandle<Self>,
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.offer_mimes.entry(proxy.id()).or_default().push(mime_type);
+            state
+                .offer_mimes
+                .entry(proxy.id())
+                .or_default()
+                .push(mime_type);
         }
     }
 }
@@ -436,8 +442,7 @@ pub struct WaylandClipboardAdapter {
 
 impl WaylandClipboardAdapter {
     pub fn connect() -> Result<Self, DeliveryError> {
-        let conn = Connection::connect_to_env()
-            .map_err(|_| DeliveryError::ProtocolUnavailable)?;
+        let conn = Connection::connect_to_env().map_err(|_| DeliveryError::ProtocolUnavailable)?;
         let display = conn.display();
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -832,7 +837,8 @@ impl ClipboardAdapter for MockClipboardAdapter {
         self.current_payloads.clear();
         for p in &snapshot.payloads {
             self.current_mimes.push(p.mime.clone());
-            self.current_payloads.insert(p.mime.clone(), p.bytes.clone());
+            self.current_payloads
+                .insert(p.mime.clone(), p.bytes.clone());
         }
         self.write_count += 1;
         Ok(())

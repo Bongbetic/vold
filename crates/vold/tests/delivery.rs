@@ -32,7 +32,10 @@ impl DirectTyper for RecordingTyper {
 #[test]
 fn protocol_selection_prefers_ext_over_wlr_and_fails_closed() {
     assert_eq!(
-        select_data_control_protocol(&["zwlr_data_control_manager_v1", "ext_data_control_manager_v1"]),
+        select_data_control_protocol(&[
+            "zwlr_data_control_manager_v1",
+            "ext_data_control_manager_v1"
+        ]),
         Ok(DataControlProtocol::ExtDataControlV1)
     );
     assert_eq!(
@@ -62,7 +65,10 @@ fn mime_classification_secret_detection_and_snapshot_limit() {
         ClipboardClass::Restorable
     );
     assert!(has_text_mime(&browser_offer));
-    assert!(!is_secret_offer(&browser_offer, &cfg.secret_clipboard_mimes));
+    assert!(!is_secret_offer(
+        &browser_offer,
+        &cfg.secret_clipboard_mimes
+    ));
 
     let image_offer = ClipboardOffer {
         mimes: vec!["image/png".into(), "text/plain".into()],
@@ -92,7 +98,9 @@ fn mime_classification_secret_detection_and_snapshot_limit() {
 fn stage_secret_and_recovery_mime_hygiene_and_identical_recopy_race() {
     let mut mock = MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1);
     let sid = mock.stage_secret("hello").unwrap();
-    assert!(mock.last_staged_mimes.contains(&SECRET_CLIPBOARD_MIME.to_string()));
+    assert!(mock
+        .last_staged_mimes
+        .contains(&SECRET_CLIPBOARD_MIME.to_string()));
     assert_eq!(
         mock.current_payload(SECRET_CLIPBOARD_MIME),
         Some(SECRET_CLIPBOARD_VALUE)
@@ -108,7 +116,10 @@ fn stage_secret_and_recovery_mime_hygiene_and_identical_recopy_race() {
     let empty = ClipboardSnapshot::default();
     assert_eq!(mock.restore(sid, &empty), Err(DeliveryError::OwnershipLost));
     assert_eq!(mock.clear_if_owned(sid), Err(DeliveryError::OwnershipLost));
-    assert_eq!(mock.current_payload("text/plain;charset=utf-8"), Some(&b"hello"[..]));
+    assert_eq!(
+        mock.current_payload("text/plain;charset=utf-8"),
+        Some(&b"hello"[..])
+    );
 
     // Recovery copy does NOT advertise x-kde-passwordManagerHint.
     mock.publish_recovery("recovered text").unwrap();
@@ -152,8 +163,12 @@ fn pre_paste_actions_and_pending_restore_lifecycle() {
     .unwrap();
     assert_eq!(mock.pasted, vec![PasteShortcut::CtrlV]);
     assert!(pending.is_pending());
-    assert!(!pending.poll_due(t0 + Duration::from_millis(100), &mut mock).unwrap());
-    assert!(pending.poll_due(t0 + Duration::from_millis(300), &mut mock).unwrap());
+    assert!(!pending
+        .poll_due(t0 + Duration::from_millis(100), &mut mock)
+        .unwrap());
+    assert!(pending
+        .poll_due(t0 + Duration::from_millis(300), &mut mock)
+        .unwrap());
     assert_eq!(
         mock.current_payload("text/plain;charset=utf-8"),
         Some(&b"original"[..])
@@ -239,12 +254,17 @@ fn direct_typing_priority_chunking_flattening_and_abort() {
         SystemDirectTyper::from_available(false, true).backend(),
         Some(DirectTypeBackend::Ydotool)
     );
-    assert_eq!(SystemDirectTyper::from_available(false, false).backend(), None);
+    assert_eq!(
+        SystemDirectTyper::from_available(false, false).backend(),
+        None
+    );
 
     // Multibyte UTF-8 + terminal newline flattening.
     let chunks = chunk_text("café\r\nline2\nline3", MAX_DIRECT_TYPE_CHUNK_CHARS, true);
     assert!(chunks.iter().all(|c| c.chars().count() <= 4));
-    assert!(chunks.iter().all(|c| !c.contains('\n') && !c.contains('\r')));
+    assert!(chunks
+        .iter()
+        .all(|c| !c.contains('\n') && !c.contains('\r')));
 
     // Throughput check: 40 chars in 10 chunks with 9 * 10ms delays = 90ms (~444 chars/s >= 200).
     let mut typer = RecordingTyper::default();
