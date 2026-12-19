@@ -57,7 +57,7 @@ fn mime_classification_secret_detection_and_snapshot_limit() {
             "text/plain;charset=utf-8".into(),
             "text/html".into(),
             "chromium/x-web-custom-data".into(),
-            "application/x-moz-custom-clipdata".into(),
+            "text/_moz_htmlinfo".into(),
         ],
     };
     assert_eq!(

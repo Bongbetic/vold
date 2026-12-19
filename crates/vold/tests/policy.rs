@@ -89,9 +89,15 @@ fn srs_section_4_1_state_transitions_and_cancel_exit_codes() {
     ));
     assert_eq!(engine.state(), State::Idle);
 
-    // CommandCopied cancel returns ALREADY_COMMITTED (exit 5).
+    // CommandCopied cancel returns ALREADY_COMMITTED (exit 5) — CommandClip path (`AT-11a`).
     assert!(matches!(
-        engine.evaluate_trigger(Mode::CommandDraft, &snap),
+        engine.evaluate_trigger_for_command_clip(
+            &snap,
+            CommandClipboardProbe::Ready {
+                text_tokens: 5,
+                max_tokens: 400
+            }
+        ),
         AuthorizedEffect::StartCapture { .. }
     ));
     engine.handle_stop();
@@ -105,34 +111,57 @@ fn srs_section_4_1_state_transitions_and_cancel_exit_codes() {
         engine.evaluate_trigger(Mode::Ptt, &snap),
         AuthorizedEffect::StartCapture { .. }
     ));
+    engine.handle_cancel();
+
+    // CommandDraft routes through standard insertion (`REQ-CMD-01`, `AT-11b`).
+    assert!(matches!(
+        engine.evaluate_trigger(Mode::CommandDraft, &snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    engine.handle_stop();
+    assert!(matches!(
+        engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::StageAndPaste {
+            shortcut: PasteShortcut::CtrlShiftV,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn profile_selection_follows_strict_declaration_order() {
     let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
 
-    let foot = window_snap(1, "foot", "cargo test", "eDP-1");
-    match engine.evaluate_trigger(Mode::Ptt, &foot) {
+    let foot_nvim = window_snap(1, "foot", "nvim main.rs", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &foot_nvim) {
         AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Code),
         other => panic!("unexpected {other:?}"),
     }
     engine.handle_cancel();
 
-    let gh = window_snap(2, "firefox", "Bongbetic/vold - GitHub", "eDP-1");
-    match engine.evaluate_trigger(Mode::Ptt, &gh) {
-        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Code),
+    let foot_shell = window_snap(2, "foot", "zsh", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &foot_shell) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Prompt),
         other => panic!("unexpected {other:?}"),
     }
     engine.handle_cancel();
 
-    let claude = window_snap(3, "chromium", "Claude", "eDP-1");
+    // AT-38a: browser tab titled "vim tutorial" stays Default.
+    let vim_tab = window_snap(3, "firefox", "vim tutorial", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &vim_tab) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Default),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    let claude = window_snap(4, "chromium", "Claude", "eDP-1");
     match engine.evaluate_trigger(Mode::Ptt, &claude) {
         AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Prompt),
         other => panic!("unexpected {other:?}"),
     }
     engine.handle_cancel();
 
-    let obs = window_snap(4, "obsidian", "Notes", "eDP-1");
+    let obs = window_snap(5, "obsidian", "Notes", "eDP-1");
     match engine.evaluate_trigger(Mode::Ptt, &obs) {
         AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Document),
         other => panic!("unexpected {other:?}"),
@@ -141,7 +170,7 @@ fn profile_selection_follows_strict_declaration_order() {
 
     // Command --from-clipboard always uses Profile::Default.
     match engine.evaluate_trigger_for_command_clip(
-        &foot,
+        &foot_nvim,
         CommandClipboardProbe::Ready {
             text_tokens: 10,
             max_tokens: 500,
@@ -318,13 +347,43 @@ fn terminal_multiline_and_as12_rich_clipboard_fallback() {
         clipboard_class: ClipboardClass::Protected,
         direct_type_available: true,
         text_has_newlines: true,
-        live_snapshot: Some(term),
+        live_snapshot: Some(term.clone()),
         command_clipboard_changed: false,
     });
     assert!(matches!(
         eff,
         AuthorizedEffect::DirectType {
             flatten_newlines: true,
+            ..
+        }
+    ));
+    engine.handle_cancel();
+
+    // AT-06i: live terminal title drifted from nvim to shell -> route to recovery (never paste/type!).
+    let mut engine_at06i = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+    let shell = window_snap(5, "foot", "zsh", "eDP-1");
+    engine_at06i.evaluate_trigger(Mode::Ptt, &term);
+    let eff = engine_at06i.evaluate_pre_staging_with_context(&PreStagingContext {
+        clipboard_class: ClipboardClass::Restorable,
+        direct_type_available: true,
+        text_has_newlines: true,
+        live_snapshot: Some(shell.clone()),
+        command_clipboard_changed: false,
+    });
+    assert!(matches!(eff, AuthorizedEffect::CopyRecovery { .. }));
+
+    engine_at06i.evaluate_trigger(Mode::Ptt, &term);
+    let eff = engine_at06i.evaluate_pre_staging_with_context(&PreStagingContext {
+        clipboard_class: ClipboardClass::Protected,
+        direct_type_available: true,
+        text_has_newlines: true,
+        live_snapshot: Some(shell),
+        command_clipboard_changed: false,
+    });
+    assert!(matches!(
+        eff,
+        AuthorizedEffect::AbortNoSideEffects {
+            outcome: Outcome::RecoveryBlockedRichClipboard,
             ..
         }
     ));

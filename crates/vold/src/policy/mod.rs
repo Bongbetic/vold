@@ -52,11 +52,22 @@ impl PolicyConfig {
     /// Reference defaults matching SRS v3.6 §8.5 verbatim.
     pub fn reference_default() -> Self {
         let s = |v: &str| v.to_string();
+        let terminals = || {
+            vec![
+                s("foot"),
+                s("Alacritty"),
+                s("kitty"),
+                s("org.wezfurlong.wezterm"),
+                s("ghostty"),
+            ]
+        };
         Self {
             restorable_mimes: vec![
                 s("text/plain;charset=utf-8"),
                 s("text/plain"),
                 s("UTF8_STRING"),
+                s("STRING"),
+                s("TEXT"),
                 s("text/html"),
             ],
             ignorable_mimes: vec![
@@ -64,35 +75,19 @@ impl PolicyConfig {
                 s("TIMESTAMP"),
                 s("MULTIPLE"),
                 s("SAVE_TARGETS"),
-                s("STRING"),
-                s("TEXT"),
-                s("COMPOUND_TEXT"),
-                s("chromium/x-web-custom-data"),
-                s("chromium/x-renderer-taint"),
-                s("application/x-moz-*"),
                 s("text/_moz_htmlcontext"),
                 s("text/_moz_htmlinfo"),
+                s("chromium/x-*"),
             ],
             max_clipboard_snapshot_bytes: 1_048_576,
             allow_rich_clipboard_overwrite: false,
-            terminal_app_ids: vec![
-                s("foot"),
-                s("Alacritty"),
-                s("kitty"),
-                s("org.wezfurlong.wezterm"),
+            terminal_app_ids: terminals(),
+            blacklist_app_ids: vec![s("org.keepassxc.KeePassXC"), s("bitwarden"), s("1password")],
+            blacklist_title_regex: vec![
+                s("(?i)incognito"),
+                s("(?i)private browsing"),
+                s("(?i)\\bsudo\\b"),
             ],
-            blacklist_app_ids: vec![
-                s("org.keepassxc.KeePassXC"),
-                s("bitwarden"),
-                s("1Password"),
-                s("gcr-prompter"),
-                s("pinentry-gtk"),
-                s("pinentry-qt"),
-                s("polkit-gnome-authentication-agent-1"),
-            ],
-            blacklist_title_regex: vec![s(
-                "(?i)(password|passphrase|pinentry|otp|2fa|private key|secret)",
-            )],
             secret_clipboard_mimes: vec![s("x-kde-passwordManagerHint")],
             layer_allow_namespaces: Vec::new(),
             layer_ignore_namespaces: Vec::new(),
@@ -100,23 +95,20 @@ impl PolicyConfig {
             profiles: vec![
                 ProfileRule {
                     profile: Profile::Code,
-                    match_app_ids: vec![
-                        s("foot"),
-                        s("Alacritty"),
-                        s("kitty"),
-                        s("org.wezfurlong.wezterm"),
-                        s("code-oss"),
-                        s("VSCodium"),
-                        s("dev.zed.Zed"),
-                    ],
-                    title_scope_app_ids: vec![s("firefox"), s("chromium")],
-                    match_title_regex: vec![s("GitHub|GitLab|Codeberg")],
+                    match_app_ids: vec![s("code"), s("dev.zed.Zed"), s("neovide")],
+                    title_scope_app_ids: terminals(),
+                    match_title_regex: vec![s("(?i)\\b(nvim|vim|helix)\\b")],
                 },
                 ProfileRule {
                     profile: Profile::Prompt,
-                    match_app_ids: Vec::new(),
-                    title_scope_app_ids: vec![s("firefox"), s("chromium")],
-                    match_title_regex: vec![s("Claude|ChatGPT|Gemini|Perplexity")],
+                    match_app_ids: terminals(),
+                    title_scope_app_ids: vec![
+                        s("firefox"),
+                        s("chromium"),
+                        s("google-chrome"),
+                        s("brave-browser"),
+                    ],
+                    match_title_regex: vec![s("(?i)(ChatGPT|Claude|Gemini|Perplexity)")],
                 },
                 ProfileRule {
                     profile: Profile::Document,

@@ -449,16 +449,9 @@ impl PolicyEngine {
             };
         }
 
-        // Command Mode paths (`REQ-CMD-02..04`).
-        if matches!(active.mode, Mode::CommandDraft | Mode::CommandClip) {
-            if active.mode == Mode::CommandDraft && active.latches.sensitive {
-                self.reset_to_idle();
-                return AuthorizedEffect::AbortNoSideEffects {
-                    utterance_id: active.id,
-                    outcome: Outcome::PrivacyBlocked,
-                };
-            }
-            if active.mode == Mode::CommandClip && ctx.command_clipboard_changed {
+        // Command Mode paths (`REQ-CMD-01..04`).
+        if active.mode == Mode::CommandClip {
+            if ctx.command_clipboard_changed {
                 self.reset_to_idle();
                 return AuthorizedEffect::AbortNoSideEffects {
                     utterance_id: active.id,
@@ -468,6 +461,13 @@ impl PolicyEngine {
             self.state = State::CommandCopied;
             return AuthorizedEffect::CommandCopy {
                 utterance_id: active.id,
+            };
+        }
+        if active.mode == Mode::CommandDraft && active.latches.sensitive {
+            self.reset_to_idle();
+            return AuthorizedEffect::AbortNoSideEffects {
+                utterance_id: active.id,
+                outcome: Outcome::PrivacyBlocked,
             };
         }
 
@@ -524,7 +524,7 @@ impl PolicyEngine {
         let protected_no_overwrite = ctx.clipboard_class == ClipboardClass::Protected
             && !self.config.allow_rich_clipboard_overwrite;
 
-        // Terminal multiline check (`REQ-CTX-04` + AS-12).
+        // Terminal multiline check (`REQ-CTX-04`, `AT-06i` + AS-12).
         if is_terminal && ctx.text_has_newlines {
             let title_still_matches = match (matched_code_title_regex, &ctx.live_snapshot) {
                 (Some(pat), Some(snap)) => snap
@@ -535,7 +535,19 @@ impl PolicyEngine {
                 (Some(_), None) => true,
                 (None, _) => true,
             };
-            if title_still_matches && !protected_no_overwrite {
+            if !title_still_matches {
+                self.reset_to_idle();
+                if protected_no_overwrite {
+                    return AuthorizedEffect::AbortNoSideEffects {
+                        utterance_id: active.id,
+                        outcome: Outcome::RecoveryBlockedRichClipboard,
+                    };
+                }
+                return AuthorizedEffect::CopyRecovery {
+                    utterance_id: active.id,
+                };
+            }
+            if !protected_no_overwrite {
                 self.state = State::StagingDispatch;
                 return AuthorizedEffect::StageAndPaste {
                     utterance_id: active.id,
