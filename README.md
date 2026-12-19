@@ -11,43 +11,253 @@
     <img alt="V.O.L.D. symbol" src="assets/vold-symbol-light.svg" width="88" />
   </picture>
   <h1><code>V.O.L.D.</code> — Void Oriented Linux Dictation</h1>
-  <p>Offline-first, CUDA-accelerated English voice dictation, cleanup, and command daemon for <strong>Void Linux</strong> (<code>x86_64</code>, Niri, PipeWire, user <code>runit</code>).</p>
+  <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[V.O.L.D. v1.1.2](https://github.com/Bongbetic/vold/releases/tag/v1.1.2)** · Built by [Bongbetic](https://github.com/Bongbetic)
-
-- **Zero runtime network calls:** all speech recognition (Parakeet TDT 0.6B v2 FP16), VAD (Silero v5.1.2), and LLM cleanup/command formatting (Qwen2.5-1.5B-Instruct Q4_K_M) execute locally.
-- **Privacy-first:** enforces focus lock, privacy latches (blacklisted apps/titles, secret clipboard MIME hints), private `0700`/`0600` directories and sockets, and never logs raw transcripts or keystrokes.
-- **Void-native packaging:** ships an `.xbps` package, `udev` rule, `keyd` config, user `runit` service templates, Niri snippet, and Carbon `VoldStatusBar` Quickshell/DMS overlay.
-
-## Prerequisites
-
-- **OS:** Void Linux `x86_64` (glibc)
-- **Compositor:** Niri (or Wayland compositor exposing `ext_data_control_v1` / `zwlr_data_control_v1`)
-- **Audio:** PipeWire + WirePlumber
-- **GPU:** NVIDIA CUDA-capable GPU (verified on RTX 2050, 4 GiB VRAM) with compatible proprietary driver
-- **Packages:** `wtype`, `keyd` (if your keyboard lacks a physical `F13` key), optional `quickshell` / DankMaterialShell (for the status overlay)
+**[Download V.O.L.D. v1.1.2](https://github.com/Bongbetic/vold/releases/tag/v1.1.2)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
-## 1. Install the Void Linux Package (`v1.1.2`)
+## What is V.O.L.D.?
 
-Download `vold-1.1.2_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.2` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.2), verify checksums, and install via `xbps-install`:
+**V.O.L.D.** (short for **Void Oriented Linux Dictation**) lets you type by speaking instead of using your keyboard.
+
+- **Press a button and talk:** Your spoken words are typed right where your blinking cursor is.
+- **No internet needed:** Everything runs on your own computer. No accounts, no cloud, no subscriptions.
+- **Private by design:** Your voice and words are never sent anywhere and never saved to log files.
+
+---
+
+## What You Need First
+
+Before you start, check that you have:
+
+- **Void Linux** (`x86_64`)
+- **An NVIDIA graphics card** (4 GB VRAM or more, with the NVIDIA driver installed)
+- **A microphone**
+- **About 10 GB of free disk space** while setting up (you can delete the temporary downloads afterward)
+- **Niri** and **PipeWire** (audio)
+
+---
+
+## Easiest Way: Use the Guided Setup Assistant
+
+We built a friendly helper script that walks you through **everything** one step at a time. It asks before downloading anything or using `sudo`, can pick up right where it left off if your internet drops, and double-checks every file for you.
+
+Open a terminal and paste this single command:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/main/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
+```
+
+Want to check your computer first **without changing anything**? Run:
+
+```sh
+./setup-vold.sh --check-only
+```
+
+The assistant guides you through 6 simple steps:
+1. Checks your computer (tools, NVIDIA card, free disk space, and `wtype`).
+2. Installs the small **V.O.L.D.** app (`~3.3 MB`).
+3. Downloads, checks, and installs the **4 Voice & AI brain files** (`~4.1 GB`).
+4. Creates your private settings file and sets up your talk button.
+5. Sets up the background helper, keyboard shortcuts, and status bar icon.
+6. Runs a health check (`voldctl doctor`) and shows you how to try your first sentence!
+
+---
+
+## Manual Step-by-Step Guide
+
+Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
+
+### Step 1: Install the V.O.L.D. App (~3.3 MB)
+
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.1.2 release page](https://github.com/Bongbetic/vold/releases/tag/v1.1.2).
+
+Copy and paste into your terminal:
+
+```sh
+mkdir -p ~/vold-install && cd ~/vold-install
+
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.2/vold-1.1.2_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.2/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.2/SHA256SUMS
+
 sha256sum -c SHA256SUMS
 sudo xbps-install -R "$PWD" -y vold
 ```
 
+**What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.
+
+---
+
+### Step 2: Download & Install the Voice & AI Brains (~4.1 GB)
+
+Think of **Step 1** as buying a car and **Step 2** as adding the **ears and brain** that let it understand your voice offline.
+
+These 4 files are hosted on the [v1.0.0 release page](https://github.com/Bongbetic/vold/releases/tag/v1.0.0) (they haven't changed, so every version uses them):
+
+| File to Download | Size | What It Does (Plain English) |
+| --- | --- | --- |
+| [MODELS-SHA256SUMS](https://github.com/Bongbetic/vold/releases/download/v1.0.0/MODELS-SHA256SUMS) | tiny | A checklist to make sure every download finished safely |
+| [vold-models-asr-vad-v1.0.0.tar.zst](https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-models-asr-vad-v1.0.0.tar.zst) | ~1.1 GB | **Ears & Speech:** listens to your microphone and hears your words |
+| [vold-models-llm-cuda-v1.0.0.tar.zst](https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-models-llm-cuda-v1.0.0.tar.zst) | ~1.4 GB | **Smart Editor:** fixes typos, commas, and capital letters |
+| [vold-runtime-ort-cuda12-v1.0.0.tar.zst](https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-runtime-ort-cuda12-v1.0.0.tar.zst) | ~1.0 GB | **NVIDIA Helper:** lets your graphics card do the heavy lifting |
+| [vold-runtime-cudnn9-v1.0.0.tar.zst](https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-runtime-cudnn9-v1.0.0.tar.zst) | ~557 MB | **Fast Math Library:** helps the AI run super quickly |
+
+#### 2a. Download all 5 files (safe to pause & resume!)
+
+```sh
+mkdir -p ~/vold-models && cd ~/vold-models
+
+curl -fL -C - --progress-bar -O https://github.com/Bongbetic/vold/releases/download/v1.0.0/MODELS-SHA256SUMS
+curl -fL -C - --progress-bar -O https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-models-asr-vad-v1.0.0.tar.zst
+curl -fL -C - --progress-bar -O https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-models-llm-cuda-v1.0.0.tar.zst
+curl -fL -C - --progress-bar -O https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-runtime-ort-cuda12-v1.0.0.tar.zst
+curl -fL -C - --progress-bar -O https://github.com/Bongbetic/vold/releases/download/v1.0.0/vold-runtime-cudnn9-v1.0.0.tar.zst
+```
+
+> **Tip:** If your internet cuts out, just run the exact same commands again. `-C -` picks up right where it stopped!
+
+#### 2b. Check the files & install them
+
+```sh
+sha256sum -c MODELS-SHA256SUMS
+
+STAGE="$(mktemp -d)"
+for f in vold-models-*.tar.zst vold-runtime-*.tar.zst; do
+    tar --zstd -xf "$f" -C "$STAGE"
+done
+
+voldctl models install --cuda-qwen-1.5b --from-dir "$STAGE"
+voldctl models verify
+rm -rf "$STAGE"
+```
+
+**What this does:**
+- `sha256sum -c` checks that every single download matches its fingerprint (`OK`).
+- `tar --zstd -xf` unzips the 4 archives into a temporary folder.
+- `voldctl models install` puts all 39 brain files safely into `~/.local/share/vold/models/`.
+- `voldctl models verify` double-checks everything is in the right place.
+
+Once it passes, you can free up disk space by deleting the temporary download folders:
+
+```sh
+rm -rf ~/vold-install ~/vold-models
+```
+
+---
+
+### Step 3: Turn V.O.L.D. On & Set Your Talk Button
+
+1. **Create your private settings file:**
+   ```sh
+   install -d -m 0700 ~/.config/vold
+   install -m 0600 /usr/share/vold/config/reference.toml ~/.config/vold/config.toml
+   ```
+
+2. **Let V.O.L.D. listen for your talk button:**
+   ```sh
+   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input
+   sudo usermod -aG input "$USER"
+   ```
+   *(Log out and log back in once after this so the permission takes effect.)*
+
+3. **Optional — Hold `Right Alt` to talk (using `keyd`):**
+   If your keyboard doesn't have an `F13` key, this maps `Right Alt` so you can hold it down while speaking:
+   ```sh
+   sudo install -m 0644 /usr/share/vold/keyd/default.conf /etc/keyd/default.conf
+   sudo sv restart keyd
+   ```
+
+4. **Start the background helper:**
+   ```sh
+   install -d -m 0700 ~/.local/service/vold/log
+   install -m 0755 /usr/share/vold/sv/vold/run ~/.local/service/vold/run
+   install -m 0755 /usr/share/vold/sv/vold/log/run ~/.local/service/vold/log/run
+   ```
+
+5. **Add the Niri keyboard shortcuts:**
+   ```sh
+   install -m 0644 /usr/share/vold/niri/vold.kdl ~/.config/niri/vold.kdl
+   ```
+   Open `~/.config/niri/config.kdl`, add this line, and reload Niri:
+   ```kdl
+   include "vold.kdl"
+   ```
+   Your shortcuts will be:
+   - `Mod+Shift+V` — Start or stop talking
+   - `Mod+Alt+V` — Voice command (ask **V.O.L.D.** to write something)
+   - `Mod+Alt+C` — Voice command on copied text
+   - `Mod+Escape` — Cancel right away
+
+6. **Show the V.O.L.D. icon & waveform:**
+   ```sh
+   # If you use DankMaterialShell (adds top-bar icon, waveform, Dash card & Launcher):
+   ln -sfn /usr/share/vold/ui/VoldStatusBar ~/.config/DankMaterialShell/plugins/voldStatusBar
+
+   # Or run standalone (no DankMaterialShell needed):
+   vold-dashboard                                        # Full settings & 7-tab dashboard
+   qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml # Floating pill + waveform + dashboard
+   ```
+
+---
+
+## Try Your First Dictation!
+
+1. Click inside any app where you want to type (a note, a browser box, or a chat window).
+2. Press **`Mod+Shift+V`** (or hold **`Right Alt`**) — you'll see the live waveform move as you speak.
+3. Speak a sentence clearly, then press **`Mod+Shift+V`** again (or let go of **`Right Alt`**). Your words appear right at your cursor!
+
+Open the **V.O.L.D. Dashboard** anytime by clicking the top-bar icon or running:
+
+```sh
+vold-dashboard
+```
+
+Inside the Dashboard you can:
+- Add special words and spellings in **Dictionary**
+- Save reusable text shortcuts in **Snippets**
+- Change your talk button in **Hotkeys & Input**
+- Turn on dictation into the **DMS Launcher** in **Privacy & Launcher**
+
+---
+
+## Something Not Working? (Quick Fix Guide)
+
+First, run the built-in health check:
+
+```sh
+voldctl doctor
+```
+
+It shows a green check for everything that works and points right to anything missing.
+
+| Problem | Easy Fix |
+| --- | --- |
+| **No sound / mic doesn't move** | Check your microphone in your audio settings and make sure PipeWire is running. |
+| **Models check fails** | Re-run Step 2b (or `./setup-vold.sh`) and run `voldctl models verify`. |
+| **Hold-to-talk key does nothing** | Make sure you ran `sudo usermod -aG input "$USER"` and **logged out and back in once**. |
+| **Words don't get typed** | Install `wtype` with `sudo xbps-install -Sy wtype`. |
+| **Want to start fresh** | Run `voldctl status` or restart the service with `sv restart ~/.local/service/vold`. |
+
+---
+
+## For Advanced Users
+
+<details>
+<summary><strong>Installed file layout & building from source</strong></summary>
+
 Installed layout:
 - Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper,vold-dashboard}`
+- Icons: `/usr/share/icons/hicolor/{scalable,512x512}/apps/vold.{svg,png}`
 - Udev rule: `/usr/lib/udev/rules.d/99-vold-input.rules`
-- Reference config & model manifests: `/usr/share/vold/config/reference.toml`, `/usr/share/vold/models/{reference-models,qwen-cuda-overlay}.toml`
+- Reference config & manifests: `/usr/share/vold/config/reference.toml`, `/usr/share/vold/models/{reference-models,qwen-cuda-overlay}.toml`
 - User `runit` templates: `/usr/share/vold/sv/vold/{run,log/run}`
 - Reference `keyd` / Niri configs: `/usr/share/vold/keyd/default.conf`, `/usr/share/vold/niri/vold.kdl`
 - DMS / Quickshell composite plugin & standalone UI: `/usr/share/vold/ui/VoldStatusBar`
 
-To build the `.xbps` package locally from source:
+Build the `.xbps` package locally from source:
 
 ```sh
 ./packaging/void/build-xbps.sh
@@ -55,40 +265,12 @@ To build the `.xbps` package locally from source:
 
 See [packaging/void/README.md](packaging/void/README.md) and [packaging/void/xbps/template](packaging/void/xbps/template) for build overrides and `xbps-src` details.
 
----
+</details>
 
-## 2. Install Required Models & CUDA Runtimes (`39` pinned files, ~5.9 GB)
+<details>
+<summary><strong>Download the 39 pinned files directly from upstream sources</strong></summary>
 
-Because V.O.L.D. stores models per-user under `~/.local/share/vold/models/` with private `0700`/`0600` permissions, model weights and CUDA runtime libraries are distributed separately from the 3.2 MiB `.xbps` package.
-
-### Option A — From GitHub Release `v1.0.0` Bundles (Recommended)
-
-Download the 4 model/runtime bundles and `MODELS-SHA256SUMS` from the [`v1.0.0` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.0.0):
-
-- `vold-models-asr-vad-v1.0.0.tar.zst` (Parakeet TDT 0.6B v2 FP16 + Silero VAD v5.1.2)
-- `vold-models-llm-cuda-v1.0.0.tar.zst` (Qwen2.5-1.5B-Instruct Q4_K_M + CUDA `llama-server` + CUDA 13 libs)
-- `vold-runtime-ort-cuda12-v1.0.0.tar.zst` (ONNX Runtime 1.22.0 CUDA + CUDA 12.8 libs)
-- `vold-runtime-cudnn9-v1.0.0.tar.zst` (cuDNN 9.8.0.87 runtime libs)
-- `MODELS-SHA256SUMS`
-
-Verify, extract into a temporary staging directory, and install with `voldctl`:
-
-```sh
-sha256sum -c MODELS-SHA256SUMS
-STAGE="$(mktemp -d)"
-for f in vold-models-*.tar.zst vold-runtime-*.tar.zst; do
-    tar --zstd -xf "$f" -C "$STAGE"
-done
-voldctl models install --cuda-qwen-1.5b --from-dir "$STAGE"
-voldctl models verify
-rm -rf "$STAGE"
-```
-
-`voldctl models install --cuda-qwen-1.5b` writes the pinned manifest to `~/.config/vold/models.toml` and atomically installs all 39 SHA-256-verified artifacts into `~/.local/share/vold/models/` (`0700` directory, `0700` `llama-server`, `0600` weights and shared libraries).
-
-### Option B — From Upstream Primary Sources
-
-Print the exact embedded SHA-256 manifest at any time with:
+Print the exact embedded SHA-256 manifest anytime with:
 
 ```sh
 voldctl models manifest --cuda-qwen-1.5b
@@ -106,96 +288,38 @@ voldctl models manifest --cuda-qwen-1.5b
 
 Place all 39 exact files in one directory and run `voldctl models install --cuda-qwen-1.5b --from-dir <dir>` followed by `voldctl models verify`. Full manifest definitions live in [models/reference-models.toml](models/reference-models.toml) and [models/qwen-cuda-overlay.toml](models/qwen-cuda-overlay.toml).
 
----
+</details>
 
-## 3. Configure V.O.L.D. on Void Linux
-
-1. **Create user config (private permissions):**
-   ```sh
-   install -d -m 0700 ~/.config/vold
-   install -m 0600 /usr/share/vold/config/reference.toml ~/.config/vold/config.toml
-   ```
-   Key sections in `~/.config/vold/config.toml`:
-   - `[general]` — push-to-talk key (`KEY_F13`), device match (`keyd virtual keyboard`), `max_utterance_sec`, `idle_unload_sec`, `history_enabled`
-   - `[hardware]` — `cuda_device` index (`"0"`)
-   - `[privacy]` — `blacklist_app_ids`, `blacklist_title_regex`, `secret_clipboard_mimes`, `layer_allow_namespaces`, `layer_ignore_namespaces`, `layer_poll_interval_ms`
-   - `[injection]` — `clipboard_paste` / typing timing, clipboard MIME handling, `terminal_app_ids`
-   - `[profiles.*]` — per-app formatting profiles (`code`, `prompt`, `document`, `default`)
-
-   > **Note:** At runtime, the verified CUDA Qwen2.5-1.5B profile is selected and verified from `~/.config/vold/models.toml` (installed by `voldctl models install --cuda-qwen-1.5b`).
-
-2. **Grant `evdev` read access for push-to-talk:**
-   The XBPS package installs `/usr/lib/udev/rules.d/99-vold-input.rules`. Reload udev and join the `input` group (log out and back in after adding the group):
-   ```sh
-   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input
-   sudo usermod -aG input "$USER"
-   ```
-
-3. **Configure `keyd` (if you lack a dedicated `F13` key):**
-   ```sh
-   sudo install -m 0644 /usr/share/vold/keyd/default.conf /etc/keyd/default.conf
-   sudo sv restart keyd
-   ```
-
-4. **Enable the user `runit` service (via Turnstile):**
-   ```sh
-   install -d -m 0700 ~/.local/service/vold/log
-   install -m 0755 /usr/share/vold/sv/vold/run ~/.local/service/vold/run
-   install -m 0755 /usr/share/vold/sv/vold/log/run ~/.local/service/vold/log/run
-   ```
-
-5. **Integrate with Niri:**
-   ```sh
-   install -m 0644 /usr/share/vold/niri/vold.kdl ~/.config/niri/vold.kdl
-   ```
-   Add `include "vold.kdl"` to `~/.config/niri/config.kdl` and reload Niri. Default bindings:
-   - `Mod+Shift+V` — toggle dictation
-   - `Mod+Alt+V` — voice command (`--draft`)
-   - `Mod+Alt+C` — voice command (`--from-clipboard`)
-   - `Mod+Escape` — cancel active utterance
-
-6. **Enable the Status Overlay, Bar Widget, Launcher & Dashboard (`v1.1.0`):**
-   ```sh
-   # DankMaterialShell v2.2+ composite plugin (overlay, bar pill, Dash tab/card, launcher trigger `v`, settings)
-   ln -sfn /usr/share/vold/ui/VoldStatusBar ~/.config/DankMaterialShell/plugins/voldStatusBar
-
-   # Standalone Quickshell entrypoints (no DMS required)
-   vold-dashboard                                        # Full 7-tab dashboard window
-   qs -p /usr/share/vold/ui/VoldStatusBar/shell.qml      # Overlay only (live 30 Hz RMS waveform)
-   qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml # Overlay + clickable status pill + dashboard
-   ```
-
-   To allow dictating directly into the DMS launcher (`dms:launcher`, `dms:spotlight`), add both namespaces to `layer_allow_namespaces` in `~/.config/vold/config.toml` (or toggle **Allow dictation into DMS Launcher** in the Dashboard's **Privacy & Launcher** tab). V.O.L.D. remains fail-closed if any password-prompt or lock layer is mapped.
-
----
-
-## 4. Verify & Use
+<details>
+<summary><strong>Full <code>voldctl</code> command reference</strong></summary>
 
 ```sh
-voldctl doctor          # verifies Wayland data-control, Niri, PipeWire, CUDA, evdev PTT, wtype, models, daemon
+voldctl doctor          # check Wayland, Niri, PipeWire, CUDA, PTT, wtype, models & daemon
 voldctl doctor --json   # structured JSON health matrix
-voldctl telemetry       # daemon state, model pair, dict/snippet counts & on-demand GPU VRAM
+voldctl telemetry       # daemon state, model pair, dict/snippet counts, target & GPU VRAM
 voldctl outcomes list   # redacted recent utterance outcomes (zero transcripts)
 voldctl config get      # print active config JSON (save with `voldctl config set --stdin`)
-voldctl models verify   # re-checks SHA-256 of all 39 pinned artifacts
-voldctl status          # prints current daemon state
+voldctl models verify   # re-check SHA-256 of all 39 pinned artifacts
+voldctl status          # print current daemon state
+
+voldctl toggle / stop / cancel
+voldctl command --draft / --from-clipboard
+voldctl dict add [--exact] <spoken> <canonical> / remove <spoken> / list
+voldctl snippet add <trigger> <body> / remove <trigger> / enable|disable <trigger> / list
+voldctl history purge
 ```
 
-Common CLI commands:
-- `voldctl toggle` / `voldctl stop` / `voldctl cancel`
-- `voldctl command --draft` / `voldctl command --from-clipboard`
-- `voldctl dict add [--exact] <spoken> <canonical>` / `remove <spoken>` / `list`
-- `voldctl snippet add <trigger> <body>` / `remove <trigger>` / `enable|disable <trigger>` / `list`
-- `voldctl history purge`
+</details>
 
----
-
-## 5. Privacy, Offline Guarantees & Licensing
+<details>
+<summary><strong>Privacy, offline guarantees & licensing</strong></summary>
 
 - **Offline:** Zero outbound network calls at runtime (verified in an isolated `unshare --net` namespace under `AT-22a`).
 - **Private state:** Runtime sockets (`ctl.sock`, `events.sock`) are `0600` under `0700` `$XDG_RUNTIME_DIR/vold`; model files, config, and logs live under `0700`/`0600` user paths.
 - **No transcript logging:** Raw audio, transcripts, keystrokes, clipboard payloads, and window titles are never logged.
 - **Third-party licenses:** Parakeet TDT 0.6B v2 is CC-BY-4.0, Qwen2.5-1.5B-Instruct is Apache-2.0, Silero VAD / ONNX Runtime / `llama.cpp` are MIT, and NVIDIA CUDA/cuDNN runtime libraries are subject to the NVIDIA CUDA and cuDNN End User License Agreements.
+
+</details>
 
 ---
 
