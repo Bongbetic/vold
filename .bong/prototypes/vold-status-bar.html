@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V.O.L.D — VoldStatusBar Carbon g100 Prototype (T18 / #19)</title>
+<style>
+  :root {
+    --bg-canvas: #161616;
+    --bg-stage: #1c1c1c;
+    --layer-01: #262626;
+    --layer-02: #393939;
+    --border-subtle-01: #393939;
+    --border-strong-01: #6f6f6f;
+    --text-primary: #f4f4f4;
+    --text-secondary: #c6c6c6;
+    --text-helper: #8d8d8d;
+    --accent-listening: #4589ff;
+    --accent-command: #a56eff;
+    --accent-processing: #33b1ff;
+    --support-success: #42be65;
+    --support-warning: #f1c21b;
+    --support-error: #fa4d56;
+    --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --ease-enter: cubic-bezier(0.2, 0, 0.38, 0.9);
+    --ease-exit: cubic-bezier(0.2, 0, 1, 0.9);
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 20px 24px 48px;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border-subtle-01);
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+  }
+
+  header h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  .meta-line {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .panel {
+    background: var(--layer-01);
+    border: 1px solid var(--border-subtle-01);
+    padding: 12px 16px;
+    margin-bottom: 16px;
+  }
+
+  .panel-title {
+    margin: 0 0 10px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-secondary);
+  }
+
+  .controls-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    align-items: center;
+  }
+
+  .control-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  select, button {
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle-01);
+    border-radius: 0;
+    padding: 5px 10px;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  select:hover, button:hover {
+    border-color: var(--border-strong-01);
+  }
+
+  button.active {
+    background: var(--layer-02);
+    border-color: var(--accent-listening);
+    color: var(--text-primary);
+  }
+
+  button.scenario {
+    border-left: 3px solid var(--accent-processing);
+  }
+
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  /* Dual-monitor simulated desktop stage */
+  .monitors {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+
+  .monitor {
+    position: relative;
+    height: 196px;
+    background:
+      linear-gradient(to right, rgba(255,255,255,0.03) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.03) 1px, transparent 1px),
+      var(--bg-stage);
+    background-size: 24px 24px;
+    border: 1px solid var(--border-subtle-01);
+    overflow: hidden;
+  }
+
+  .monitor-label {
+    position: absolute;
+    top: 8px;
+    left: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-helper);
+  }
+
+  .monitor-badge {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border: 1px solid var(--border-subtle-01);
+    color: var(--text-secondary);
+    background: var(--layer-01);
+  }
+
+  .overlay-slot {
+    position: absolute;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    width: calc(100% - 24px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+  }
+
+  /* VoldStatusBar — exact SRS §6 geometry and tokens */
+  .vold-bar {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 36px;
+    max-width: 420px;
+    padding: 8px 16px;
+    background: var(--layer-01);
+    border: 1px solid var(--border-subtle-01);
+    border-left-width: 3px;
+    border-left-color: var(--bar-accent, var(--accent-listening));
+    border-radius: 0px;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.3;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-enter), transform 150ms var(--ease-enter);
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .vold-bar.hidden {
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 110ms var(--ease-exit), transform 110ms var(--ease-exit);
+  }
+
+  .vold-bar.scale-150 {
+    font-size: 18px;
+  }
+
+  .reduced-motion .vold-bar,
+  .reduced-motion .vold-bar.hidden {
+    transition: none;
+    transform: none;
+  }
+
+  .vold-icon {
+    flex: 0 0 16px;
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vold-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--text-primary);
+    font-weight: 500;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .vold-bar.scale-150 .vold-copy {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .vold-meta {
+    flex: 0 1 auto;
+    max-width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .vold-bar.scale-150 .vold-meta {
+    font-size: 15px;
+  }
+
+  .fallback-badge {
+    flex: 0 0 auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border: 1px solid var(--support-warning);
+    color: var(--support-warning);
+    background: rgba(241, 194, 27, 0.08);
+    white-space: nowrap;
+  }
+
+  .busy-badge {
+    flex: 0 0 auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border: 1px solid var(--support-warning);
+    color: var(--support-warning);
+    background: rgba(241, 194, 27, 0.12);
+  }
+
+  .notice-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    background: var(--layer-01);
+    border: 1px solid var(--border-subtle-01);
+    border-left: 3px solid var(--notice-accent, var(--accent-processing));
+    font-size: 11px;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    pointer-events: none;
+  }
+
+  /* 30 Hz RMS waveform (or static bar under reduced_motion) */
+  .waveform {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 16px;
+    flex: 0 0 auto;
+  }
+
+  .waveform span {
+    display: block;
+    width: 2px;
+    background: var(--accent-listening);
+    height: 6px;
+    transition: height 33ms linear;
+  }
+
+  .reduced-motion .waveform span {
+    transition: none;
+    height: 8px;
+  }
+
+  .static-level {
+    display: none;
+    width: 36px;
+    height: 4px;
+    background: var(--border-subtle-01);
+    position: relative;
+    flex: 0 0 auto;
+  }
+
+  .static-level::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 62%;
+    background: var(--accent-listening);
+  }
+
+  .reduced-motion .waveform { display: none; }
+  .reduced-motion .static-level { display: block; }
+
+  /* 2px indeterminate bottom bar for Processing */
+  .progress-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--border-subtle-01);
+    overflow: hidden;
+  }
+
+  .progress-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 38%;
+    background: var(--accent-processing);
+    animation: slide 1.1s linear infinite;
+  }
+
+  .reduced-motion .progress-bar {
+    animation: none;
+    left: 0;
+    width: 100%;
+    opacity: 0.7;
+  }
+
+  @keyframes slide {
+    from { left: -38%; }
+    to { left: 100%; }
+  }
+
+  @keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
+  .spinner {
+    animation: spin 0.9s linear infinite;
+    transform-origin: center;
+  }
+
+  .reduced-motion .spinner {
+    animation: none;
+  }
+
+  .ref-frames {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .ref-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ref-caption {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-helper);
+    text-transform: uppercase;
+  }
+
+  .state-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .state-btn {
+    border-left-width: 3px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+
+  pre.wire {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle-01);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent-processing);
+    overflow-x: auto;
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-subtle-01);
+    vertical-align: top;
+  }
+
+  th {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    vertical-align: middle;
+    margin-right: 4px;
+    border: 1px solid rgba(255,255,255,0.2);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>V.O.L.D — <code>VoldStatusBar</code> Prototype</h1>
+  <div class="meta-line">Ticket #19 (T18) · SRS v3.6 §§5–6 · IBM Carbon v11 Gray 100 (g100) · Zero external network calls</div>
+</header>
+
+<section class="panel" aria-label="Prototype Controls">
+  <h2 class="panel-title">Interactive Controls &amp; Scenarios</h2>
+  <div class="controls-grid">
+    <div class="control-group">
+      <label for="outputSel">Output:</label>
+      <select id="outputSel">
+        <option value="eDP-1">eDP-1 (1.0x)</option>
+        <option value="DP-1">DP-1 (1.5x)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label for="profileSel">Profile:</label>
+      <select id="profileSel">
+        <option value="code">code</option>
+        <option value="prompt">prompt</option>
+        <option value="document">document</option>
+        <option value="default">default</option>
+        <option value="">sensitive (null)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label for="chunkSel">Chunk:</label>
+      <select id="chunkSel">
+        <option value="1/3">1/3</option>
+        <option value="2/3" selected>2/3</option>
+        <option value="3/3">3/3</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label for="fallbackSel">Fallback:</label>
+      <select id="fallbackSel">
+        <option value="">none</option>
+        <option value="timeout">timeout</option>
+        <option value="sentinel_error">sentinel_error</option>
+        <option value="invalid_output">invalid_output</option>
+        <option value="truncated">truncated</option>
+        <option value="llm_unavailable">llm_unavailable</option>
+      </select>
+    </div>
+    <label class="control-group toggle">
+      <input type="checkbox" id="scale150"> 150% text scale
+    </label>
+    <label class="control-group toggle">
+      <input type="checkbox" id="reducedMotion"> <code>reduced_motion</code>
+    </label>
+    <button class="scenario" id="btnAt46">Replay AT-46/47 (Warmup→Fallback)</button>
+    <button class="scenario" id="btnAt29">Replay AT-29 (Multi-chunk 1→3)</button>
+    <button class="scenario" id="btnReconnect">Replay AT-12 (Snapshot Reconnect)</button>
+    <button class="scenario" id="btnAt53">Replay AT-53 (Monitor 2)</button>
+  </div>
+</section>
+
+<section class="monitors" id="stage" aria-label="Dual-Monitor Layer-Shell Preview">
+  <div class="monitor" data-output="eDP-1">
+    <div class="monitor-label">Output 1: eDP-1 (1.0x) · bottom-center · 24px margin</div>
+    <div class="monitor-badge">namespace: vold-overlay · click-through · non-focusable</div>
+    <div class="overlay-slot" id="slot-eDP-1" aria-hidden="true"></div>
+  </div>
+  <div class="monitor" data-output="DP-1">
+    <div class="monitor-label">Output 2: DP-1 (1.5x) · bottom-center · 24px margin</div>
+    <div class="monitor-badge">keyboardInteractivity: None · border-radius: 0px</div>
+    <div class="overlay-slot" id="slot-DP-1" aria-hidden="true"></div>
+  </div>
+</section>
+
+<div class="two-col">
+  <section class="panel">
+    <h2 class="panel-title">Live Wire Payload (<code>events.sock</code>)</h2>
+    <pre class="wire" id="wireOut">{}</pre>
+  </section>
+  <section class="panel">
+    <h2 class="panel-title">SRS §6 Reference Frames</h2>
+    <div class="ref-frames">
+      <div class="ref-item">
+        <span class="ref-caption">Listening</span>
+        <div class="vold-bar" tabindex="-1" style="--bar-accent:#4589ff">
+          <span class="vold-icon"><svg width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="#fa4d56"/></svg></span>
+          <span class="vold-copy">Listening</span>
+          <span class="waveform"><span></span><span style="height:12px"></span><span style="height:8px"></span><span style="height:14px"></span><span style="height:7px"></span></span>
+          <span class="static-level"></span>
+          <span class="vold-meta">code</span>
+        </div>
+      </div>
+      <div class="ref-item">
+        <span class="ref-caption">Processing (Multi-chunk)</span>
+        <div class="vold-bar" tabindex="-1" style="--bar-accent:#33b1ff">
+          <span class="vold-icon"><svg class="spinner" width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="#393939" stroke-width="2"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="#33b1ff" stroke-width="2"/></svg></span>
+          <span class="vold-copy">Formatting 2/3...</span>
+          <div class="progress-track"><div class="progress-bar"></div></div>
+        </div>
+      </div>
+      <div class="ref-item">
+        <span class="ref-caption">Recovery + Fallback</span>
+        <div class="vold-bar" tabindex="-1" style="--bar-accent:#f1c21b">
+          <span class="vold-icon"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#f1c21b" stroke-width="1.5"><rect x="5" y="5" width="8" height="8"/><path d="M3 11V3h8"/></svg></span>
+          <span class="vold-copy">Focus changed. Text copied.</span>
+          <span class="fallback-badge">Fallback</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <h2 class="panel-title">All 36 SRS §5 States, Notices &amp; Outcomes (click to preview)</h2>
+  <div class="state-buttons" id="buttons"></div>
+</section>
+
+<section class="panel">
+  <h2 class="panel-title">Design Token &amp; Matrix Audit (SRS §§5–6)</h2>
+  <table>
+    <thead>
+      <tr><th>Code</th><th>Copy</th><th>Accent</th><th>Destination</th><th>Duration</th><th>Tests</th></tr>
+    </thead>
+    <tbody id="auditBody"></tbody>
+  </table>
+</section>
+
+<script>
+const ROWS = [
+  { kind: 'state', code: 'LISTENING_PTT', label: 'LISTENING_PTT / TOGGLE', copy: 'Listening', icon: 'dot', accent: '#4589ff', dest: 'N/A', dur: 'Active', tests: 'AT-10, AT-12' },
+  { kind: 'state', code: 'LISTENING_CMD_DRAFT', label: 'LISTENING_CMD_*', copy: 'Command', icon: 'terminal', accent: '#a56eff', dest: 'N/A', dur: 'Active', tests: 'AT-11a, AT-11b' },
+  { kind: 'state', code: 'FORMATTING', label: 'TRANSCRIBING / FORMATTING', copy: 'Formatting 2/3...', icon: 'spinner', accent: '#33b1ff', dest: 'N/A', dur: 'Active', tests: 'AT-12, AT-29', altCopy: 'Processing...' },
+  { kind: 'transient', code: 'COLD_WARMUP', label: 'transient: COLD_WARMUP', copy: 'Warming up...', icon: 'info', accent: '#33b1ff', dest: 'N/A', dur: 'Until warm', durMs: null, tests: 'AT-19a' },
+  { kind: 'transient', code: 'MAX_UTTERANCE_WARNING', label: 'transient: MAX_UTTERANCE_WARNING', copy: '15s remaining', icon: 'warn', accent: '#f1c21b', dest: 'N/A', dur: '2,000 ms', durMs: 2000, tests: 'AT-18b' },
+  { kind: 'transient', code: 'BUSY', label: 'transient: BUSY', copy: 'Busy', icon: 'warn', accent: '#f1c21b', dest: 'Unchanged', dur: '1,500 ms', durMs: 1500, tests: 'AT-14' },
+  { kind: 'outcome', code: 'PASTE_DISPATCHED', copy: 'Text sent.', icon: 'check', accent: '#42be65', dest: 'window_paste', dur: '1,200 ms', durMs: 1200, tests: 'AT-01, AT-03' },
+  { kind: 'outcome', code: 'TYPED_DIRECTLY', copy: 'Typed directly.', icon: 'check', accent: '#42be65', dest: 'window_keys', dur: '1,200 ms', durMs: 1200, tests: 'AT-16a' },
+  { kind: 'outcome', code: 'COMMAND_COPIED', copy: 'Command result copied.', icon: 'copy', accent: '#42be65', dest: 'clipboard', dur: '2,500 ms', durMs: 2500, tests: 'AT-11a' },
+  { kind: 'outcome', code: 'CANCELLED', copy: 'Cancelled.', icon: 'stop', accent: '#c6c6c6', dest: 'discarded', dur: '1,500 ms', durMs: 1500, tests: 'AT-01' },
+  { kind: 'outcome', code: 'NO_SPEECH', copy: 'No speech detected.', icon: 'info', accent: '#c6c6c6', dest: 'none', dur: '1,500 ms', durMs: 1500, tests: 'AT-18a' },
+  { kind: 'outcome', code: 'DISPATCH_ABORTED_CLIPBOARD_CHANGED', copy: 'Clipboard changed. Paste aborted.', icon: 'warn', accent: '#f1c21b', dest: 'discarded', dur: '3,500 ms', durMs: 3500, tests: 'AT-23' },
+  { kind: 'outcome', code: 'COMMAND_ABORTED_CLIPBOARD_CHANGED', copy: 'Clipboard changed. Result discarded.', icon: 'warn', accent: '#f1c21b', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-25' },
+  { kind: 'outcome', code: 'COMMAND_EMPTY_CLIPBOARD', copy: 'Clipboard is empty.', icon: 'warn', accent: '#f1c21b', dest: 'none', dur: '3,000 ms', durMs: 3000, tests: 'AT-27a' },
+  { kind: 'outcome', code: 'COMMAND_NON_TEXT_CLIPBOARD', copy: 'Clipboard has no text.', icon: 'warn', accent: '#f1c21b', dest: 'none', dur: '3,000 ms', durMs: 3000, tests: 'AT-27b' },
+  { kind: 'outcome', code: 'COMMAND_BLOCKED_SENSITIVE_CLIPBOARD', copy: 'Secret clipboard blocked.', icon: 'shield', accent: '#fa4d56', dest: 'none', dur: '3,500 ms', durMs: 3500, tests: 'AT-27c' },
+  { kind: 'outcome', code: 'PRIVACY_ABORTED_POST_STAGE', copy: 'Window became private. Paste aborted.', icon: 'shield', accent: '#fa4d56', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-24' },
+  { kind: 'outcome', code: 'TARGET_LOST_DISCARDED', copy: 'Target lost focus. Dictation discarded.', icon: 'warn', accent: '#f1c21b', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-45b, AT-52d, AT-52f, AT-52h' },
+  { kind: 'outcome', code: 'TARGET_LOST_ABORTED_POST_STAGE', copy: 'Target lost focus. Paste aborted.', icon: 'warn', accent: '#f1c21b', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-45c, AT-52i' },
+  { kind: 'outcome', code: 'FOCUS_CHANGED_COPIED', copy: 'Focus changed. Text copied.', icon: 'copy', accent: '#f1c21b', dest: 'clipboard', dur: '3,500 ms', durMs: 3500, tests: 'AT-04, AT-06i' },
+  { kind: 'outcome', code: 'RECOVERY_BLOCKED_RICH_CLIPBOARD', copy: 'Rich clipboard protected. Text discarded.', icon: 'shield', accent: '#f1c21b', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-17' },
+  { kind: 'outcome', code: 'FOCUS_CHANGED_DISCARDED', copy: 'Private dictation discarded.', icon: 'shield', accent: '#fa4d56', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-05a' },
+  { kind: 'outcome', code: 'PARTIAL_TYPING_ABORTED', copy: 'Focus lost. Partial text typed.', icon: 'error', accent: '#fa4d56', dest: 'partial_keys', dur: '4,500 ms', durMs: 4500, tests: 'AT-08, AT-45d' },
+  { kind: 'outcome', code: 'PARTIAL_TYPING_CANCELLED', copy: 'Cancelled. Partial text typed.', icon: 'stop', accent: '#f1c21b', dest: 'partial_keys', dur: '3,500 ms', durMs: 3500, tests: 'AT-15' },
+  { kind: 'outcome', code: 'COMMAND_TIMEOUT', copy: 'Command timed out. Clipboard unchanged.', icon: 'error', accent: '#fa4d56', dest: 'none', dur: '4,500 ms', durMs: 4500, tests: 'AT-02' },
+  { kind: 'outcome', code: 'COMMAND_INVALID_OUTPUT', copy: 'Command failed. Clipboard unchanged.', icon: 'error', accent: '#fa4d56', dest: 'none', dur: '4,500 ms', durMs: 4500, tests: 'AT-13' },
+  { kind: 'outcome', code: 'SELECTION_TOO_LARGE', copy: 'Input too large. Unchanged.', icon: 'error', accent: '#fa4d56', dest: 'none', dur: '4,000 ms', durMs: 4000, tests: 'AT-18c' },
+  { kind: 'outcome', code: 'PRIVACY_BLOCKED', copy: 'Blocked in private window.', icon: 'shield', accent: '#fa4d56', dest: 'none', dur: '3,500 ms', durMs: 3500, tests: 'AT-05b' },
+  { kind: 'outcome', code: 'PRIVACY_NO_DIRECT_BACKEND', copy: 'Private typing unavailable. Discarded.', icon: 'shield', accent: '#fa4d56', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-05c' },
+  { kind: 'outcome', code: 'MIC_UNAVAILABLE', copy: 'Microphone unavailable.', icon: 'error', accent: '#fa4d56', dest: 'none', dur: '3,500 ms', durMs: 3500, tests: 'AT-19b' },
+  { kind: 'outcome', code: 'DEVICE_DISCONNECTED', copy: 'Input device lost. Aborted.', icon: 'error', accent: '#fa4d56', dest: 'discarded', dur: '3,500 ms', durMs: 3500, tests: 'AT-19c' },
+  { kind: 'outcome', code: 'ASR_CRASH', copy: 'Speech engine crashed. Restarting.', icon: 'error', accent: '#fa4d56', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-20a' },
+  { kind: 'outcome', code: 'ASR_TIMEOUT', copy: 'Speech engine timed out. Restarting.', icon: 'error', accent: '#fa4d56', dest: 'discarded', dur: '4,000 ms', durMs: 4000, tests: 'AT-49' },
+  { kind: 'outcome', code: 'CUDA_UNAVAILABLE', copy: 'GPU unavailable. Check CUDA.', icon: 'error', accent: '#fa4d56', dest: 'discarded', dur: '4,500 ms', durMs: 4500, tests: 'AT-20b' },
+  { kind: 'outcome', code: 'LLM_UNAVAILABLE', copy: 'Language model offline. Command aborted.', icon: 'error', accent: '#fa4d56', dest: 'none', dur: '4,500 ms', durMs: 4500, tests: 'AT-34b' },
+  { kind: 'outcome', code: 'NO_TARGET_WINDOW', copy: 'No target window. Not started.', icon: 'warn', accent: '#f1c21b', dest: 'none', dur: '3,000 ms', durMs: 3000, tests: 'AT-52a, AT-52e, AT-52f, AT-52h, AT-53' },
+];
+
+function iconSvg(kind, accent) {
+  switch (kind) {
+    case 'dot': return `<svg width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="#fa4d56"/></svg>`;
+    case 'terminal': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.6"><path d="M3 4l4 4-4 4M8 12h5"/></svg>`;
+    case 'spinner': return `<svg class="spinner" width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="#393939" stroke-width="2"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="${accent}" stroke-width="2"/></svg>`;
+    case 'info': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 5h.01"/></svg>`;
+    case 'warn': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.5"><path d="M8 2L14 13H2z"/><path d="M8 6v4M8 11.5h.01"/></svg>`;
+    case 'check': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.8"><path d="M3 8.5l3.2 3.2L13 5"/></svg>`;
+    case 'copy': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.5"><rect x="5" y="5" width="8" height="8"/><path d="M3 11V3h8"/></svg>`;
+    case 'stop': return `<svg width="14" height="14" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" fill="${accent}"/></svg>`;
+    case 'shield': return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.5"><path d="M8 2l5 2v4c0 3.2-2.2 5.2-5 6-2.8-.8-5-2.8-5-6V4l5-2z"/></svg>`;
+    default: return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${accent}" stroke-width="1.6"><circle cx="8" cy="8" r="6"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/></svg>`;
+  }
+}
+
+let currentRow = ROWS[0];
+let activeNotices = [];
+let scenarioTimers = [];
+let waveTimer = null;
+
+function clearTimers() {
+  for (const t of scenarioTimers) clearTimeout(t);
+  scenarioTimers = [];
+}
+
+function buildWire(row, output, profile, fallback, chunk) {
+  const uid = row.code === 'NO_TARGET_WINDOW' ? null : 42;
+  if (row.kind === 'state') {
+    return {
+      event: 'state_changed',
+      state: row.code,
+      mode: row.code === 'LISTENING_CMD_DRAFT' ? 'command_draft' : 'ptt',
+      utterance_id: uid,
+      profile: profile || 'default',
+      app_id: profile ? (profile === 'code' ? 'foot' : 'obsidian') : null,
+      sensitive: !profile,
+      output,
+    };
+  }
+  if (row.kind === 'transient') {
+    return {
+      event: 'transient_notice',
+      code: row.code,
+      utterance_id: uid,
+      duration_ms: row.durMs,
+      output,
+    };
+  }
+  const hasFallback = Boolean(fallback);
+  return {
+    event: 'utterance_completed',
+    utterance_id: uid,
+    outcome: row.code,
+    destination: row.dest,
+    fallback_used: hasFallback,
+    fallback_reason: hasFallback ? fallback : null,
+    fallback_chunks: hasFallback ? 1 : 0,
+    total_chunks: row.code === 'NO_TARGET_WINDOW' ? 1 : Number(chunk.split('/')[1]),
+    output,
+    duration_ms: row.durMs,
+  };
+}
+
+function render() {
+  const output = document.getElementById('outputSel').value;
+  const profile = document.getElementById('profileSel').value;
+  const chunk = document.getElementById('chunkSel').value;
+  const fallback = document.getElementById('fallbackSel').value;
+  const scale150 = document.getElementById('scale150').checked;
+  const reduced = document.getElementById('reducedMotion').checked;
+
+  document.body.classList.toggle('reduced-motion', reduced);
+  document.getElementById('slot-eDP-1').innerHTML = '';
+  document.getElementById('slot-DP-1').innerHTML = '';
+
+  const slot = document.getElementById(`slot-${output}`);
+  for (const n of activeNotices) {
+    const np = document.createElement('div');
+    np.className = 'notice-pill';
+    np.style.setProperty('--notice-accent', n.accent);
+    np.innerHTML = `${iconSvg(n.icon, n.accent)}<span>${n.copy}</span>`;
+    slot.appendChild(np);
+  }
+
+  let copy = currentRow.copy;
+  if (currentRow.code === 'FORMATTING') {
+    copy = `Formatting ${chunk}...`;
+  }
+
+  const bar = document.createElement('div');
+  bar.className = `vold-bar${scale150 ? ' scale-150' : ''}`;
+  bar.setAttribute('tabindex', '-1');
+  bar.style.setProperty('--bar-accent', currentRow.accent);
+
+  let extra = '';
+  if (currentRow.code === 'LISTENING_PTT') {
+    extra = `<span class="waveform" id="liveWave"><span></span><span></span><span></span><span></span><span></span></span><span class="static-level"></span><span class="vold-meta">${profile || 'private'}</span>`;
+  } else if (currentRow.code === 'LISTENING_CMD_DRAFT') {
+    extra = `<span class="vold-meta">draft</span>`;
+  } else if (currentRow.code === 'BUSY') {
+    extra = `<span class="busy-badge">Busy</span>`;
+  } else if (currentRow.code === 'FORMATTING') {
+    extra = `<div class="progress-track"><div class="progress-bar"></div></div>`;
+  }
+  if (currentRow.kind === 'outcome' && fallback) {
+    extra += `<span class="fallback-badge">Fallback</span>`;
+  }
+
+  bar.innerHTML = `<span class="vold-icon">${iconSvg(currentRow.icon, currentRow.accent)}</span><span class="vold-copy">${copy}</span>${extra}`;
+  slot.appendChild(bar);
+
+  document.getElementById('wireOut').textContent = JSON.stringify(
+    buildWire(currentRow, output, profile, fallback, chunk),
+    null,
+    2
+  );
+
+  for (const btn of document.querySelectorAll('.state-btn')) {
+    btn.classList.toggle('active', btn.dataset.code === currentRow.code);
+  }
+}
+
+function selectRow(row, clearNotice = true) {
+  currentRow = row;
+  if (clearNotice && row.kind !== 'transient') {
+    activeNotices = [];
+  }
+  render();
+}
+
+const buttons = document.getElementById('buttons');
+const auditBody = document.getElementById('auditBody');
+for (const row of ROWS) {
+  const b = document.createElement('button');
+  b.className = 'state-btn';
+  b.dataset.code = row.code;
+  b.style.borderLeftColor = row.accent;
+  b.textContent = row.code;
+  b.onclick = () => { clearTimers(); selectRow(row); };
+  buttons.appendChild(b);
+
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><code>${row.label || row.code}</code></td><td>${row.copy}</td><td><span class="swatch" style="background:${row.accent}"></span><code>${row.accent}</code></td><td><code>${row.dest}</code></td><td>${row.dur}</td><td><code>${row.tests}</code></td>`;
+  tr.style.cursor = 'pointer';
+  tr.onclick = () => { clearTimers(); selectRow(row); };
+  auditBody.appendChild(tr);
+}
+
+for (const id of ['outputSel', 'profileSel', 'chunkSel', 'fallbackSel', 'scale150', 'reducedMotion']) {
+  document.getElementById(id).addEventListener('change', render);
+}
+
+document.getElementById('btnAt46').onclick = () => {
+  clearTimers();
+  document.getElementById('fallbackSel').value = 'llm_unavailable';
+  activeNotices = [ROWS.find(r => r.code === 'COLD_WARMUP')];
+  selectRow(ROWS.find(r => r.code === 'LISTENING_PTT'), false);
+  scenarioTimers.push(setTimeout(() => {
+    activeNotices = [];
+    selectRow(ROWS.find(r => r.code === 'PASTE_DISPATCHED'), true);
+  }, 1100));
+};
+
+document.getElementById('btnAt29').onclick = () => {
+  clearTimers();
+  const fmt = ROWS.find(r => r.code === 'FORMATTING');
+  document.getElementById('fallbackSel').value = '';
+  document.getElementById('chunkSel').value = '1/3';
+  selectRow(fmt);
+  scenarioTimers.push(setTimeout(() => { document.getElementById('chunkSel').value = '2/3'; render(); }, 700));
+  scenarioTimers.push(setTimeout(() => { document.getElementById('chunkSel').value = '3/3'; render(); }, 1400));
+  scenarioTimers.push(setTimeout(() => { selectRow(ROWS.find(r => r.code === 'PASTE_DISPATCHED')); }, 2100));
+};
+
+document.getElementById('btnReconnect').onclick = () => {
+  clearTimers();
+  selectRow(ROWS.find(r => r.code === 'LISTENING_PTT'));
+  const snap = buildWire(currentRow, document.getElementById('outputSel').value, document.getElementById('profileSel').value, '', '1/3');
+  snap.event = 'state_snapshot';
+  document.getElementById('wireOut').textContent = JSON.stringify(snap, null, 2);
+};
+
+document.getElementById('btnAt53').onclick = () => {
+  clearTimers();
+  document.getElementById('outputSel').value = 'DP-1';
+  document.getElementById('fallbackSel').value = '';
+  selectRow(ROWS.find(r => r.code === 'NO_TARGET_WINDOW'));
+};
+
+waveTimer = setInterval(() => {
+  const wave = document.getElementById('liveWave');
+  if (!wave || document.body.classList.contains('reduced-motion')) return;
+  const t = Date.now() / 120;
+  [...wave.children].forEach((bar, i) => {
+    const h = 4 + Math.round((Math.sin(t + i * 1.1) * 0.5 + 0.5) * 11);
+    bar.style.height = `${h}px`;
+  });
+}, 33);
+
+render();
+</script>
+</body>
+</html>
