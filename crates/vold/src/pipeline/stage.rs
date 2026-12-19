@@ -182,6 +182,10 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         self.timing = StageTiming::default();
         self.chunk_durations = None;
     }
+    pub fn set_context(&mut self, profile: Profile, entries: Vec<Entry>) {
+        self.profile = profile;
+        self.entries = entries;
+    }
     /// Complete ordered long-chunk observations, or None when unavailable.
     pub fn chunk_durations(&self) -> Option<&[Duration]> {
         self.chunk_durations.as_deref()

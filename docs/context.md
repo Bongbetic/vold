@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: `#9`, `#18`, `#21` open (`#17` Void host setup & `--preflight` verified green locally). `#2`–`#8` closed; `#10`–`#17`, `#19`, and `#20` implemented and verified on `bong/spec-1`.
-- Current milestone / goal: **100% of v1 code (M1 + M2 + M3) + `#11` (OQ-05/OQ-04) + `#17` (Void host setup, `keyd`, models, `vold` running under `runsv`, `--preflight` green) are complete.** Remaining live runs: `#18` (M2 acceptance), `#9` (isolated M1 hardware/corpus closure), and `#21` (live M3 + final release gate).
+- Active tickets: `#9`, `#18`, `#21` open (`#17` Void host setup & `--preflight` verified green; `#18` live M2 suite & `AT-07b` 200-run benchmark complete, awaiting owner disposition on `AT-41` `wtype` rate). `#2`–`#8` closed; `#10`–`#17`, `#19`, and `#20` implemented and verified on `bong/spec-1`.
+- Current milestone / goal: **Live M2 desktop pipeline (`vold` + `vold-asr` + CUDA Qwen2.5-1.5B + `ext-data-control-v1` + `wtype`) is running under `runsv` with `AT-07b` 200/200 passing (0 fallbacks, `2,665 MiB` VRAM).** Pending: owner decision on `AT-41` (`8,128 ms` vs `5,000 ms` `wtype`/Niri floor) to close `#18`, `#9` isolated M1 hardware/corpus closure, and `#21` live M3 + final release gate.
 
 ## Architecture Snapshot
 
@@ -19,6 +19,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Decision Log (ADRs)
 
+- 2026-12-19: Live M2 acceptance (`#18`, `acceptance/evidence/m2/`) wired `DaemonPipeline::open_native` into `vold`, fixed `wtype` keymap race (`-s 50` + nonblocking `Event::Send` pumping), clipboard self-read deadlock (`snapshot_restorable` in-memory fast path + bounded `O_NONBLOCK` poll), clean `SIGTERM`/`SIGINT` worker teardown, `AT-44` staged cancel restore, and `AT-40` single-WARN guard. `AT-07b` passed `200/200` runs with `0` fallbacks (`2,665 / 4,096 MiB` VRAM). `AT-41` honestly recorded as `fail` (`8,128 ms` vs `5,000 ms`; `1x wtype 1,000 chars = 4,483 ms` floor on Niri 26.04) pending owner `OQ-03`/`Q-002` decision.
 - 2026-12-19: Stage 2 cleanup remediation (`3aaa09b`) landed (`128/130` clean, `95/130` saved Parakeet ASR, `98/130` co-resident Granite CUDA + `2,258 MiB` peak VRAM). Owner approved building agent-ready M2 code tickets (`#10`, `#12`–`#16`) now while keeping `#9` open for isolated hardware/corpus closure afterward, pausing only at human-only host/UI gates (`#11`, `#17`–`#19`).
 - 2026-12-13: The owner selected Granite as the preferred ASR candidate for qualification and approved work on the remaining #9 blockers, including Stage 2. Parakeet remains the production default until a separately reviewed Granite increment and unchanged acceptance gates pass.
 - 2026-12-13: Granite's isolated candidate frontend and CTC decoder are CPU-parity checked against its pinned processor; they do not select a provider or qualify its graph, runtime placement, accuracy, or latency.

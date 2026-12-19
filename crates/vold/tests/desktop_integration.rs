@@ -456,3 +456,252 @@ fn at06k_and_at11b_terminal_rich_flatten_and_command_draft_paste() {
     );
     assert_eq!(d.clipboard.pasted, vec![PasteShortcut::CtrlShiftV]);
 }
+
+#[test]
+fn at44_cancel_during_paste_settle_restores_or_preserves_without_paste() {
+    let mut d = make_daemon(
+        win_snap(1, "obsidian", "Notes", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+
+    // Owned case: restores "ORIGINAL" with zero paste keystrokes and one CANCELLED.
+    d.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"ORIGINAL".to_vec(),
+    }]);
+    d.trigger_ptt_press();
+    d.trigger_ptt_release();
+    assert!(d.stage_or_deliver(sample_processed("staged secret")));
+    assert_eq!(d.state(), State::StagingDispatch);
+    let cancel_resp = d.handle_request(req(ControlRequestWire::Cancel {}));
+    assert!(matches!(
+        cancel_resp.as_wire(),
+        ControlResponseWire::Success {
+            state: State::Idle,
+            ..
+        }
+    ));
+    assert!(d.clipboard.pasted.is_empty());
+    assert_eq!(last_outcome(&d.events), Some(Outcome::Cancelled));
+    assert_eq!(
+        d.clipboard.current_payload("text/plain;charset=utf-8"),
+        Some(&b"ORIGINAL"[..])
+    );
+    let cancelled_count = d
+        .events
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.as_wire(),
+                EventWire::UtteranceCompleted {
+                    outcome: Outcome::Cancelled,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(cancelled_count, 1);
+
+    // Ownership-lost case: preserves "NEWER" copied before cancel.
+    d.trigger_ptt_press();
+    d.trigger_ptt_release();
+    assert!(d.stage_or_deliver(sample_processed("staged secret 2")));
+    d.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"NEWER".to_vec(),
+    }]);
+    let cancel_resp = d.handle_request(req(ControlRequestWire::Cancel {}));
+    assert!(matches!(
+        cancel_resp.as_wire(),
+        ControlResponseWire::Success {
+            state: State::Idle,
+            ..
+        }
+    ));
+    assert!(d.clipboard.pasted.is_empty());
+    assert_eq!(
+        d.clipboard.current_payload("text/plain;charset=utf-8"),
+        Some(&b"NEWER"[..])
+    );
+}
+
+#[test]
+fn abort_from_pipeline_and_command_copied_autodismiss() {
+    let mut d = make_daemon(
+        win_snap(1, "obsidian", "Notes", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    d.trigger_ptt_press();
+    let uid = d.policy.active_utterance_id().unwrap();
+    d.notify_cold_warmup(uid);
+    d.abort_from_pipeline(uid, Outcome::NoSpeech);
+    assert_eq!(d.state(), State::Idle);
+    assert_eq!(last_outcome(&d.events), Some(Outcome::NoSpeech));
+
+    // AT-46 event ordering: transient_cleared precedes utterance_completed.
+    let cleared_idx = d
+        .events
+        .events
+        .iter()
+        .position(|e| matches!(e.as_wire(), EventWire::TransientCleared { .. }))
+        .unwrap();
+    let completed_idx = d
+        .events
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e.as_wire(),
+                EventWire::UtteranceCompleted {
+                    outcome: Outcome::NoSpeech,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(cleared_idx < completed_idx);
+
+    // CommandCopied auto-dismisses after 4,000 ms.
+    d.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"source text".to_vec(),
+    }]);
+    d.handle_request(req(ControlRequestWire::Command {
+        mode: CommandMode::FromClipboard,
+    }));
+    assert!(!d.stage_or_deliver(sample_processed("SOURCE TEXT")));
+    assert_eq!(d.state(), State::CommandCopied);
+    d.tick_pending_restore(Instant::now() + Duration::from_millis(4_100))
+        .unwrap();
+    assert_eq!(d.state(), State::Idle);
+}
+
+#[test]
+fn m2_privacy_profiles_surface_ambiguity_and_command_clip_abort() {
+    // AT-05a: KeePassXC focus switch discards with zero clipboard writes.
+    let mut d = make_daemon(
+        win_snap(10, "org.keepassxc.KeePassXC", "Vault", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    let writes_before = d.clipboard.write_count;
+    d.trigger_ptt_press();
+    d.on_session_update(SessionUpdate::WindowFocusChanged(None));
+    assert!(!d.stage_or_deliver(sample_processed("secret")));
+    assert_eq!(d.clipboard.write_count, writes_before);
+    assert_eq!(
+        last_outcome(&d.events),
+        Some(Outcome::FocusChangedDiscarded)
+    );
+
+    // AT-38a: browser tab titled "vim tutorial" stays default profile.
+    let mut browser = make_daemon(
+        win_snap(2, "google-chrome", "vim tutorial - Google Chrome", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    browser.trigger_ptt_press();
+    assert!(browser.events.events.iter().any(|e| matches!(
+        e.as_wire(),
+        EventWire::StateChanged { profile: Some(p), .. } if p == "default"
+    )));
+
+    // AT-45b + AT-52e: launcher opening mid-recording -> TARGET_LOST_DISCARDED.
+    let mut l = make_daemon(
+        win_snap(3, "obsidian", "Doc", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    l.trigger_ptt_press();
+    l.on_session_update(SessionUpdate::LayersChanged(vec![LayerSurfaceInfo {
+        namespace: "dms:spotlight".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    }]));
+    assert!(!l.stage_or_deliver(sample_processed("dropped")));
+    assert_eq!(last_outcome(&l.events), Some(Outcome::TargetLostDiscarded));
+
+    // AT-52h: single OnDemand pop-up while underlying window focused blocks trigger.
+    l.on_session_update(SessionUpdate::LayersChanged(vec![LayerSurfaceInfo {
+        namespace: "unknown-popup".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::OnDemand,
+    }]));
+    let rej = l.trigger_ptt_press();
+    assert!(matches!(
+        rej.as_wire(),
+        ControlResponseWire::Error { code, exit_code: 1, .. } if code == "NO_TARGET_WINDOW"
+    ));
+
+    // AT-52i: Exclusive layer opening after stage suppresses paste and restores original.
+    l.on_session_update(SessionUpdate::LayersChanged(Vec::new()));
+    l.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"SAFE".to_vec(),
+    }]);
+    l.trigger_ptt_press();
+    assert!(l.stage_or_deliver(sample_processed("staged")));
+    l.on_session_update(SessionUpdate::LayersChanged(vec![LayerSurfaceInfo {
+        namespace: "polkit-agent".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    }]));
+    assert_eq!(
+        l.finish_pre_paste(Instant::now()),
+        Some(Outcome::TargetLostAbortedPostStage)
+    );
+    assert!(l.clipboard.pasted.is_empty());
+    assert_eq!(
+        l.clipboard.current_payload("text/plain;charset=utf-8"),
+        Some(&b"SAFE"[..])
+    );
+
+    // AT-26a/b: identical-content external recopy during pending_restore cancels restore.
+    let mut c = make_daemon(
+        win_snap(1, "obsidian", "Doc", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    c.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"ORIG".to_vec(),
+    }]);
+    c.trigger_ptt_press();
+    assert!(c.stage_or_deliver(sample_processed("approved")));
+    let t0 = Instant::now();
+    assert_eq!(c.finish_pre_paste(t0), Some(Outcome::PasteDispatched));
+    // External copy of exact same text ("approved") invalidates our source ID.
+    c.clipboard.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"approved".to_vec(),
+    }]);
+    assert!(!c
+        .tick_pending_restore(t0 + Duration::from_millis(350))
+        .unwrap());
+    assert_eq!(
+        c.clipboard.current_payload("text/plain;charset=utf-8"),
+        Some(&b"approved"[..])
+    );
+
+    // AT-55: layer_ignore_namespaces allows OnDemand bar without tripping gate.
+    let mut cfg =
+        VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap();
+    cfg.privacy.layer_ignore_namespaces = vec!["dms:bar".into()];
+    let mut ignored = DesktopDaemon::new(
+        cfg,
+        SessionCache::from_snapshot(win_snap(1, "obsidian", "Doc", "eDP-1")),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        RecordingTyper::wtype(),
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    ignored.on_session_update(SessionUpdate::LayersChanged(vec![LayerSurfaceInfo {
+        namespace: "dms:bar".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::OnDemand,
+    }]));
+    ignored.trigger_ptt_press();
+    assert!(ignored.stage_or_deliver(sample_processed("allowed")));
+    assert_eq!(
+        ignored.finish_pre_paste(Instant::now()),
+        Some(Outcome::PasteDispatched)
+    );
+}

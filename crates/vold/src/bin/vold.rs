@@ -159,6 +159,93 @@ fn default_paths() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBu
     (config_path, runtime_dir, data_dir)
 }
 
+static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "native-capture")]
+fn resolve_helper_binary(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "native-capture")]
+fn map_start_outcome(outcome: vold::pipeline::StartOutcome) -> vold_contract::Outcome {
+    use vold::pipeline::StartOutcome;
+    use vold_contract::Outcome;
+    match outcome {
+        StartOutcome::MicUnavailable => Outcome::MicUnavailable,
+        StartOutcome::CudaUnavailable => Outcome::CudaUnavailable,
+        StartOutcome::AsrTimeout => Outcome::AsrTimeout,
+        StartOutcome::AsrCrashed | StartOutcome::AsrFailed | StartOutcome::Busy => {
+            Outcome::AsrCrash
+        }
+        StartOutcome::Recording => Outcome::NoSpeech,
+    }
+}
+
+#[cfg(feature = "native-capture")]
+fn map_stage_outcome(outcome: &vold::pipeline::StageOutcome) -> vold_contract::Outcome {
+    use vold::cleanup::CommandFailure;
+    use vold::pipeline::StageOutcome;
+    use vold_contract::Outcome;
+    match outcome {
+        StageOutcome::NoSpeech => Outcome::NoSpeech,
+        StageOutcome::DeviceDisconnected => Outcome::DeviceDisconnected,
+        StageOutcome::AsrTimeout => Outcome::AsrTimeout,
+        StageOutcome::CudaUnavailable => Outcome::CudaUnavailable,
+        StageOutcome::AsrCrashed | StageOutcome::AsrFailed | StageOutcome::CleanupFailed => {
+            Outcome::AsrCrash
+        }
+        StageOutcome::Cancelled => Outcome::Cancelled,
+        StageOutcome::CommandFailed(CommandFailure::Timeout) => Outcome::CommandTimeout,
+        StageOutcome::CommandFailed(CommandFailure::Unavailable) => Outcome::LlmUnavailable,
+        StageOutcome::CommandFailed(CommandFailure::SelectionTooLarge) => {
+            Outcome::SelectionTooLarge
+        }
+        StageOutcome::CommandFailed(CommandFailure::Truncated | CommandFailure::InvalidOutput) => {
+            Outcome::CommandInvalidOutput
+        }
+        StageOutcome::CommandFailed(CommandFailure::Cancelled) => Outcome::Cancelled,
+        StageOutcome::Delivered { .. } => Outcome::PasteDispatched,
+    }
+}
+
+#[cfg(feature = "native-capture")]
+type NativePipeline = vold::pipeline::DaemonPipeline<
+    vold::capture::pipewire_input::PipeWireSource,
+    vold::capture::silero::SileroVad,
+>;
+
+#[cfg(feature = "native-capture")]
+struct WorkerResult {
+    pipeline: NativePipeline,
+    utterance_id: u64,
+    outcome: vold::pipeline::StageOutcome,
+    final_text: Option<String>,
+    raw_asr: Option<String>,
+    fallback_chunks: u32,
+    total_chunks: u32,
+}
+
 fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -175,6 +262,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     use vold::store::SqliteStore;
 
     let (mut config_path, mut runtime_dir, mut data_dir) = default_paths();
+    let mut no_pipeline = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].to_str() {
@@ -189,6 +277,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
             Some("--data-dir") if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
+            }
+            Some("--no-pipeline") => {
+                no_pipeline = true;
+                i += 1;
             }
             _ => return Err("invalid daemon arguments".into()),
         }
@@ -230,19 +322,107 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         .unwrap_or_else(|| SessionCache::new(false));
 
     let mut ptt = EvdevPttSource::new(config.to_ptt_config()).ok();
+    let mut ptt_missing_warned = false;
     if ptt
         .as_ref()
         .is_none_or(|p| p.filter().attached_count() == 0)
     {
         eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+        ptt_missing_warned = true;
     }
 
     let mut daemon = DesktopDaemon::new(config, session, clipboard, typer, events, store)
         .map_err(|e| e.to_string())?;
 
-    loop {
+    SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `handle_shutdown_signal` only stores to an `AtomicBool`.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    #[cfg(feature = "native-capture")]
+    let mut pipeline_slot: Option<NativePipeline> = if no_pipeline {
+        None
+    } else {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let runtime_root = runtime_dir.parent().map(PathBuf::from);
+        let asr_exe = resolve_helper_binary("vold-asr");
+        let capture_helper = resolve_helper_binary("vold-capture-helper");
+        match (home, runtime_root, asr_exe, capture_helper) {
+            (Some(h), Some(rr), Some(asr), Some(helper)) => {
+                let deadline =
+                    vold::supervision::Deadline(Instant::now() + vold::supervision::WARMUP_TIMEOUT);
+                match vold::pipeline::DaemonPipeline::open_native(
+                    &h,
+                    &rr,
+                    &asr,
+                    &helper,
+                    vold::cleanup::Profile::Default,
+                    Vec::new(),
+                    deadline,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        eprintln!("WARN: PIPELINE_UNAVAILABLE ({})", err.kind());
+                        None
+                    }
+                }
+            }
+            _ => {
+                eprintln!("WARN: PIPELINE_UNAVAILABLE (missing helper binaries or paths)");
+                None
+            }
+        }
+    };
+    #[cfg(not(feature = "native-capture"))]
+    let _ = no_pipeline;
+
+    #[cfg(feature = "native-capture")]
+    let mut active_capture_uid: Option<u64> = None;
+    #[cfg(feature = "native-capture")]
+    let mut cancel_token: Option<std::sync::Arc<vold::pipeline::StageCancellation>> = None;
+    #[cfg(feature = "native-capture")]
+    let mut worker_rx: Option<std::sync::mpsc::Receiver<WorkerResult>> = None;
+    #[cfg(feature = "native-capture")]
+    let mut last_tick = Instant::now();
+    let mut paste_deadline: Option<Instant> = None;
+
+    while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = daemon.clipboard.pump_nonblocking();
         let _ = daemon.events.accept_subscribers();
         let _ = ctl_server.poll_once(&mut daemon);
+        if let Some((wl_display, niri_sock)) = daemon.take_pending_attach() {
+            if !wl_display.is_empty() {
+                std::env::set_var("WAYLAND_DISPLAY", &wl_display);
+                if let Ok(new_clip) = WaylandClipboardAdapter::connect() {
+                    daemon.clipboard = new_clip;
+                }
+            }
+            if !niri_sock.is_empty() {
+                std::env::set_var("NIRI_SOCKET", &niri_sock);
+                let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
+                cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
+                    Some(Duration::from_millis(
+                        daemon.config.privacy.layer_poll_interval_ms,
+                    ))
+                } else {
+                    None
+                };
+                if let Ok(client) = NiriSessionClient::connect(cfg) {
+                    if let Ok(snap) = client.snapshot() {
+                        daemon.session = SessionCache::from_snapshot(snap);
+                    }
+                    niri_client = Some(client);
+                }
+            }
+        }
         if let Some(client) = niri_client.as_mut() {
             while let Ok(Some(update)) = client.next_update() {
                 daemon.on_session_update(update);
@@ -261,18 +441,260 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         let _ = daemon.trigger_ptt_release();
                     }
                     PttEvent::DeviceMissing => {
-                        eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+                        if !ptt_missing_warned {
+                            eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+                            ptt_missing_warned = true;
+                        }
                     }
                     PttEvent::DeviceDisconnected | PttEvent::WakeFromSuspend => {
                         let _ = daemon.policy.handle_wake_from_suspend();
                     }
-                    PttEvent::DeviceRecovered => {}
+                    PttEvent::DeviceRecovered => {
+                        ptt_missing_warned = false;
+                    }
                 }
+            }
+        }
+
+        #[cfg(feature = "native-capture")]
+        {
+            use vold::pipeline::{PipelineNotice, StageOutcome, StartOutcome};
+            use vold::supervision::{Deadline, WARMUP_TIMEOUT};
+            use vold_contract::{Mode, State};
+
+            if daemon.take_breaker_reset() {
+                if let Some(p) = pipeline_slot.as_mut() {
+                    p.reset_asr_breaker();
+                    p.reset_llama_breaker();
+                }
+            }
+
+            let cur_state = daemon.state();
+            let cur_uid = daemon.policy.active_utterance_id();
+            let is_listening = matches!(
+                cur_state,
+                State::ListeningPtt
+                    | State::ListeningToggle
+                    | State::ListeningCmdDraft
+                    | State::ListeningCmdClip
+            );
+
+            // Handle cancellation while listening or processing.
+            if cur_state == State::Idle {
+                if let Some(token) = cancel_token.as_ref() {
+                    let _ = token.cancel();
+                }
+                if let (Some(uid), Some(p)) = (active_capture_uid.take(), pipeline_slot.as_mut()) {
+                    if let Some(token) = cancel_token.take() {
+                        let _ = p.cancel_capture(uid, &token);
+                    }
+                }
+            }
+
+            // Start native capture when entering a listening state.
+            if is_listening {
+                if let Some(uid) = cur_uid {
+                    if active_capture_uid != Some(uid) {
+                        if let Some(p) = pipeline_slot.as_mut() {
+                            let dl = Deadline(Instant::now() + WARMUP_TIMEOUT);
+                            match p.start(uid, dl) {
+                                Ok(StartOutcome::Recording) => {
+                                    for notice in p.take_notices() {
+                                        match notice {
+                                            PipelineNotice::ColdWarmup(nid) => {
+                                                daemon.notify_cold_warmup(nid)
+                                            }
+                                            PipelineNotice::Cleared(nid) => {
+                                                daemon.clear_cold_warmup(nid)
+                                            }
+                                        }
+                                    }
+                                    active_capture_uid = Some(uid);
+                                    cancel_token = Some(std::sync::Arc::new(
+                                        vold::pipeline::StageCancellation::default(),
+                                    ));
+                                }
+                                Ok(other) => {
+                                    for notice in p.take_notices() {
+                                        if let PipelineNotice::Cleared(nid) = notice {
+                                            daemon.clear_cold_warmup(nid);
+                                        }
+                                    }
+                                    daemon.abort_from_pipeline(uid, map_start_outcome(other));
+                                }
+                                Err(_) => {
+                                    daemon.abort_from_pipeline(
+                                        uid,
+                                        vold_contract::Outcome::MicUnavailable,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hand off finished capture to background inference worker thread.
+            if cur_state == State::Transcribing {
+                if let (Some(uid), Some(token)) = (active_capture_uid, cancel_token.clone()) {
+                    if cur_uid == Some(uid) {
+                        if let Some(mut p) = pipeline_slot.take() {
+                            let profile = daemon
+                                .policy
+                                .active_profile()
+                                .unwrap_or(vold::cleanup::Profile::Default);
+                            let entries = daemon.load_rule_entries();
+                            let mode = daemon.policy.active_mode().unwrap_or(Mode::Ptt);
+                            let cmd_source = if mode == Mode::CommandClip {
+                                daemon.active_command_clip_source()
+                            } else {
+                                None
+                            };
+                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                            worker_rx = Some(rx);
+                            active_capture_uid = None;
+                            std::thread::spawn(move || {
+                                p.set_context(profile, entries);
+                                let outcome = match mode {
+                                    Mode::CommandClip => {
+                                        p.finish_command(uid, cmd_source.as_deref(), &token)
+                                    }
+                                    Mode::CommandDraft => p.finish_command(uid, None, &token),
+                                    Mode::Ptt | Mode::Toggle => p.finish_dictation(uid, &token),
+                                }
+                                .unwrap_or(StageOutcome::AsrFailed);
+                                let timing = p.stage_timing().unwrap_or_default();
+                                let final_text = p.take_completion().map(|(_, t)| t);
+                                let raw_asr = p.take_raw_asr().map(|(_, t)| t);
+                                let _ = tx.send(WorkerResult {
+                                    pipeline: p,
+                                    utterance_id: uid,
+                                    outcome,
+                                    final_text,
+                                    raw_asr,
+                                    fallback_chunks: timing.fallback_chunks as u32,
+                                    total_chunks: timing.total_chunks.max(1) as u32,
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Reap completed inference worker result.
+            if let Some(rx) = worker_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(mut res) => {
+                        worker_rx = None;
+                        for notice in res.pipeline.take_notices() {
+                            if let PipelineNotice::Cleared(nid) = notice {
+                                daemon.clear_cold_warmup(nid);
+                            }
+                        }
+                        let is_current = daemon.policy.active_utterance_id()
+                            == Some(res.utterance_id)
+                            && daemon.state() == State::Transcribing;
+                        pipeline_slot = Some(res.pipeline);
+                        cancel_token = None;
+                        if is_current {
+                            match res.outcome {
+                                StageOutcome::Delivered {
+                                    fallback_reason, ..
+                                } => {
+                                    daemon.clear_cold_warmup(res.utterance_id);
+                                    let final_text = res.final_text.unwrap_or_default();
+                                    let raw_asr = res.raw_asr.unwrap_or_else(|| final_text.clone());
+                                    let processed = vold::daemon::ProcessedUtterance {
+                                        raw_asr,
+                                        final_text,
+                                        fallback_used: fallback_reason.is_some(),
+                                        fallback_reason,
+                                        fallback_chunks: res.fallback_chunks,
+                                        total_chunks: res.total_chunks,
+                                    };
+                                    if daemon.stage_or_deliver(processed) {
+                                        paste_deadline = Some(
+                                            Instant::now()
+                                                + Duration::from_millis(
+                                                    daemon.config.injection.paste_settle_ms,
+                                                ),
+                                        );
+                                    }
+                                }
+                                other => {
+                                    daemon.abort_from_pipeline(
+                                        res.utterance_id,
+                                        map_stage_outcome(&other),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker_rx = None;
+                        cancel_token = None;
+                    }
+                }
+            }
+
+            // Poll/tick pipeline when owned on main thread.
+            if let Some(p) = pipeline_slot.as_mut() {
+                let _ = p.poll();
+                for notice in p.take_notices() {
+                    match notice {
+                        PipelineNotice::ColdWarmup(nid) => daemon.notify_cold_warmup(nid),
+                        PipelineNotice::Cleared(nid) => daemon.clear_cold_warmup(nid),
+                    }
+                }
+                if let Some((uid, term)) = p.take_terminal() {
+                    active_capture_uid = None;
+                    cancel_token = None;
+                    daemon.abort_from_pipeline(uid, map_stage_outcome(&term));
+                }
+                let now = Instant::now();
+                if now.saturating_duration_since(last_tick) >= Duration::from_secs(1) {
+                    last_tick = now;
+                    let _ = p.tick(now, Deadline(now + WARMUP_TIMEOUT));
+                }
+            }
+        }
+
+        if paste_deadline.is_some_and(|d| Instant::now() >= d) {
+            paste_deadline = None;
+            if daemon.has_staged() {
+                let _ = daemon.finish_pre_paste(Instant::now());
             }
         }
         let _ = daemon.tick_pending_restore(Instant::now());
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    #[cfg(feature = "native-capture")]
+    {
+        if let Some(token) = cancel_token.as_ref() {
+            let _ = token.cancel();
+        }
+        if let Some(rx) = worker_rx.take() {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        pipeline_slot = Some(res.pipeline);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        if let Some(mut p) = pipeline_slot.take() {
+            let _ = p.shutdown();
+        }
+    }
+    Ok(())
 }
 
 fn main() {

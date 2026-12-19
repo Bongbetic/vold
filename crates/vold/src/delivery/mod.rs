@@ -103,6 +103,9 @@ pub trait ClipboardAdapter {
     fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError>;
     fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError>;
     fn ownership(&self, source_id: u64) -> SourceOwnership;
+    fn sync(&mut self) -> Result<(), DeliveryError> {
+        Ok(())
+    }
     fn restore(
         &mut self,
         source_id: u64,

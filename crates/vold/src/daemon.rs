@@ -129,7 +129,10 @@ pub struct DesktopDaemon<C, T, E> {
     staged: Option<StagedDispatch>,
     cmd_clip: Option<CommandClipSession>,
     attached_session: Option<(String, String)>,
+    attach_dirty: bool,
     breaker_resets: u64,
+    breaker_reset_dirty: bool,
+    command_copied_at: Option<Instant>,
     cold_warmup_active: bool,
     rejected_seq: u64,
 }
@@ -161,7 +164,10 @@ where
             staged: None,
             cmd_clip: None,
             attached_session: None,
+            attach_dirty: false,
             breaker_resets: 0,
+            breaker_reset_dirty: false,
+            command_copied_at: None,
             cold_warmup_active: false,
             rejected_seq: 1_000_000,
         })
@@ -171,8 +177,60 @@ where
         self.breaker_resets
     }
 
+    pub fn take_breaker_reset(&mut self) -> bool {
+        let dirty = self.breaker_reset_dirty;
+        self.breaker_reset_dirty = false;
+        dirty
+    }
+
     pub fn attached_session(&self) -> Option<&(String, String)> {
         self.attached_session.as_ref()
+    }
+
+    pub fn take_pending_attach(&mut self) -> Option<(String, String)> {
+        if self.attach_dirty {
+            self.attach_dirty = false;
+            self.attached_session.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn active_command_clip_source(&self) -> Option<String> {
+        let bytes = &self.cmd_clip.as_ref()?.initial_text_bytes;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+
+    pub fn load_rule_entries(&self) -> Vec<crate::cleanup::Entry> {
+        let mut entries = Vec::new();
+        if let Ok(dict) = self.store.dict_list() {
+            for r in dict {
+                entries.push(crate::cleanup::Entry::replacement(
+                    &r.spoken_norm,
+                    &r.canonical,
+                ));
+            }
+        }
+        if let Ok(snippets) = self.store.snippet_list() {
+            for s in snippets {
+                if s.enabled {
+                    entries.push(crate::cleanup::Entry::snippet(&s.trigger_norm, &s.body));
+                }
+            }
+        }
+        entries
+    }
+
+    pub fn abort_from_pipeline(&mut self, utterance_id: u64, outcome: Outcome) {
+        if !self.policy.abort_active(utterance_id) {
+            return;
+        }
+        self.staged = None;
+        self.cmd_clip = None;
+        self.command_copied_at = None;
+        self.clear_cold_warmup(utterance_id);
+        self.emit_completed(Some(utterance_id), outcome, false, None, 0, 1);
+        self.emit_state_changed(None, None, None, None, false);
     }
 
     pub fn state(&self) -> State {
@@ -187,6 +245,16 @@ where
         let restored = self.pending_restore.poll_due(now, &mut self.clipboard)?;
         if !self.pending_restore.is_pending() {
             self.policy.set_pending_restore(false);
+        }
+        if self
+            .command_copied_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(4_000))
+        {
+            self.command_copied_at = None;
+            if self.policy.state() == State::CommandCopied {
+                self.policy.acknowledge_command_copied_dismissed();
+                self.emit_state_changed(None, None, None, None, false);
+            }
         }
         Ok(restored)
     }
@@ -615,6 +683,7 @@ where
                     0,
                     1,
                 );
+                self.command_copied_at = Some(Instant::now());
                 self.emit_state_changed(Some(mode), Some(utterance_id), Some(profile), None, false);
                 false
             }
@@ -644,6 +713,7 @@ where
     /// Execute the Pre-Paste Gate (`REQ-INJ-05`) for a staged utterance after `paste_settle_ms`.
     pub fn finish_pre_paste(&mut self, now: Instant) -> Option<Outcome> {
         let staged = self.staged.take()?;
+        let _ = self.clipboard.sync();
         let ownership_lost = self.clipboard.ownership(staged.source_id) != SourceOwnership::Owned;
         let decision = self.policy.evaluate_pre_paste_live(ownership_lost);
         let delay = Duration::from_millis(self.config.injection.restore_delay_ms);
@@ -777,6 +847,7 @@ where
                 }
             }
             ControlRequestWire::Cancel {} => {
+                let was_staging = self.policy.state() == State::StagingDispatch;
                 let (state, eff, exit) = self.policy.handle_cancel();
                 if exit == ExitCode::AlreadyCommitted as u8 {
                     return err_response(
@@ -785,12 +856,17 @@ where
                         "command already committed",
                     );
                 }
+                if was_staging {
+                    self.finish_pre_paste(Instant::now());
+                    return ok_response(self.policy.state(), self.policy.active_utterance_id());
+                }
                 if let Some(AuthorizedEffect::AbortNoSideEffects {
                     utterance_id,
                     outcome,
                 }) = eff
                 {
                     let _ = self.cmd_clip.take();
+                    self.command_copied_at = None;
                     self.emit_completed(Some(utterance_id), outcome, false, None, 0, 1);
                     self.emit_state_changed(None, None, None, None, false);
                 }
@@ -815,10 +891,12 @@ where
                 niri_socket,
             } => {
                 self.attached_session = Some((wayland_display.clone(), niri_socket.clone()));
+                self.attach_dirty = true;
                 ok_response(self.policy.state(), self.policy.active_utterance_id())
             }
             ControlRequestWire::Doctor {} => {
                 self.breaker_resets = self.breaker_resets.saturating_add(1);
+                self.breaker_reset_dirty = true;
                 ok_response(self.policy.state(), self.policy.active_utterance_id())
             }
             ControlRequestWire::Models { .. } => {

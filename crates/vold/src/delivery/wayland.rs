@@ -8,7 +8,7 @@ use super::{
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::process::Command;
 use vold_contract::DataControlProtocol;
 use wayland_client::backend::ObjectId;
@@ -90,35 +90,32 @@ fn write_all_and_close(fd: OwnedFd, bytes: &[u8]) {
     let _ = file.write_all(bytes);
 }
 
-fn emit_paste_command(shortcut: PasteShortcut) -> Result<(), DeliveryError> {
+fn spawn_paste_command(shortcut: PasteShortcut) -> Result<std::process::Child, DeliveryError> {
     let backend = SystemDirectTyper::detect_from_path().backend();
-    let status = match (backend, shortcut) {
+    let child = match (backend, shortcut) {
         (Some(super::DirectTypeBackend::Wtype), PasteShortcut::CtrlV) => Command::new("wtype")
-            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
-            .status()
+            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl", "-s", "50"])
+            .spawn()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Wtype), PasteShortcut::CtrlShiftV) => Command::new("wtype")
             .args([
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
+                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", "-s", "50",
             ])
-            .status()
+            .spawn()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Ydotool), PasteShortcut::CtrlV) => Command::new("ydotool")
             .args(["key", "29:1", "47:1", "47:0", "29:0"])
-            .status()
+            .spawn()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Ydotool), PasteShortcut::CtrlShiftV) => {
             Command::new("ydotool")
                 .args(["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
-                .status()
+                .spawn()
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
         }
         (None, _) => return Err(DeliveryError::BackendUnavailable),
     };
-    if !status.success() {
-        return Err(DeliveryError::Io("paste command exited non-zero".into()));
-    }
-    Ok(())
+    Ok(child)
 }
 
 enum ProtocolDevice {
@@ -499,6 +496,51 @@ impl WaylandClipboardAdapter {
         Ok(())
     }
 
+    /// Flush outgoing requests and dispatch any immediately readable compositor events
+    /// (such as `Event::Send` or `Event::Cancelled`) without blocking the daemon loop.
+    pub fn pump_nonblocking(&mut self) -> Result<(), DeliveryError> {
+        if let Err(err) = self.queue.flush() {
+            let is_would_block = matches!(
+                err,
+                wayland_client::backend::WaylandError::Io(ref io_err)
+                    if io_err.kind() == std::io::ErrorKind::WouldBlock
+            );
+            if !is_would_block {
+                return Err(DeliveryError::Io(err.to_string()));
+            }
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        if let Some(guard) = self.queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a valid single-element `pollfd` struct.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                if let Err(err) = guard.read() {
+                    let is_would_block = matches!(
+                        err,
+                        wayland_client::backend::WaylandError::Io(ref io_err)
+                            if io_err.kind() == std::io::ErrorKind::WouldBlock
+                    );
+                    if !is_would_block {
+                        return Err(DeliveryError::Io(err.to_string()));
+                    }
+                }
+                self.queue
+                    .dispatch_pending(&mut self.state)
+                    .map_err(|e| DeliveryError::Io(e.to_string()))?;
+            } else {
+                drop(guard);
+            }
+        }
+        Ok(())
+    }
+
     fn publish_map(&mut self, payloads: HashMap<String, Vec<u8>>) -> Result<u64, DeliveryError> {
         let source_id = self.next_source_id;
         self.next_source_id = self.next_source_id.saturating_add(1);
@@ -542,9 +584,17 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         self.queue
             .roundtrip(&mut self.state)
             .map_err(|e| DeliveryError::Io(e.to_string()))?;
-        Ok(ClipboardOffer {
-            mimes: self.state.current_mimes(),
-        })
+        let mut mimes = self.state.current_mimes();
+        if mimes.is_empty() {
+            if let Some(src_id) = self.state.active_source_id {
+                if !self.state.cancelled_sources.contains(&src_id) {
+                    if let Some(owned) = self.state.source_payloads.get(&src_id) {
+                        mimes = owned.keys().cloned().collect();
+                    }
+                }
+            }
+        }
+        Ok(ClipboardOffer { mimes })
     }
 
     fn snapshot_restorable(
@@ -555,6 +605,35 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         self.queue
             .roundtrip(&mut self.state)
             .map_err(|e| DeliveryError::Io(e.to_string()))?;
+
+        // Fast path: if we currently own the active clipboard source (e.g. right after
+        // `COMMAND_COPIED` or recovery publish), read directly from memory to avoid a
+        // single-threaded self-pipe deadlock in `offer.receive()`.
+        if let Some(src_id) = self.state.active_source_id {
+            if !self.state.cancelled_sources.contains(&src_id) {
+                if let Some(owned_map) = self.state.source_payloads.get(&src_id) {
+                    let mut payloads = Vec::new();
+                    let mut total_bytes = 0usize;
+                    for mime in restorable_mimes {
+                        if let Some(bytes) = owned_map.get(mime) {
+                            total_bytes = total_bytes.saturating_add(bytes.len());
+                            if total_bytes > max_bytes {
+                                return Err(DeliveryError::OfferTooLarge);
+                            }
+                            payloads.push(ClipboardPayload {
+                                mime: mime.clone(),
+                                bytes: bytes.clone(),
+                            });
+                        }
+                    }
+                    return Ok(ClipboardSnapshot {
+                        payloads,
+                        total_bytes,
+                    });
+                }
+            }
+        }
+
         let offered = self.state.current_mimes();
         let target_mimes: Vec<String> = offered
             .into_iter()
@@ -565,24 +644,48 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
 
         for mime in target_mimes {
             let (mut read_file, write_fd) = create_pipe()?;
+            // Set O_NONBLOCK so a slow/hung clipboard peer can never wedge `vold`.
+            let raw_fd = read_file.as_raw_fd();
+            // SAFETY: `raw_fd` is a valid owned pipe fd.
+            let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+            if flags >= 0 {
+                let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            }
             match &self.state.current_offer {
                 Some(ActiveOffer::Ext(o)) => o.receive(mime.clone(), write_fd.as_fd()),
                 Some(ActiveOffer::Wlr(o)) => o.receive(mime.clone(), write_fd.as_fd()),
                 None => continue,
             }
             drop(write_fd);
-            self.queue
-                .flush()
-                .map_err(|e| DeliveryError::Io(e.to_string()))?;
+            let _ = self.queue.flush();
             let remaining = max_bytes.saturating_sub(total_bytes);
             let mut buf = Vec::new();
-            let read_limit = remaining.saturating_add(1) as u64;
-            Read::by_ref(&mut read_file)
-                .take(read_limit)
-                .read_to_end(&mut buf)
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?;
-            if buf.len() > remaining {
-                return Err(DeliveryError::OfferTooLarge);
+            let mut chunk = [0u8; 8192];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                let _ = self.pump_nonblocking();
+                match read_file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len().saturating_add(n) > remaining {
+                            return Err(DeliveryError::OfferTooLarge);
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(DeliveryError::Io("clipboard read timed out".into()));
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: raw_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: `pfd` points to a valid single-element `pollfd`.
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    }
+                    Err(e) => return Err(DeliveryError::Io(e.kind().to_string())),
+                }
             }
             total_bytes = total_bytes.saturating_add(buf.len());
             payloads.push(ClipboardPayload { mime, bytes: buf });
@@ -623,6 +726,13 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         } else {
             SourceOwnership::Cancelled
         }
+    }
+
+    fn sync(&mut self) -> Result<(), DeliveryError> {
+        self.queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        Ok(())
     }
 
     fn restore(
@@ -670,7 +780,28 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
     }
 
     fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> {
-        emit_paste_command(shortcut)
+        let mut child = spawn_paste_command(shortcut)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            let _ = self.pump_nonblocking();
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
+            {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(DeliveryError::Io("paste command timed out".into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = self.pump_nonblocking();
+        if !status.success() {
+            return Err(DeliveryError::Io("paste command exited non-zero".into()));
+        }
+        Ok(())
     }
 }
 

@@ -517,6 +517,11 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             self.asr_retry = Some(Instant::now());
         }
     }
+    pub fn set_context(&mut self, profile: Profile, entries: Vec<Entry>) {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.set_context(profile, entries);
+        }
+    }
     pub fn idle_unload(&mut self, deadline: Deadline) -> io::Result<()> {
         if self.active.is_some() {
             return Err(io::Error::other("capture active"));

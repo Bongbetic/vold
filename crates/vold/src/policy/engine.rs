@@ -171,6 +171,16 @@ impl PolicyEngine {
         self.active = None;
     }
 
+    /// Abort the specified active utterance and return the state machine to `Idle`.
+    pub fn abort_active(&mut self, utterance_id: u64) -> bool {
+        if self.active.as_ref().is_some_and(|a| a.id == utterance_id) {
+            self.reset_to_idle();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Trigger handler for `command --from-clipboard` including pre-recording clipboard guards (`REQ-CMD-02`).
     pub fn evaluate_trigger_for_command_clip(
         &mut self,

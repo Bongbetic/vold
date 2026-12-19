@@ -365,8 +365,10 @@ fn ptt_device_matching_filters_globs_and_excludes_virtual_devices() {
         product_id: 0x0ade,
         supports_key: true,
     };
-    let mut keyd_cfg = PttConfig::default();
-    keyd_cfg.device_match = "keyd virtual keyboard".into();
+    let keyd_cfg = PttConfig {
+        device_match: "keyd virtual keyboard".into(),
+        ..Default::default()
+    };
     assert!(matches_ptt_device(&keyd_kb, &keyd_cfg).unwrap());
     assert!(matches_ptt_device(&real_kb, &cfg).unwrap());
     assert!(!matches_ptt_device(&ydotool_kb, &cfg).unwrap());

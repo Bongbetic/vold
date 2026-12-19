@@ -9,7 +9,7 @@ case "${1:-}" in
     exec python3 "$HERE/harness.py" --self-test
     ;;
   --verify-evidence)
-    EVIDENCE="${2:-$ROOT/.bong/evidence/m2-acceptance.json}"
+    EVIDENCE="${2:-$ROOT/acceptance/evidence/m2/evidence.json}"
     exec python3 "$HERE/harness.py" --verify "$EVIDENCE"
     ;;
   --preflight)
