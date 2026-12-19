@@ -1,5 +1,5 @@
 //! Admission using the active worker's tokenizer and rendered chat template.
-use super::{ChatCompletion, LlmTransport, TransportError};
+use super::{ChatCompletion, ChatMessage, LlmTransport, TransportError};
 use crate::supervision::Deadline;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
@@ -41,7 +41,7 @@ pub struct BudgetPlanner<'a> {
 }
 pub struct BudgetPlan {
     system: String,
-    input: String,
+    messages: Vec<ChatMessage>,
     max_tokens: u32,
     identity: (u64, u64),
     pub input_tokens: usize,
@@ -64,7 +64,7 @@ impl BudgetPlan {
         if transport.identity()? != self.identity {
             return Err(BudgetError::WorkerChanged);
         }
-        let result = transport.chat(&self.system, &self.input, self.max_tokens, deadline)?;
+        let result = transport.chat_messages(&self.messages, self.max_tokens, deadline)?;
         if transport.identity()? != self.identity {
             return Err(BudgetError::WorkerChanged);
         }
@@ -102,10 +102,36 @@ impl<'a> BudgetPlanner<'a> {
         mode: BudgetMode,
         deadline: Deadline,
     ) -> Result<BudgetPlan, BudgetError> {
+        self.plan_messages(
+            base,
+            &[],
+            "",
+            input,
+            input,
+            match_text,
+            entries,
+            mode,
+            deadline,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_messages(
+        &self,
+        base_system: &str,
+        examples: &[ChatMessage],
+        wrapped_empty_user: &str,
+        wrapped_input: &str,
+        raw_input: &str,
+        match_text: &str,
+        entries: &[BudgetEntry],
+        mode: BudgetMode,
+        deadline: Deadline,
+    ) -> Result<BudgetPlan, BudgetError> {
+        debug_assert!(examples.len().is_multiple_of(2));
         let identity = self.transport.identity()?;
         let input_tokens = self
             .transport
-            .tokenize_with_special(input, false, deadline)?;
+            .tokenize_with_special(raw_input, false, deadline)?;
         if self.transport.identity()? != identity {
             return Err(BudgetError::WorkerChanged);
         }
@@ -150,17 +176,31 @@ impl<'a> BudgetPlanner<'a> {
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
+        let mut active_examples = examples.to_vec();
         loop {
-            let mut system = base.to_owned();
+            let mut system = base_system.to_owned();
             for (_, _, _, entry) in &matches {
                 system.push('\n');
                 system.push_str(&entry.instruction);
             }
-            let empty = self.transport.apply_template(&system, "", deadline)?;
+            let mut empty_messages = Vec::with_capacity(active_examples.len() + 2);
+            empty_messages.push(ChatMessage::system(system.clone()));
+            empty_messages.extend(active_examples.iter().cloned());
+            empty_messages.push(ChatMessage::user(wrapped_empty_user));
+            let empty = self
+                .transport
+                .apply_template_messages(&empty_messages, deadline)?;
             let system_tokens = self
                 .transport
                 .tokenize_with_special(&empty, true, deadline)?;
-            let rendered = self.transport.apply_template(&system, input, deadline)?;
+
+            let mut full_messages = Vec::with_capacity(active_examples.len() + 2);
+            full_messages.push(ChatMessage::system(system.clone()));
+            full_messages.extend(active_examples.iter().cloned());
+            full_messages.push(ChatMessage::user(wrapped_input));
+            let rendered = self
+                .transport
+                .apply_template_messages(&full_messages, deadline)?;
             let full_tokens = self
                 .transport
                 .tokenize_with_special(&rendered, true, deadline)?;
@@ -178,7 +218,7 @@ impl<'a> BudgetPlanner<'a> {
             if fit {
                 return Ok(BudgetPlan {
                     system,
-                    input: input.into(),
+                    messages: full_messages,
                     max_tokens,
                     identity,
                     input_tokens,
@@ -187,9 +227,14 @@ impl<'a> BudgetPlanner<'a> {
                     retained_entries: matches.len(),
                 });
             }
-            if matches.pop().is_none() {
-                return Err(BudgetError::PromptTooLarge);
+            if matches.pop().is_some() {
+                continue;
             }
+            if active_examples.len() >= 2 {
+                active_examples.truncate(active_examples.len() - 2);
+                continue;
+            }
+            return Err(BudgetError::PromptTooLarge);
         }
     }
 }

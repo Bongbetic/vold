@@ -774,13 +774,14 @@ fn flag_prompt_reaches_chat_with_explicit_inner_dash_unchanged() {
                 "/tokenize" => r#"{"tokens":[1,2,3]}"#,
                 "/apply-template" => r#"{"prompt":"rendered"}"#,
                 _ => {
-                    assert!(body["messages"][0]["content"]
+                    let msgs = body["messages"].as_array().unwrap();
+                    assert!(msgs[0]["content"]
                         .as_str()
                         .unwrap()
-                        .contains("spoken “dash” between flag-name components"));
+                        .contains("Convert unquoted CLI flags"));
                     assert_eq!(
-                        body["messages"][1]["content"],
-                        "invoke cli with dash dash cache dash control"
+                        msgs.last().unwrap()["content"],
+                        "<speech>invoke cli with dash dash cache dash control</speech>"
                     );
                     r#"{"choices":[{"message":{"content":"invoke server with --cache-control"},"finish_reason":"stop"}]}"#
                 }
@@ -969,7 +970,9 @@ fn pipeline_chunks_301_exact_tokens_and_reports_progress() {
             } else if path.starts_with("POST /apply-template ") {
                 respond(&mut stream, r#"{"prompt":"rendered"}"#);
             } else if path.starts_with("POST /v1/chat/completions ") {
-                let content = body["messages"][1]["content"].as_str().unwrap();
+                let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
                 respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string());
             } else {
                 panic!("unexpected endpoint");
@@ -1810,8 +1813,8 @@ fn audit_ready_marker_origins_and_fallbacks() {
                 assert!(path.starts_with(&format!("POST {expected} ")));
                 if expected == "/v1/chat/completions" {
                     assert_eq!(
-                        body["messages"][1]["content"],
-                        "__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ __VOLD_SNIPPET_1__"
+                        body["messages"].as_array().unwrap().last().unwrap()["content"],
+                        "<speech>__VOLD_SNIPPET_0__ __VOLD_SNIPPET_ __VOLD_SNIPPET_1__</speech>"
                     );
                 }
                 let response = if expected == "/tokenize" {
@@ -2393,7 +2396,10 @@ fn audit_transient_chunk_probe_error_retries_without_fallback() {
                 respond(&mut stream, r#"{"prompt":"rendered"}"#);
             } else {
                 chats += 1;
-                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":body["messages"][1]["content"]},"finish_reason":"stop"}]}).to_string());
+                let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string());
             }
         }
         (failed, chats)
@@ -2581,9 +2587,11 @@ fn audit_at39_pipeline_retains_longest_entries_in_measured_chat() {
                     &format!("{{\"tokens\":[{}]}}", vec!["1"; count].join(",")),
                 );
             } else if path.starts_with("POST /apply-template ") {
-                let system = body["messages"][0]["content"].as_str().unwrap();
+                let msgs = body["messages"].as_array().unwrap();
+                let system = msgs[0]["content"].as_str().unwrap();
                 let n = 200 + system.matches("Dictionary:").count();
-                let full = !body["messages"][1]["content"].as_str().unwrap().is_empty();
+                let user = msgs.last().unwrap()["content"].as_str().unwrap();
+                let full = user != "<speech></speech>" && !user.is_empty();
                 if full {
                     measured = system.to_owned();
                 }
@@ -3747,7 +3755,10 @@ fn scorer_retains_timing_for_last_attempted_unavailable_chunk() {
             } else if path.starts_with("POST /v1/chat/completions ") {
                 chats += 1;
                 if chats == 1 {
-                    respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":body["messages"][1]["content"]},"finish_reason":"stop"}]}).to_string());
+                    let content = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    respond(&mut stream, &serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}).to_string());
                 }
             } else {
                 panic!("unexpected endpoint");
@@ -3792,4 +3803,104 @@ fn scorer_retains_timing_for_last_attempted_unavailable_chunk() {
     assert_eq!(stage.chunk_durations().unwrap().len(), 2);
     drop(store);
     std::fs::remove_dir_all(&fixture.dir).unwrap();
+}
+
+#[test]
+fn multi_message_transport_and_budget_prune_dict_then_examples() {
+    use vold::cleanup::{BudgetEntry, BudgetMode, BudgetPlanner, ChatMessage, LlmTransport};
+    let fixture = SocketFixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        // Expect 1 input tokenize + 3 passes:
+        // pass 0: dict + 2 example pairs -> system=230 (over 220), drop dict
+        // pass 1: no dict + 2 example pairs -> system=225 (over 220), drop last example pair
+        // pass 2: no dict + 1 example pair -> system=180 (fits), chat_messages called
+        let (mut s, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut s);
+        assert!(path.starts_with("POST /tokenize "));
+        assert_eq!(body["content"], "alpha beta");
+        respond(&mut s, r#"{"tokens":[1,2]}"#);
+
+        let system_counts = [230usize, 225, 180];
+        for (pass, sys_count) in system_counts.into_iter().enumerate() {
+            for (empty, tok_count) in [(true, sys_count), (false, sys_count + 2)] {
+                let (mut s, _) = listener.accept().unwrap();
+                let (path, body) = read_http_request(&mut s);
+                assert!(path.starts_with("POST /apply-template "));
+                let msgs = body["messages"].as_array().unwrap();
+                let expected_len = match pass {
+                    0 => 6,
+                    1 => 6,
+                    _ => 4,
+                };
+                assert_eq!(msgs.len(), expected_len, "pass={pass} empty={empty}");
+                assert_eq!(
+                    msgs[0]["content"].as_str().unwrap().contains("Dictionary:"),
+                    pass == 0
+                );
+                let user = msgs.last().unwrap()["content"].as_str().unwrap();
+                assert_eq!(
+                    user,
+                    if empty {
+                        "<speech></speech>"
+                    } else {
+                        "<speech>alpha beta</speech>"
+                    }
+                );
+                respond(&mut s, r#"{"prompt":"rendered"}"#);
+
+                let (mut s, _) = listener.accept().unwrap();
+                let (path, _) = read_http_request(&mut s);
+                assert!(path.starts_with("POST /tokenize "));
+                respond(
+                    &mut s,
+                    &serde_json::json!({"tokens": vec![1; tok_count]}).to_string(),
+                );
+            }
+        }
+        let (mut s, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut s);
+        assert!(path.starts_with("POST /v1/chat/completions "));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[3]["content"], "<speech>alpha beta</speech>");
+        assert_eq!(body["temperature"], serde_json::json!(0.05));
+        assert_eq!(body["stream"], false);
+        respond(
+            &mut s,
+            r#"{"choices":[{"message":{"content":"Alpha beta."},"finish_reason":"stop"}]}"#,
+        );
+    });
+    let transport = LlmTransport::new(&fixture.path);
+    let planner = BudgetPlanner::new(&transport);
+    let examples = vec![
+        ChatMessage::user("<speech>ex1</speech>"),
+        ChatMessage::assistant("Ex1."),
+        ChatMessage::user("<speech>ex2</speech>"),
+        ChatMessage::assistant("Ex2."),
+    ];
+    let entries = vec![BudgetEntry::new("alpha", "Dictionary: alpha → ALPHA")];
+    let deadline = Deadline(Instant::now() + Duration::from_secs(5));
+    let plan = planner
+        .plan_messages(
+            "base",
+            &examples,
+            "<speech></speech>",
+            "<speech>alpha beta</speech>",
+            "alpha beta",
+            "alpha beta",
+            &entries,
+            BudgetMode::Dictation(Duration::from_secs(2)),
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(plan.retained_entries, 0);
+    assert_eq!(plan.system_tokens, 180);
+    let completion = plan.execute(&transport, deadline).unwrap();
+    assert_eq!(completion.text, "Alpha beta.");
+    assert_eq!(completion.finish_reason, "stop");
+    server.join().unwrap();
 }

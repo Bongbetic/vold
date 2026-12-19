@@ -66,6 +66,46 @@ impl Handler for ResponseBody {
     }
 }
 
+/// A single chat message sent to `/apply-template` or `/v1/chat/completions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_owned(),
+            content: content.into(),
+        }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+        }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+        }
+    }
+    fn to_json(&self) -> Value {
+        json!({"role": self.role, "content": self.content})
+    }
+}
+
+fn check_messages_len(messages: &[ChatMessage]) -> Result<(), TransportError> {
+    let total = messages
+        .iter()
+        .try_fold(0usize, |acc, m| acc.checked_add(m.content.len()));
+    match total {
+        Some(n) if n <= MAX_BODY => Ok(()),
+        _ => Err(TransportError::TooLarge),
+    }
+}
+
 /// Raw completion data, which must be validated before delivery.
 pub struct ChatCompletion {
     pub text: String,
@@ -138,10 +178,28 @@ impl LlmTransport {
         input: &str,
         deadline: Deadline,
     ) -> Result<String, TransportError> {
-        if system.len().saturating_add(input.len()) > MAX_BODY {
-            return Err(TransportError::TooLarge);
-        }
-        let value = self.request("/apply-template", Some(json!({"messages": [{"role":"system","content":system},{"role":"user","content":input}]})), deadline).map_err(|error| match error { TransportError::HttpStatus(404 | 405) => TransportError::Unavailable, other => other })?;
+        self.apply_template_messages(
+            &[ChatMessage::system(system), ChatMessage::user(input)],
+            deadline,
+        )
+    }
+    pub fn apply_template_messages(
+        &self,
+        messages: &[ChatMessage],
+        deadline: Deadline,
+    ) -> Result<String, TransportError> {
+        check_messages_len(messages)?;
+        let payload: Vec<Value> = messages.iter().map(ChatMessage::to_json).collect();
+        let value = self
+            .request(
+                "/apply-template",
+                Some(json!({"messages": payload})),
+                deadline,
+            )
+            .map_err(|error| match error {
+                TransportError::HttpStatus(404 | 405) => TransportError::Unavailable,
+                other => other,
+            })?;
         value
             .get("prompt")
             .and_then(Value::as_str)
@@ -155,10 +213,25 @@ impl LlmTransport {
         max_tokens: u32,
         deadline: Deadline,
     ) -> Result<ChatCompletion, TransportError> {
-        if system.len().saturating_add(input.len()) > MAX_BODY {
-            return Err(TransportError::TooLarge);
-        }
-        let value = self.request("/v1/chat/completions", Some(json!({"messages": [{"role":"system", "content":system}, {"role":"user", "content":input}], "max_tokens": max_tokens, "temperature": 0.05, "stream":false})), deadline)?;
+        self.chat_messages(
+            &[ChatMessage::system(system), ChatMessage::user(input)],
+            max_tokens,
+            deadline,
+        )
+    }
+    pub fn chat_messages(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        deadline: Deadline,
+    ) -> Result<ChatCompletion, TransportError> {
+        check_messages_len(messages)?;
+        let payload: Vec<Value> = messages.iter().map(ChatMessage::to_json).collect();
+        let value = self.request(
+            "/v1/chat/completions",
+            Some(json!({"messages": payload, "max_tokens": max_tokens, "temperature": 0.05, "stream":false})),
+            deadline,
+        )?;
         let choices = value
             .get("choices")
             .and_then(Value::as_array)

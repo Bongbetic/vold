@@ -162,7 +162,9 @@ pub mod cleanup {
     mod budget;
     pub use budget::{BudgetEntry, BudgetError, BudgetMode, BudgetPlan, BudgetPlanner};
     mod transport;
-    pub use transport::{CancellationHandle, ChatCompletion, LlmTransport, TransportError};
+    pub use transport::{
+        CancellationHandle, ChatCompletion, ChatMessage, LlmTransport, TransportError,
+    };
     mod rules;
     pub use rules::{Entry, PreparationError, PreparedText, Profile, RuleCleaner};
     pub mod validation;
