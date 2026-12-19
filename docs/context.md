@@ -5,13 +5,13 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: #9–#21 open. #2–#8 closed after checks and independent review.
-- Current milestone / goal: Building agent-ready M2 tickets (#10, #12–#16) under owner exception `m2-unblock-before-m1-hw`; #9 remains open for isolated hardware/corpus closure afterward, pausing at human gates (#11, #17–#19).
+- Active tickets: `#9`, `#11`, `#17`–`#21` open (human gates `#9`, `#11`, `#17`–`#19`; M3 `#20`–`#21` after `#19`). `#2`–`#8` closed; agent-ready M2 tickets `#10`, `#12`–`#16` implemented and verified on `bong/spec-1`.
+- Current milestone / goal: All agent-ready M2 code tickets (`#10`, `#12`–`#16`) are complete on `bong/spec-1`. Paused at human-only host/UI gates (`#11` OQ-05 desktop probe, `#17`–`#18` Void host setup/acceptance, `#19` Carbon `VoldStatusBar` prototype, and `#9` isolated M1 hardware/corpus closure).
 
 ## Architecture Snapshot
 
 - Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
-- Planned architecture: Rust daemon and CLI, local ASR/LLM workers, DMS/Quickshell overlay. See SRS §§2–4, 6 and 8.
+- M2 modules landed in `#10`, `#12`–`#16`: `session` (Niri JSON-over-UDS event cache + `evdev` PTT filter), `policy` (single-owner SRS §4.1 state machine, §8.5 defaults, irreversible latches, `REQ-PRV-04`, `REQ-INJ-05`, `AT-06i`), `delivery` (`ext`/`wlr` data-control adapter + source-ID ownership checks + chunked `wtype`/`ydotool` typing), `ipc` (`ctl.sock` / `events.sock` `0700`/`0600`, `Event::redacted`, open-notice clearing), `store` (SQLite WAL §8.4, disabled/sensitive-guarded history), `client` (`UdsControlClient` + offline-first `LocalDoctor`), `config/reference.toml`, `packaging/void/`, and `acceptance/m2/`.
 - Stage 2 enforces the SRS command and per-chunk budgets in the cleanup engine. Only a token-verified chunk plan can extend the aggregate deadline. The private M1 scorer measures stop to final Stage 2 output and ordered long-chunk intervals. Incomplete observations stay absent.
 - Void native PipeWire capture and Silero VAD passed synthetic fixture tests. Cleanup passed private UDS tests with a local CPU Qwen build. The pinned CUDA ASR worker, graph assignment guard and private runtime passed worker-level qualification; see [Parakeet qualification](research/2026-12-10-parakeet-v2-qualification.md).
 - After the owner's reboot, Void kernel `7.3.8_1` loads NVIDIA `620.85.02`; NVML recognizes the RTX 2050 with 4096 MiB. The owner restored the previous disabled NVIDIA accounting setting after the standalone worker measurement.
