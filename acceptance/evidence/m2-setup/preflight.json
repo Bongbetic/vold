@@ -1,0 +1,38 @@
+{
+  "base_revision": "a37c70f6addb2efd045fde7ff485639abb380d18",
+  "digest": "1ffb6cad643197aa4d1954d2da8986bcc136f8e7903b064cd0c860f2ff8539ad",
+  "host": {
+    "dms": "dms v2.2.0 (Quickshell 0.3.2)",
+    "keyd": "keyd v2.6.0",
+    "niri": "niri 26.04 (unknown commit)",
+    "os": "Void Linux x86_64",
+    "ptt_device": "/dev/input/event24 (keyd virtual keyboard, 0640 root:input)",
+    "supervisor": "runit (runsv ~/.local/service/vold + svlogd)",
+    "wtype": "/usr/sbin/wtype"
+  },
+  "models_verified": 39,
+  "niri_backup": "~/.config/niri/config.kdl.pre-vold-20261219",
+  "permissions": {
+    "config_toml": "0600",
+    "ctl_sock": "0600",
+    "events_sock": "0600",
+    "runtime_dir": "0700",
+    "vold_db": "0600"
+  },
+  "preflight": {
+    "daemon_online": true,
+    "data_control": "ext_data_control_v1",
+    "doctor_exit_code": 0,
+    "failing_checks": [],
+    "oq05_pass": true,
+    "preflight_pass": true,
+    "runtime_perms_ok": true
+  },
+  "privileged_steps": [
+    "xbps-install -Sy keyd (2.6.0_2)",
+    "installed /etc/keyd/default.conf (0644) and linked /var/service/keyd",
+    "installed /etc/udev/rules.d/99-vold-input.rules (0644) and reloaded udev rules"
+  ],
+  "recorded_at": "2026-12-19",
+  "schema": 1
+}

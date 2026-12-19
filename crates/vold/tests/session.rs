@@ -358,6 +358,16 @@ fn ptt_device_matching_filters_globs_and_excludes_virtual_devices() {
         product_id: 0x5678,
         supports_key: false,
     };
+    let keyd_kb = PttDeviceDescriptor {
+        id: "/dev/input/event24".into(),
+        name: "keyd virtual keyboard".into(),
+        vendor_id: 0x0fac,
+        product_id: 0x0ade,
+        supports_key: true,
+    };
+    let mut keyd_cfg = PttConfig::default();
+    keyd_cfg.device_match = "keyd virtual keyboard".into();
+    assert!(matches_ptt_device(&keyd_kb, &keyd_cfg).unwrap());
     assert!(matches_ptt_device(&real_kb, &cfg).unwrap());
     assert!(!matches_ptt_device(&ydotool_kb, &cfg).unwrap());
     assert!(!matches_ptt_device(&vold_virtual, &cfg).unwrap());

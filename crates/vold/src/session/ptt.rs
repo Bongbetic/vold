@@ -8,13 +8,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-const DEFAULT_EXCLUDED_NAMES: &[&str] = &[
-    "ydotoold",
-    "ydotool",
-    "vold-virtual-keyboard",
-    "wtype",
-    "virtual keyboard",
-];
+const DEFAULT_EXCLUDED_NAMES: &[&str] = &["ydotoold", "ydotool", "vold-virtual-keyboard", "wtype"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum PttError {

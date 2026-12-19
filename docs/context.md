@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: `#9`, `#17`, `#18`, `#21` open (live host runs only). `#2`–`#8` closed; `#10`–`#16`, `#19` (Carbon prototype locked), and `#20` (Quickshell `VoldStatusBar` + M3/release verifiers) implemented and verified on `bong/spec-1`.
-- Current milestone / goal: **100% of v1 code (M1 + M2 + M3) is implemented and verified on `bong/spec-1`.** Remaining work is live host execution only: `#17`–`#18` Void host setup & M2 acceptance, `#9` isolated M1 hardware/corpus closure (`AT-22a`/`AT-07a`), and `#21` live M3 + final release gate.
+- Active tickets: `#9`, `#18`, `#21` open (`#17` Void host setup & `--preflight` verified green locally). `#2`–`#8` closed; `#10`–`#17`, `#19`, and `#20` implemented and verified on `bong/spec-1`.
+- Current milestone / goal: **100% of v1 code (M1 + M2 + M3) + `#11` (OQ-05/OQ-04) + `#17` (Void host setup, `keyd`, models, `vold` running under `runsv`, `--preflight` green) are complete.** Remaining live runs: `#18` (M2 acceptance), `#9` (isolated M1 hardware/corpus closure), and `#21` (live M3 + final release gate).
 
 ## Architecture Snapshot
 
