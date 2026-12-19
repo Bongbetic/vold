@@ -16,7 +16,7 @@ PluginSettings {
         StringSetting {
             settingKey: "trigger"
             label: "Launcher Trigger Prefix"
-            description: "Type this prefix in the DMS Launcher to open V.O.L.D quick actions, snippets, and dictionary terms."
+            description: "Type this prefix in the DMS Launcher to open V.O.L.D. quick actions, snippets, and dictionary terms."
             defaultValue: "v"
         }
 
@@ -26,7 +26,7 @@ PluginSettings {
             color: "#0f62fe"
             Text {
                 anchors.centerIn: parent
-                text: "Open Full V.O.L.D Dashboard"
+                text: "Open Full V.O.L.D. Dashboard"
                 color: "#ffffff"
                 font.pixelSize: 13
                 font.weight: Font.Medium

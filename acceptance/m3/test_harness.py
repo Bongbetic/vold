@@ -56,14 +56,14 @@ class M3HarnessTests(unittest.TestCase):
         const Reducer = (function() {{ const module = {{ exports: {{}} }}; {red_src}; return module.exports; }})();
         let m = Reducer.createInitialState();
         m = Reducer.applyEvent(m, {{ event: 'state_changed', state: 'LISTENING_TOGGLE', mode: 'toggle', utterance_id: 7, profile: 'default', app_id: 'code', sensitive: false, output: 'eDP-1' }}, ['eDP-1'], Spec).model;
-        if (Reducer.barBadge(m).label !== 'VOLD · REC') throw new Error('expected REC badge');
+        if (Reducer.barBadge(m).label !== 'V.O.L.D. · REC') throw new Error('expected REC badge');
         m = Reducer.applyEvent(m, {{ event: 'audio_level', utterance_id: 7, rms: 0.72 }}, ['eDP-1'], Spec).model;
         if (Math.abs(m.rms - 0.72) > 1e-6) throw new Error('rms did not update');
         m = Reducer.applyEvent(m, {{ event: 'state_changed', state: 'TRANSCRIBING', mode: 'toggle', utterance_id: 7, profile: 'default', app_id: 'code', sensitive: false, output: 'eDP-1' }}, ['eDP-1'], Spec).model;
         if (m.rms !== 0.0) throw new Error('rms did not reset on TRANSCRIBING');
-        if (Reducer.barBadge(m).label !== 'VOLD · RUN') throw new Error('expected RUN badge');
+        if (Reducer.barBadge(m).label !== 'V.O.L.D. · RUN') throw new Error('expected RUN badge');
         m = Reducer.applyEvent(m, {{ event: 'utterance_completed', utterance_id: 7, outcome: 'CANCELLED', destination: 'discarded', fallback_used: false, fallback_reason: null, fallback_chunks: 0, total_chunks: 1, output: 'eDP-1', duration_ms: 1500 }}, ['eDP-1'], Spec).model;
-        if (m.rms !== 0.0 || Reducer.barBadge(m).label !== 'VOLD · IDLE') throw new Error('expected IDLE reset');
+        if (m.rms !== 0.0 || Reducer.barBadge(m).label !== 'V.O.L.D. · IDLE') throw new Error('expected IDLE reset');
         console.log(JSON.stringify({{ ok: true }}));
         """
         out = subprocess.check_output(['node', '-e', script], text=True)

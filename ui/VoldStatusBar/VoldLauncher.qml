@@ -64,49 +64,49 @@ Item {
                 icon: "material:mic",
                 comment: "voldctl toggle",
                 action: "cmd:voldctl:toggle",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
                 name: "Voice Command (--draft)",
                 icon: "material:terminal",
                 comment: "Generate new text from spoken instruction",
                 action: "cmd:voldctl:command:--draft",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
                 name: "Voice Command (--from-clipboard)",
                 icon: "material:content_paste",
                 comment: "Transform clipboard text using voice instruction",
                 action: "cmd:voldctl:command:--from-clipboard",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
                 name: "Cancel Active Utterance",
                 icon: "material:stop",
                 comment: "voldctl cancel",
                 action: "cmd:voldctl:cancel",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
-                name: "Open V.O.L.D Dashboard",
+                name: "Open V.O.L.D. Dashboard",
                 icon: "material:tune",
                 comment: "Configure hotkeys, dictionary, snippets, profiles & privacy",
                 action: "cmd:vold-dashboard",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
                 name: "Run Doctor",
                 icon: "material:health_and_safety",
                 comment: "Verify Wayland, Niri, PipeWire, CUDA, models & daemon",
                 action: "cmd:voldctl:doctor",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             },
             {
-                name: "Restart V.O.L.D Service",
+                name: "Restart V.O.L.D. Service",
                 icon: "material:restart_alt",
                 comment: "sv restart ~/.local/service/vold",
                 action: "restart",
-                categories: ["V.O.L.D"]
+                categories: ["V.O.L.D."]
             }
         ];
 
@@ -118,7 +118,7 @@ Item {
                 icon: "material:short_text",
                 comment: String(s.body || "").replace(/\n/g, " ↵ "),
                 action: "copy:" + String(s.body || ""),
-                categories: ["V.O.L.D Snippets"]
+                categories: ["V.O.L.D. Snippets"]
             });
         }
 
@@ -129,7 +129,7 @@ Item {
                 icon: "material:spellcheck",
                 comment: d.case_insensitive ? "Case-insensitive replacement" : "Exact case replacement",
                 action: "copy:" + String(d.canonical || ""),
-                categories: ["V.O.L.D Dictionary"]
+                categories: ["V.O.L.D. Dictionary"]
             });
         }
 

@@ -79,8 +79,16 @@ DashCardComponent {
 
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
+                Image {
+                    source: Qt.resolvedUrl("assets/vold-symbol.svg")
+                    width: 18
+                    height: 18
+                    sourceSize: Qt.size(36, 36)
+                    smooth: true
+                }
                 Text {
-                    text: "V.O.L.D Dictation"
+                    text: "V.O.L.D. Dictation"
                     color: "#f4f4f4"
                     font.family: Spec.TOKENS.fontSans
                     font.pixelSize: 13
@@ -128,11 +136,23 @@ DashCardComponent {
                 }
             }
 
-            Item { Layout.fillHeight: true }
+                Item { Layout.fillHeight: true }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
+                RowLayout {
+                    Layout.fillWidth: true
+                    Item { Layout.fillWidth: true }
+                    Image {
+                        source: Qt.resolvedUrl("assets/wordmark-dark.png")
+                        height: 11
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: 0.75
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
 
                 Rectangle {
                     color: "#0f62fe"

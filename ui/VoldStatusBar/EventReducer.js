@@ -237,25 +237,25 @@ function dismissOutcome(model, specArg) {
 
 function barBadge(model) {
   if (!model || typeof model !== "object") {
-    return { label: "VOLD · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+    return { label: "V.O.L.D. · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
   }
   if (model.outcome_view && model.outcome_view.accent === "#fa4d56") {
-    return { label: "VOLD · ERR", dotColor: "#fa4d56", chip: "ERROR", accent: "#fa4d56" };
+    return { label: "V.O.L.D. · ERR", dotColor: "#fa4d56", chip: "ERROR", accent: "#fa4d56" };
   }
   switch (model.state) {
     case "LISTENING_PTT":
     case "LISTENING_TOGGLE":
-      return { label: "VOLD · REC", dotColor: "#4589ff", chip: "LISTENING", accent: "#4589ff" };
+      return { label: "V.O.L.D. · REC", dotColor: "#4589ff", chip: "LISTENING", accent: "#4589ff" };
     case "LISTENING_CMD_DRAFT":
     case "LISTENING_CMD_CLIP":
-      return { label: "VOLD · CMD", dotColor: "#a56eff", chip: "COMMAND", accent: "#a56eff" };
+      return { label: "V.O.L.D. · CMD", dotColor: "#a56eff", chip: "COMMAND", accent: "#a56eff" };
     case "TRANSCRIBING":
     case "FORMATTING":
     case "STAGING_DISPATCH":
     case "TYPING_IN_PROGRESS":
-      return { label: "VOLD · RUN", dotColor: "#33b1ff", chip: "PROCESSING", accent: "#33b1ff" };
+      return { label: "V.O.L.D. · RUN", dotColor: "#33b1ff", chip: "PROCESSING", accent: "#33b1ff" };
     default:
-      return { label: "VOLD · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+      return { label: "V.O.L.D. · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
   }
 }
 

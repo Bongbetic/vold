@@ -1,4 +1,4 @@
-# V.O.L.D Void Linux Package & Host Setup
+# V.O.L.D. Void Linux Package & Host Setup
 
 ## XBPS Package Installation (`v1.1.0`)
 

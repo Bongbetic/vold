@@ -88,7 +88,15 @@ PluginComponent {
 
     horizontalBarPill: Component {
         Row {
-            spacing: 7
+            spacing: 6
+            Image {
+                source: Qt.resolvedUrl("assets/vold-symbol.svg")
+                width: 15
+                height: 15
+                sourceSize: Qt.size(30, 30)
+                smooth: true
+                anchors.verticalCenter: parent.verticalCenter
+            }
             Rectangle {
                 width: 8
                 height: 8
@@ -109,18 +117,19 @@ PluginComponent {
     verticalBarPill: Component {
         Column {
             spacing: 4
+            Image {
+                source: Qt.resolvedUrl("assets/vold-symbol.svg")
+                width: 16
+                height: 16
+                sourceSize: Qt.size(32, 32)
+                smooth: true
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
             Rectangle {
                 width: 8
                 height: 8
                 radius: 4
                 color: root.badge.dotColor
-                anchors.horizontalCenter: parent.horizontalCenter
-            }
-            Text {
-                text: "V"
-                color: "#f4f4f4"
-                font.family: Spec.TOKENS.fontMono
-                font.pixelSize: 10
                 anchors.horizontalCenter: parent.horizontalCenter
             }
         }
@@ -130,7 +139,7 @@ PluginComponent {
     popoutContent: Component {
         PopoutComponent {
             id: pop
-            headerText: "V.O.L.D Daemon"
+            headerText: "V.O.L.D. Daemon"
             detailsText: "Profile: " + root.profileText + " · " + root.badge.chip
             showCloseButton: false
 
@@ -286,6 +295,32 @@ PluginComponent {
                             anchors.fill: parent
                             onClicked: root.runCmd(["sv", "restart", Quickshell.env("HOME") + "/.local/service/vold"])
                         }
+                    }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: "#393939"
+                }
+
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 5
+                    Text {
+                        text: "by"
+                        color: "#8d8d8d"
+                        font.family: Spec.TOKENS.fontSans
+                        font.pixelSize: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Image {
+                        source: Qt.resolvedUrl("assets/wordmark-dark.png")
+                        height: 13
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: 0.8
+                        anchors.verticalCenter: parent.verticalCenter
                     }
                 }
             }

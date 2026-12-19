@@ -2,7 +2,7 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PKGVER="${PKGVER:-1.1.1_1}"
+PKGVER="${PKGVER:-1.1.2_1}"
 ARCH="${ARCH:-$(xbps-uhelper arch)}"
 OUT_DIR="${OUT_DIR:-/tmp/vold-release-v1.0.0}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/vold-release-target}"
@@ -56,6 +56,16 @@ for asset in plugin.json StatusSpec.js EventReducer.js VoldStatusBar.qml VoldBar
     install -Dm644 "${ROOT}/ui/VoldStatusBar/${asset}" \
         "${STAGE_DIR}/usr/share/vold/ui/VoldStatusBar/${asset}"
 done
+
+for asset in vold-symbol.svg wordmark-dark.png; do
+    install -Dm644 "${ROOT}/ui/VoldStatusBar/assets/${asset}" \
+        "${STAGE_DIR}/usr/share/vold/ui/VoldStatusBar/assets/${asset}"
+done
+
+install -Dm644 "${ROOT}/assets/vold-symbol.svg" \
+    "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps/vold.svg"
+install -Dm644 "${ROOT}/assets/vold-symbol-512.png" \
+    "${STAGE_DIR}/usr/share/icons/hicolor/512x512/apps/vold.png"
 
 install -Dm644 "${ROOT}/packaging/void/README.md" \
     "${STAGE_DIR}/usr/share/doc/vold/README.md"

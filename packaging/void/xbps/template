@@ -1,6 +1,6 @@
 # Template file for 'vold'
 pkgname=vold
-version=1.1.1
+version=1.1.2
 revision=1
 build_style=cargo
 hostmakedepends="pkg-config"
@@ -41,6 +41,13 @@ do_install() {
 	for asset in plugin.json StatusSpec.js EventReducer.js VoldStatusBar.qml VoldBarWidget.qml VoldDashboardContent.qml VoldDashboard.qml VoldDashCard.qml VoldLauncher.qml VoldSettings.qml shell.qml dashboard-shell.qml tray-shell.qml README.md; do
 		vinstall "ui/VoldStatusBar/${asset}" 644 usr/share/vold/ui/VoldStatusBar
 	done
+
+	for asset in vold-symbol.svg wordmark-dark.png; do
+		vinstall "ui/VoldStatusBar/assets/${asset}" 644 usr/share/vold/ui/VoldStatusBar/assets
+	done
+
+	vinstall assets/vold-symbol.svg 644 usr/share/icons/hicolor/scalable/apps vold.svg
+	vinstall assets/vold-symbol-512.png 644 usr/share/icons/hicolor/512x512/apps vold.png
 
 	vdoc packaging/void/README.md
 }

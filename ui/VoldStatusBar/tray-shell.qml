@@ -76,7 +76,16 @@ ShellRoot {
             Row {
                 id: pillRow
                 anchors.centerIn: parent
-                spacing: 7
+                spacing: 6
+
+                Image {
+                    source: Qt.resolvedUrl("assets/vold-symbol.svg")
+                    width: 15
+                    height: 15
+                    sourceSize: Qt.size(30, 30)
+                    smooth: true
+                    anchors.verticalCenter: parent.verticalCenter
+                }
 
                 Rectangle {
                     width: 8
@@ -105,7 +114,7 @@ ShellRoot {
 
     FloatingWindow {
         id: dashWin
-        title: "V.O.L.D Dashboard"
+        title: "V.O.L.D. Dashboard"
         implicitWidth: 1080
         implicitHeight: 680
         minimumSize: Qt.size(760, 520)

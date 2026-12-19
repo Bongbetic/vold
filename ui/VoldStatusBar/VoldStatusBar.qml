@@ -9,6 +9,8 @@ import "EventReducer.js" as Reducer
 Item {
     id: root
 
+    property string pluginId: "voldStatusBar"
+    property var pluginService: null
     property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/vold/events.sock"
     property bool reducedMotion: Quickshell.env("VOLD_REDUCED_MOTION") === "1"
     property real textScale: 1.0

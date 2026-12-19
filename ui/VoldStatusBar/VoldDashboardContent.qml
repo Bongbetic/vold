@@ -432,24 +432,34 @@ Rectangle {
                 anchors.topMargin: 14
                 spacing: 2
 
-                Column {
+                RowLayout {
                     Layout.fillWidth: true
                     Layout.leftMargin: 16
                     Layout.rightMargin: 16
                     Layout.bottomMargin: 12
-                    spacing: 2
-                    Text {
-                        text: "V.O.L.D v1.1"
-                        color: "#f4f4f4"
-                        font.family: Spec.TOKENS.fontSans
-                        font.pixelSize: 14
-                        font.weight: Font.Bold
+                    spacing: 10
+                    Image {
+                        source: Qt.resolvedUrl("assets/vold-symbol.svg")
+                        width: 28
+                        height: 28
+                        sourceSize: Qt.size(56, 56)
+                        smooth: true
                     }
-                    Text {
-                        text: "Control & Configuration"
-                        color: "#8d8d8d"
-                        font.family: Spec.TOKENS.fontMono
-                        font.pixelSize: 11
+                    Column {
+                        spacing: 2
+                        Text {
+                            text: "V.O.L.D. v1.1.2"
+                            color: "#f4f4f4"
+                            font.family: Spec.TOKENS.fontSans
+                            font.pixelSize: 14
+                            font.weight: Font.Bold
+                        }
+                        Text {
+                            text: "Void Oriented Linux Dictation"
+                            color: "#8d8d8d"
+                            font.family: Spec.TOKENS.fontMono
+                            font.pixelSize: 10
+                        }
                     }
                 }
 
@@ -514,6 +524,30 @@ Rectangle {
                         spacing: 6
                         Rectangle { width: 8; height: 8; radius: 4; color: root.badge.dotColor; anchors.verticalCenter: parent.verticalCenter }
                         Text { text: root.badge.label; color: "#f4f4f4"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
+                    }
+                }
+
+                Rectangle { Layout.fillWidth: true; height: 1; color: "#393939" }
+
+                Column {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 16
+                    Layout.rightMargin: 16
+                    Layout.topMargin: 8
+                    Layout.bottomMargin: 12
+                    spacing: 4
+                    Text {
+                        text: "Built by"
+                        color: "#8d8d8d"
+                        font.family: Spec.TOKENS.fontSans
+                        font.pixelSize: 10
+                    }
+                    Image {
+                        source: Qt.resolvedUrl("assets/wordmark-dark.png")
+                        height: 16
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        opacity: 0.85
                     }
                 }
             }

@@ -4,11 +4,17 @@
     <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.png" />
     <img alt="Bongbetic" src="assets/wordmark-light.png" width="300" />
   </picture>
-  <h1><code>V.O.L.D</code> — Void Oriented Linux Dictation</h1>
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/vold-symbol.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/vold-symbol-light.svg" />
+    <img alt="V.O.L.D. symbol" src="assets/vold-symbol-light.svg" width="88" />
+  </picture>
+  <h1><code>V.O.L.D.</code> — Void Oriented Linux Dictation</h1>
   <p>Offline-first, CUDA-accelerated English voice dictation, cleanup, and command daemon for <strong>Void Linux</strong> (<code>x86_64</code>, Niri, PipeWire, user <code>runit</code>).</p>
 </div>
 
-**[V.O.L.D v1.1.1](https://github.com/Bongbetic/vold/releases/tag/v1.1.1)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[V.O.L.D. v1.1.2](https://github.com/Bongbetic/vold/releases/tag/v1.1.2)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 - **Zero runtime network calls:** all speech recognition (Parakeet TDT 0.6B v2 FP16), VAD (Silero v5.1.2), and LLM cleanup/command formatting (Qwen2.5-1.5B-Instruct Q4_K_M) execute locally.
 - **Privacy-first:** enforces focus lock, privacy latches (blacklisted apps/titles, secret clipboard MIME hints), private `0700`/`0600` directories and sockets, and never logs raw transcripts or keystrokes.
@@ -24,9 +30,9 @@
 
 ---
 
-## 1. Install the Void Linux Package (`v1.1.1`)
+## 1. Install the Void Linux Package (`v1.1.2`)
 
-Download `vold-1.1.1_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.1` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.1), verify checksums, and install via `xbps-install`:
+Download `vold-1.1.2_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.2` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.2), verify checksums, and install via `xbps-install`:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -53,7 +59,7 @@ See [packaging/void/README.md](packaging/void/README.md) and [packaging/void/xbp
 
 ## 2. Install Required Models & CUDA Runtimes (`39` pinned files, ~5.9 GB)
 
-Because V.O.L.D stores models per-user under `~/.local/share/vold/models/` with private `0700`/`0600` permissions, model weights and CUDA runtime libraries are distributed separately from the 3.2 MiB `.xbps` package.
+Because V.O.L.D. stores models per-user under `~/.local/share/vold/models/` with private `0700`/`0600` permissions, model weights and CUDA runtime libraries are distributed separately from the 3.2 MiB `.xbps` package.
 
 ### Option A — From GitHub Release `v1.0.0` Bundles (Recommended)
 
@@ -102,7 +108,7 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
 
 ---
 
-## 3. Configure V.O.L.D on Void Linux
+## 3. Configure V.O.L.D. on Void Linux
 
 1. **Create user config (private permissions):**
    ```sh
@@ -159,7 +165,7 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
    qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml # Overlay + clickable status pill + dashboard
    ```
 
-   To allow dictating directly into the DMS launcher (`dms:launcher`, `dms:spotlight`), add both namespaces to `layer_allow_namespaces` in `~/.config/vold/config.toml` (or toggle **Allow dictation into DMS Launcher** in the Dashboard's **Privacy & Launcher** tab). V.O.L.D remains fail-closed if any password-prompt or lock layer is mapped.
+   To allow dictating directly into the DMS launcher (`dms:launcher`, `dms:spotlight`), add both namespaces to `layer_allow_namespaces` in `~/.config/vold/config.toml` (or toggle **Allow dictation into DMS Launcher** in the Dashboard's **Privacy & Launcher** tab). V.O.L.D. remains fail-closed if any password-prompt or lock layer is mapped.
 
 ---
 
