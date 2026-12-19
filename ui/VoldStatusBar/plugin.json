@@ -1,0 +1,18 @@
+{
+  "id": "vold-status-bar",
+  "name": "V.O.L.D Status Bar",
+  "description": "Carbon Gray 100 dictation status overlay wired to events.sock",
+  "version": "1.0.0",
+  "license": "MIT",
+  "author": "Bongbetic",
+  "icon": "mic",
+  "type": "widget",
+  "capabilities": [
+    "daemon"
+  ],
+  "components": {
+    "daemon": "./VoldStatusBar.qml"
+  },
+  "requires_dms": ">=2.0.0",
+  "permissions": []
+}

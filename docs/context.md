@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: `#9`, `#17`–`#21` open (`#11` OQ-05/OQ-04 evidence verified locally on `bong/spec-1`). `#2`–`#8` closed; agent-ready M2 tickets `#10`, `#12`–`#16` implemented and verified on `bong/spec-1`.
-- Current milestone / goal: `#11` (`OQ-05`/`OQ-04`) resolved with `ext_data_control_v1`, Q-004b fallback (`layer_allow_namespaces = []`), `layer_ignore_namespaces = []`, `layer_poll_interval_ms = 50`, and Chrome-verified `OQ-04` MIMEs. Next: `#19` Carbon `VoldStatusBar` prototype / `#20` overlay, `#17`–`#18` Void host setup & acceptance, `#9` M1 hardware closure.
+- Active tickets: `#9`, `#17`, `#18`, `#21` open (live host runs only). `#2`–`#8` closed; `#10`–`#16`, `#19` (Carbon prototype locked), and `#20` (Quickshell `VoldStatusBar` + M3/release verifiers) implemented and verified on `bong/spec-1`.
+- Current milestone / goal: **100% of v1 code (M1 + M2 + M3) is implemented and verified on `bong/spec-1`.** Remaining work is live host execution only: `#17`–`#18` Void host setup & M2 acceptance, `#9` isolated M1 hardware/corpus closure (`AT-22a`/`AT-07a`), and `#21` live M3 + final release gate.
 
 ## Architecture Snapshot
 
