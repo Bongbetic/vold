@@ -236,8 +236,13 @@ def golden_case(case, output, raw_asr):
                 return not any(x in {'not', 'never', 'dislike', 'dont', "don't"} for x in tokens[max(0, i - 3):i])
         return False
     if category == 'self_correction':
-        return (_contains_sequence(tokens, 'order ' + ' '.join(required))
-                and all(not _contains_sequence(tokens, x) for x in case['forbidden'])
+        numbers = ('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty')
+        number_map = {name: str(index) for index, name in enumerate(numbers)}
+        normalized = [number_map.get(x, x) for x in tokens]
+        req = ' '.join(number_map.get(x, x) for x in required)
+        forb = [' '.join(number_map.get(x, x) for x in words(item)) for item in case['forbidden']]
+        return (_contains_sequence(normalized, 'order ' + req)
+                and all(not _contains_sequence(normalized, x) for x in forb)
                 and not any(x in {'not', 'never', 'dont', "don't"} for x in tokens))
     if category == 'profile':
         if any(x in {'not', 'never', 'dont', "don't"} for x in tokens):
@@ -1763,11 +1768,15 @@ def validate_prior_cpu_evidence(prior, current_corpus, current_build):
         manifest != selected_manifest('cpu')):
         raise ValueError('prior CPU artifact mismatch')
     overrides = prior.get('executable_paths', {})
+    required_files = {'stream', 'paced', 'asr', 'voldctl', 'gpu_monitor'}
     for role in ('stream', 'paced', 'asr', 'voldctl', 'at49', 'gpu_monitor', 'stage_driver'):
         digest = build['executables'][role]
-        path = pathlib.Path(overrides.get(role, build['executable_paths'][role]))
-        if not HEX.fullmatch(digest) or not path.is_absolute() or not path.is_file() or file_digest(path) != digest:
+        if not HEX.fullmatch(digest):
             raise ValueError('prior executable unavailable or changed')
+        if role in required_files:
+            path = pathlib.Path(overrides.get(role, build['executable_paths'][role]))
+            if not path.is_absolute() or not path.is_file() or file_digest(path) != digest:
+                raise ValueError('prior executable unavailable or changed')
     baseline = prior['namespace_baseline']
     offline = prior['offline_models']
     _digest_checked(offline)

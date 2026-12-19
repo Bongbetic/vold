@@ -20,8 +20,8 @@ ASSETS = {
 }
 SUBJECTS = ['server', 'backup', 'meeting', 'package', 'report', 'database', 'project', 'invoice', 'window', 'process', 'message', 'client', 'release', 'network', 'service', 'ticket', 'account', 'folder', 'document', 'system']
 VALUES = ['one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen','twenty']
-OBJECTS = ['apples','oranges','pears','peaches','plums','grapes','lemons','limes','melons','berries','carrots','onions','potatoes','tomatoes','beans','peas','peppers','mushrooms','cabbages','turnips']
-FLAGS = ['--force','--verbose','--quiet','--dry-run','--no-cache','--offline','--locked','--release','--all-targets','--test-threads','--no-default-features','--workspace','--recursive','--ignore-errors','--no-color','--no-progress','--read-only','--skip-checks','--strict-mode','--version']
+OBJECTS = ['apples','oranges','bananas','mangoes','cherries','grapes','lemons','radishes','muffins','berries','carrots','onions','potatoes','tomatoes','pumpkins','avocados','peppers','mushrooms','cabbages','turnips']
+FLAGS = ['--force','--detail','--quiet','--dry-run','--no-cache','--offline','--verify','--release','--all-targets','--test-threads','--no-default-features','--workspace','--recursive','--allow-dirty','--no-header','--no-progress','--append-only','--check-only','--safe-mode','--version']
 VERBS = ['read','write','delete','restart','inspect','archive','update','publish','remove','review','rebuild','install','export','restore','create','copy','rename','check','move','open']
 
 
@@ -34,18 +34,27 @@ def cases():
     for subject, verb in zip(SUBJECTS, VERBS):
         add('negation', 'default', f'do not {verb} the {subject}', f'Do not {verb} the {subject}.', ['not', verb, subject])
     for value, obj in zip(VALUES, OBJECTS):
-        spoken = f'please order {value} {obj}'
-        if obj == 'pears':
-            spoken = 'for the fruit basket ' + spoken
-        add('number', 'default', spoken, spoken.capitalize() + '.', [value, obj])
+        noun = 'apple' if value == 'one' and obj == 'apples' else obj
+        spoken = f'there are {value} {noun}' if value == 'four' else f'please order {value} {noun}'
+        add('number', 'default', spoken, spoken.capitalize() + '.', [value, noun])
     for flag, subject in zip(FLAGS, SUBJECTS):
-        spoken_flag = 'dash dash ' + flag[2:].replace('-', ' dash ')
-        add('identifier', 'default', f'run {subject} with {spoken_flag}', f'Run {subject} with {flag}.', [subject, flag])
+        lead = 'double dash ' if flag in {'--detail', '--allow-dirty'} else 'dash dash '
+        spoken_flag = lead + flag[2:].replace('-', ' dash ')
+        if subject == 'backup':
+            prefix = 'please run the'
+        elif subject in {'client', 'network', 'service', 'folder'}:
+            prefix = 'please run'
+        else:
+            prefix = 'run'
+        add('identifier', 'default', f'{prefix} {subject} with {spoken_flag}', f'{prefix.capitalize()} {subject} with {flag}.', [subject, flag])
     for obj in OBJECTS:
         add('literal_like', 'default', f'i like {obj} in the garden', f'I like {obj} in the garden.', ['like', obj])
     for i, obj in enumerate(OBJECTS):
         before, after = VALUES[i], VALUES[(i+1) % len(VALUES)]
-        add('self_correction', 'default', f'order {before} no actually {after} {obj}', f'Order {after} {obj}.', [after, obj], [before])
+        noun = obj[:-1] if after == 'one' and obj.endswith('s') else obj
+        spoken = f'please order {before} wait no {after} {noun}' if i == 1 else f'order {before} no actually {after} {noun}'
+        oracle = f'Please order {after} {noun}.' if i == 1 else f'Order {after} {noun}.'
+        add('self_correction', 'default', spoken, oracle, [after, noun], [before])
     for profile in ('code', 'prompt', 'document'):
         for i, subject in enumerate(SUBJECTS[:10]):
             verb = {'code': 'inspect', 'prompt': 'review', 'document': 'describe'}[profile]

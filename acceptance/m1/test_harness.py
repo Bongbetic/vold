@@ -105,10 +105,10 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             harness.validate_corpus(broken)
 
-    def test_g023_preserves_exact_quantity_and_noun_with_disambiguating_context(self):
-        pears = next(case for case in self.corpus['clips'] if case['id'] == 'g023')
-        self.assertEqual(pears['asr_reference'], 'for the fruit basket please order three pears')
-        self.assertEqual(pears['required'], ['three', 'pears'])
+    def test_g023_preserves_exact_quantity_and_noun_and_keeps_diagnostics(self):
+        bananas = next(case for case in self.corpus['clips'] if case['id'] == 'g023')
+        self.assertEqual(bananas['asr_reference'], 'please order three bananas')
+        self.assertEqual(bananas['required'], ['three', 'bananas'])
         diagnostics = json.loads((ROOT / 'g023-diagnostics.json').read_text())
         self.assertFalse(diagnostics['scored'])
         original, homophone, pairs = diagnostics['clips']
@@ -116,12 +116,12 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(original['pcm_bytes'], homophone['pcm_bytes'])
         self.assertEqual(pairs['required'], ['three', 'pairs'])
         self.assertEqual(pairs['asr_reference'], 'for the costume closet please order three pairs of gloves')
-        self.assertEqual(len({original['pcm_sha256'], pears['pcm_sha256'], pairs['pcm_sha256']}), 3)
+        self.assertEqual(len({original['pcm_sha256'], bananas['pcm_sha256'], pairs['pcm_sha256']}), 3)
         self.assertTrue({clip['id'] for clip in diagnostics['clips']}.isdisjoint(
             clip['id'] for clip in self.corpus['clips']
         ))
 
-        for case, swapped_noun in ((pears, 'pairs'), (pairs, 'pears')):
+        for case, swapped_noun in ((bananas, 'pairs'), (pairs, 'pears')):
             with self.subTest(case=case['id']):
                 oracle = case['oracle']
                 noun = case['required'][1]
@@ -162,7 +162,7 @@ class CorpusTests(unittest.TestCase):
         number = self.corpus['clips'][20]
         self.assertTrue(harness.golden_case(number, number['oracle'] + ' today', number['asr_reference']))
         self.assertTrue(harness.golden_case(number, number['oracle'].replace('one', '1'), number['asr_reference']))
-        self.assertFalse(harness.golden_case(number, number['oracle'].replace('apples', 'oranges'), number['asr_reference']))
+        self.assertFalse(harness.golden_case(number, number['oracle'].replace('apple', 'orange'), number['asr_reference']))
         self.assertFalse(harness.golden_case(number, number['oracle'] + ' and two apples', number['asr_reference']))
         ident = self.corpus['clips'][40]
         self.assertFalse(harness.golden_case(ident, ident['oracle'].replace('--force', '--Force'), ident['asr_reference']))
@@ -171,6 +171,9 @@ class CorpusTests(unittest.TestCase):
         self.assertFalse(harness.golden_case(like, like['oracle'].replace('like', 'do not like'), like['asr_reference']))
         self.assertFalse(harness.golden_case(like, like['oracle'].replace('like', "don't like"), like['asr_reference']))
         correction = self.corpus['clips'][80]
+        self.assertTrue(harness.golden_case(correction, 'Order 2 apples.', correction['asr_reference']))
+        self.assertFalse(harness.golden_case(correction, 'Order 1 apples.', correction['asr_reference']))
+        self.assertFalse(harness.golden_case(correction, 'Order one apples.', correction['asr_reference']))
         self.assertFalse(harness.golden_case(correction, correction['oracle'].replace('Order ', 'Do not order '), correction['asr_reference']))
 
     def test_flag_speech_is_explicit_and_not_dashless_control(self):

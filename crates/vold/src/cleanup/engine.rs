@@ -58,23 +58,23 @@ impl SpeechContext {
             match (self.quote, c) {
                 (None, '"') => {
                     self.quote = Some('"');
-                    outside.push('\n');
+                    outside.push('\x1e');
                 }
                 (None, '“') => {
                     self.quote = Some('”');
-                    outside.push('\n');
+                    outside.push('\x1e');
                 }
                 (None, '‘') => {
                     self.quote = Some('’');
-                    outside.push('\n');
+                    outside.push('\x1e');
                 }
                 (None, '\'' | '`') if !previous.is_some_and(char::is_alphanumeric) => {
                     self.quote = Some(c);
-                    outside.push('\n');
+                    outside.push('\x1e');
                 }
                 (Some(end), c) if c == end && !apostrophe => {
                     self.quote = None;
-                    outside.push('\n');
+                    outside.push('\x1e');
                 }
                 (Some(_), _) => (),
                 (None, '.' | '!' | '?' | '\n' | '\r') => outside.push('\n'),
@@ -86,7 +86,7 @@ impl SpeechContext {
     }
     fn has_flag(&mut self, text: &str) -> bool {
         let outside = self.unquoted_clauses(text);
-        outside.lines().any(|line| {
+        outside.split(['\n', '\x1e']).any(|line| {
             let words: Vec<_> = line.split_whitespace().collect();
             words.windows(4).enumerate().any(|(i, w)| {
                 let stopword = matches!(
@@ -127,102 +127,153 @@ impl SpeechContext {
         })
     }
     fn has_correction(&mut self, text: &str) -> bool {
+        let is_number_token = |w: &str| {
+            (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+                || matches!(
+                    w,
+                    "zero"
+                        | "one"
+                        | "two"
+                        | "three"
+                        | "four"
+                        | "five"
+                        | "six"
+                        | "seven"
+                        | "eight"
+                        | "nine"
+                        | "ten"
+                        | "eleven"
+                        | "twelve"
+                        | "thirteen"
+                        | "fourteen"
+                        | "fifteen"
+                        | "sixteen"
+                        | "seventeen"
+                        | "eighteen"
+                        | "nineteen"
+                        | "twenty"
+                )
+        };
+        let is_excluded = |w: &str| {
+            matches!(
+                w,
+                "not"
+                    | "never"
+                    | "none"
+                    | "neither"
+                    | "nor"
+                    | "cannot"
+                    | "dont"
+                    | "don't"
+                    | "don’t"
+                    | "won't"
+                    | "won’t"
+                    | "can't"
+                    | "can’t"
+                    | "shouldn't"
+                    | "shouldn’t"
+                    | "wouldn't"
+                    | "wouldn’t"
+                    | "couldn't"
+                    | "couldn’t"
+                    | "isn't"
+                    | "isn’t"
+                    | "aren't"
+                    | "aren’t"
+                    | "wasn't"
+                    | "wasn’t"
+                    | "weren't"
+                    | "weren’t"
+                    | "doesn't"
+                    | "doesn’t"
+                    | "didn't"
+                    | "didn’t"
+                    | "haven't"
+                    | "haven’t"
+                    | "hasn't"
+                    | "hasn’t"
+                    | "say"
+                    | "says"
+                    | "said"
+                    | "report"
+                    | "reports"
+                    | "reported"
+                    | "state"
+                    | "states"
+                    | "stated"
+                    | "recall"
+                    | "recalls"
+                    | "recalled"
+                    | "read"
+                    | "reads"
+                    | "wrote"
+                    | "write"
+                    | "writes"
+                    | "discuss"
+                    | "discussed"
+                    | "quote"
+                    | "quoted"
+            )
+        };
         let outside = self.unquoted_clauses(text);
-        outside.lines().any(|line| {
-            let words: Vec<_> = line.split_whitespace().collect();
-            let marker = (0..words.len()).find(|&i| {
-                if i >= 1 && i + 2 < words.len() {
-                    let pair = (words[i], words[i + 1]);
-                    if matches!(pair, ("no", "actually") | ("wait", "no") | ("i", "mean")) {
+        outside.split('\x1e').any(|segment| {
+            let sentences: Vec<Vec<_>> = segment
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .filter(|words| !words.is_empty())
+                .collect();
+            sentences.iter().enumerate().any(|(idx, words)| {
+                let marker = (0..words.len()).find(|&i| {
+                    if i >= 1 && i + 2 < words.len() {
+                        let pair = (words[i], words[i + 1]);
+                        if matches!(pair, ("no", "actually") | ("wait", "no") | ("i", "mean")) {
+                            return true;
+                        }
+                    }
+                    i >= 2
+                        && i + 1 < words.len()
+                        && words[i] == "sorry"
+                        && !matches!(
+                            words[i - 1],
+                            "am" | "im"
+                                | "i'm"
+                                | "i’m"
+                                | "so"
+                                | "very"
+                                | "really"
+                                | "feel"
+                                | "felt"
+                                | "was"
+                                | "were"
+                                | "be"
+                                | "being"
+                                | "been"
+                                | "say"
+                                | "said"
+                                | "saying"
+                        )
+                });
+                if let Some(pos) = marker {
+                    if !words[..pos].iter().any(|w| is_excluded(w)) {
                         return true;
                     }
                 }
-                i >= 2
-                    && i + 1 < words.len()
-                    && words[i] == "sorry"
-                    && !matches!(
-                        words[i - 1],
-                        "am" | "im"
-                            | "i'm"
-                            | "i’m"
-                            | "so"
-                            | "very"
-                            | "really"
-                            | "feel"
-                            | "felt"
-                            | "was"
-                            | "were"
-                            | "be"
-                            | "being"
-                            | "been"
-                            | "say"
-                            | "said"
-                            | "saying"
+                if idx > 0
+                    && words.len() >= 4
+                    && matches!(
+                        (words[0], words[1]),
+                        ("no", "actually") | ("wait", "no") | ("i", "mean")
                     )
-            });
-            let Some(pos) = marker else {
-                return false;
-            };
-            !words[..pos].iter().any(|w| {
-                matches!(
-                    *w,
-                    "not"
-                        | "never"
-                        | "none"
-                        | "neither"
-                        | "nor"
-                        | "cannot"
-                        | "dont"
-                        | "don't"
-                        | "don’t"
-                        | "won't"
-                        | "won’t"
-                        | "can't"
-                        | "can’t"
-                        | "shouldn't"
-                        | "shouldn’t"
-                        | "wouldn't"
-                        | "wouldn’t"
-                        | "couldn't"
-                        | "couldn’t"
-                        | "isn't"
-                        | "isn’t"
-                        | "aren't"
-                        | "aren’t"
-                        | "wasn't"
-                        | "wasn’t"
-                        | "weren't"
-                        | "weren’t"
-                        | "doesn't"
-                        | "doesn’t"
-                        | "didn't"
-                        | "didn’t"
-                        | "haven't"
-                        | "haven’t"
-                        | "hasn't"
-                        | "hasn’t"
-                        | "say"
-                        | "says"
-                        | "said"
-                        | "report"
-                        | "reports"
-                        | "reported"
-                        | "state"
-                        | "states"
-                        | "stated"
-                        | "recall"
-                        | "recalls"
-                        | "recalled"
-                        | "read"
-                        | "reads"
-                        | "wrote"
-                        | "write"
-                        | "writes"
-                        | "discuss"
-                        | "discussed"
-                        | "quote"
-                        | "quoted"
-                )
+                    && words[2..].iter().any(|w| is_number_token(w))
+                {
+                    let prev = &sentences[idx - 1];
+                    if prev.last().is_some_and(|w| is_number_token(w))
+                        && !prev.iter().any(|w| is_excluded(w))
+                    {
+                        return true;
+                    }
+                }
+                false
             })
         })
     }
@@ -294,12 +345,12 @@ impl CleanupPipeline {
         let flag_examples = |is_code: bool| {
             vec![
                 ChatMessage::user(format!(
-                    "<{tag}>run app with dash dash dry dash run</{tag}>"
+                    "<{tag}>run worker with dash dash max dash retries</{tag}>"
                 )),
                 ChatMessage::assistant(if is_code {
-                    "run app with --dry-run"
+                    "run worker with --max-retries"
                 } else {
-                    "Run app with --dry-run."
+                    "Run worker with --max-retries."
                 }),
                 ChatMessage::user(format!(
                     "<{tag}>use flag double dash no dash auto dash save</{tag}>"
@@ -332,7 +383,7 @@ impl CleanupPipeline {
         let mut examples = Vec::new();
         if use_flag && use_corr {
             system.push_str(
-                " Convert unquoted CLI flags: \"dash dash\" or \"double dash\" starts one flag \"--\", and every following spoken \"dash\" joins the next word into the SAME flag with \"-\" (never start a second \"--\" or leave a space). Keep surrounding words (like \"with\") verbatim.",
+                " Convert unquoted CLI flags: \"dash dash\" or \"double dash\" starts a single \"--\" flag, and every following single spoken \"dash\" becomes a hyphen \"-\" joining the next word into that SAME flag (e.g. \"dash dash foo dash bar\" -> \"--foo-bar\", never \"--foo --bar\" or a space). Keep surrounding words (like \"with\") verbatim.",
             );
             system.push_str(
                 " Resolve unquoted inline self-corrections (\"no actually\", \"sorry\", \"I mean\"): drop earlier retracted phrase and marker, keep later replacement and all other words.",
@@ -341,7 +392,7 @@ impl CleanupPipeline {
             examples.extend(corr_examples(is_code).into_iter().take(2));
         } else if use_flag {
             system.push_str(
-                " Convert unquoted CLI flags: \"dash dash\" or \"double dash\" starts one flag \"--\", and every following spoken \"dash\" joins the next word into the SAME flag with \"-\" (never start a second \"--\" or leave a space). Keep surrounding words (like \"with\") verbatim.",
+                " Convert unquoted CLI flags: \"dash dash\" or \"double dash\" starts a single \"--\" flag, and every following single spoken \"dash\" becomes a hyphen \"-\" joining the next word into that SAME flag (e.g. \"dash dash foo dash bar\" -> \"--foo-bar\", never \"--foo --bar\" or a space). Keep surrounding words (like \"with\") verbatim.",
             );
             examples.extend(flag_examples(is_code));
         } else if use_corr {
@@ -945,6 +996,8 @@ mod deadline_tests {
             "i mean",
             "sorry guys",
             "send sorry",
+            "Do not order three. No, actually, four bananas.",
+            "She said \"order three.\" No, actually, four bananas.",
         ];
         for text in negative_corrections {
             assert!(
@@ -955,6 +1008,7 @@ mod deadline_tests {
         for text in [
             "order three no actually five lanterns",
             "Order three, no, actually five lanterns.",
+            "Order three. No, actually, four bananas.",
             "deliver eight lamps sorry twelve lamps to the lobby",
             "send a silver badge I mean an orange badge to reception",
             "pack two wait no four crates",
