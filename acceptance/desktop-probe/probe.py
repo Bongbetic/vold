@@ -125,14 +125,25 @@ def verify_evidence(evidence):
         if type(poll_ms) is not int or poll_ms <= 0:
             raise ValueError('layer_poll_interval_ms must be positive int when layer events are absent')
 
-    # OQ-04 browser MIME inventory
+    # OQ-04 browser MIME inventory (allow explicit owner waiver for at most one uninstalled browser)
     browser_mimes = evidence.get('oq04_browser_mimes')
     if not isinstance(browser_mimes, dict):
         raise ValueError('missing oq04_browser_mimes')
+    measured_browsers = 0
     for browser in ('firefox', 'chromium'):
-        mimes = browser_mimes.get(browser)
-        if not isinstance(mimes, list) or not mimes or not all(isinstance(m, str) and m.strip() for m in mimes):
+        entry = browser_mimes.get(browser)
+        if isinstance(entry, dict):
+            if entry.get('waived') is not True:
+                raise ValueError(f'invalid waiver flag for {browser}')
+            reason = entry.get('reason')
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(f'missing waiver reason for {browser}')
+        elif isinstance(entry, list) and entry and all(isinstance(m, str) and m.strip() for m in entry):
+            measured_browsers += 1
+        else:
             raise ValueError(f'missing MIME inventory for {browser}')
+    if measured_browsers == 0:
+        raise ValueError('at least one browser MIME inventory must be measured')
 
     # Conditional AT-52 applicability
     conditional = evidence.get('conditional_at52_applicable')

@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: `#9`, `#11`, `#17`–`#21` open (human gates `#9`, `#11`, `#17`–`#19`; M3 `#20`–`#21` after `#19`). `#2`–`#8` closed; agent-ready M2 tickets `#10`, `#12`–`#16` implemented and verified on `bong/spec-1`.
-- Current milestone / goal: All agent-ready M2 code tickets (`#10`, `#12`–`#16`) are complete on `bong/spec-1`. Paused at human-only host/UI gates (`#11` OQ-05 desktop probe, `#17`–`#18` Void host setup/acceptance, `#19` Carbon `VoldStatusBar` prototype, and `#9` isolated M1 hardware/corpus closure).
+- Active tickets: `#9`, `#17`–`#21` open (`#11` OQ-05/OQ-04 evidence verified locally on `bong/spec-1`). `#2`–`#8` closed; agent-ready M2 tickets `#10`, `#12`–`#16` implemented and verified on `bong/spec-1`.
+- Current milestone / goal: `#11` (`OQ-05`/`OQ-04`) resolved with `ext_data_control_v1`, Q-004b fallback (`layer_allow_namespaces = []`), `layer_ignore_namespaces = []`, `layer_poll_interval_ms = 50`, and Chrome-verified `OQ-04` MIMEs. Next: `#19` Carbon `VoldStatusBar` prototype / `#20` overlay, `#17`–`#18` Void host setup & acceptance, `#9` M1 hardware closure.
 
 ## Architecture Snapshot
 

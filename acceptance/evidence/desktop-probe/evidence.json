@@ -1,0 +1,102 @@
+{
+  "allowlisted_popup_enabled": false,
+  "conditional_at52_applicable": {
+    "AT-52b": false,
+    "AT-52c": false,
+    "AT-52d": false,
+    "AT-52g": false
+  },
+  "data_control_protocols": [
+    "ext_data_control_v1"
+  ],
+  "digest": "c901ed6d15b21732d523f155d0f58da6c4c447bcf75011fd1eedc6ee9ea5e89c",
+  "layer_allow_namespaces": [],
+  "layer_ignore_namespaces": [],
+  "layer_poll_interval_ms": 50,
+  "measured_at": "2026-12-19",
+  "oq04_browser_mimes": {
+    "chromium": [
+      "text/plain",
+      "text/plain;charset=utf-8",
+      "UTF8_STRING",
+      "chromium/x-internal-source-rfh-token",
+      "TEXT",
+      "chromium/x-source-url",
+      "STRING",
+      "text/html"
+    ],
+    "firefox": {
+      "reason": "Firefox not installed on Void reference host; owner approved Chrome/Chromium-only OQ-04 probe",
+      "waived": true
+    }
+  },
+  "oq05": {
+    "a_no_focused_window_on_popup": true,
+    "b_identifies_focused_popup_namespace": false,
+    "b_mapped_popup_switch_observed": false,
+    "c_persistent_layers": [
+      {
+        "interactivity": "none",
+        "namespace": "tabdeck-edge",
+        "output": "eDP-1"
+      },
+      {
+        "interactivity": "none",
+        "namespace": "dms:bar",
+        "output": "eDP-1"
+      },
+      {
+        "interactivity": "none",
+        "namespace": "quickshell",
+        "output": "eDP-1"
+      },
+      {
+        "interactivity": "none",
+        "namespace": "dms:plugins:wallpaperCarousel:precache",
+        "output": "eDP-1"
+      },
+      {
+        "interactivity": "none",
+        "namespace": "cua-agent-cursor",
+        "output": "eDP-1"
+      }
+    ],
+    "d_layer_events_supported": false,
+    "observed_popups": [
+      {
+        "focused_window_is_null": true,
+        "interactivity": "exclusive",
+        "namespace": "dms:spotlight",
+        "output": "eDP-1"
+      },
+      {
+        "focused_window_is_null": true,
+        "interactivity": "none",
+        "namespace": "dms:control-center:background",
+        "output": "eDP-1"
+      },
+      {
+        "focused_window_is_null": true,
+        "interactivity": "exclusive",
+        "namespace": "dms:control-center",
+        "output": "eDP-1"
+      }
+    ],
+    "ondemand_proves_focus_claimed": false
+  },
+  "owner_approvals": {
+    "as11_ignore_list_empty": true,
+    "as12_terminal_multiline_preserved": true,
+    "oq04_firefox_waived": true,
+    "oq05_d_poll_50ms": true,
+    "q004b_fallback": true
+  },
+  "schema": 1,
+  "selected_data_control_protocol": "ext_data_control_v1",
+  "versions": {
+    "dms": "dms v2.2.0 (Quickshell 0.3.2)",
+    "niri": "niri 26.04 (unknown commit)",
+    "wayland_data_control_backend": "ext_data_control_v1",
+    "wl_clipboard": "wl-clipboard 2.3.0"
+  }
+}

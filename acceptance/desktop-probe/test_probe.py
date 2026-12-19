@@ -132,6 +132,29 @@ class DesktopProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.verify_evidence(reseal(ev))
 
+    def test_allows_single_browser_waiver_and_rejects_invalid_waivers(self):
+        ev = make_valid(allowlisted=False, layer_events=False)
+        ev['oq04_browser_mimes']['firefox'] = {
+            'waived': True,
+            'reason': 'Firefox not installed on reference host',
+        }
+        self.assertTrue(probe.verify_evidence(reseal(ev))['oq05_pass'])
+
+        # Reject waiving both browsers.
+        ev_both = copy.deepcopy(ev)
+        ev_both['oq04_browser_mimes']['chromium'] = {
+            'waived': True,
+            'reason': 'Not installed',
+        }
+        with self.assertRaises(ValueError):
+            probe.verify_evidence(reseal(ev_both))
+
+        # Reject empty waiver reason.
+        ev_empty = copy.deepcopy(ev)
+        ev_empty['oq04_browser_mimes']['firefox'] = {'waived': True, 'reason': '   '}
+        with self.assertRaises(ValueError):
+            probe.verify_evidence(reseal(ev_empty))
+
 
 if __name__ == '__main__':
     unittest.main()
