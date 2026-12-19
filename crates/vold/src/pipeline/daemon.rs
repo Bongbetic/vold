@@ -166,6 +166,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     pub fn take_notices(&mut self) -> Vec<PipelineNotice> {
         std::mem::take(&mut self.notices)
     }
+    pub fn poll_audio_level(&mut self) -> Option<f64> {
+        self.capture.as_mut()?.poll_level()
+    }
     fn clear_notice(&mut self, id: u64) {
         if self.cold_notice == Some(id) {
             self.notices.push(PipelineNotice::Cleared(id));

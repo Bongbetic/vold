@@ -577,3 +577,45 @@ fn m2_section8_replay_fixtures_roundtrip() {
         roundtrip::<Event>(raw);
     }
 }
+
+#[test]
+fn v11_control_requests_and_optional_response_data_roundtrip() {
+    use vold_contract::{
+        ControlRequest, ControlRequestWire, ControlResponse, ControlResponseWire, State,
+    };
+
+    // Existing Success response without `data` omits `data` on serialize.
+    let plain = ControlResponse::try_from(ControlResponseWire::Success {
+        ok: true,
+        state: State::Idle,
+        utterance_id: None,
+        data: None,
+    })
+    .unwrap();
+    let json = serde_json::to_string(&plain).unwrap();
+    assert!(!json.contains("\"data\""), "unexpected data field: {json}");
+    let back: ControlResponse = serde_json::from_str(&json).unwrap();
+    assert!(back == plain);
+
+    // Success response with `data` round-trips cleanly.
+    let with_data = ControlResponse::try_from(ControlResponseWire::Success {
+        ok: true,
+        state: State::Idle,
+        utterance_id: None,
+        data: Some(serde_json::json!({ "entries": [1, 2] })),
+    })
+    .unwrap();
+    let json_d = serde_json::to_string(&with_data).unwrap();
+    assert!(serde_json::from_str::<ControlResponse>(&json_d).unwrap() == with_data);
+
+    for raw in [
+        r#"{"cmd":"config_get"}"#,
+        r#"{"cmd":"config_set","config":{"general":{"ptt_key":"KEY_F13"}}}"#,
+        r#"{"cmd":"outcomes_list","limit":10}"#,
+        r#"{"cmd":"telemetry"}"#,
+        r#"{"cmd":"dict","action":"add","spoken":"foo","canonical":"Foo","case_insensitive":false}"#,
+    ] {
+        roundtrip::<ControlRequest>(raw);
+    }
+    let _ = ControlRequestWire::ConfigGet {};
+}

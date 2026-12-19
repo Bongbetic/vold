@@ -26,6 +26,7 @@ const UNAVAILABLE: u8 = 4;
 const DISCONNECTED: u8 = 5;
 const CANCELLED: u8 = 6;
 const INVALID: u8 = 7;
+const LEVEL: u8 = 8;
 
 pub(super) fn monotonic_nanos() -> io::Result<u64> {
     let mut value = libc::timespec {
@@ -80,6 +81,10 @@ pub fn capture_helper_main() -> io::Result<()> {
                 output.write_all(&stamp.to_le_bytes())?;
             }
             Notice::Warning => output.write_all(&[WARNING])?,
+            Notice::Level(value) => {
+                let le = value.to_le_bytes();
+                output.write_all(&[LEVEL, le[0], le[1]])?;
+            }
         }
         output.flush()?;
     }
@@ -119,6 +124,7 @@ struct Attempt {
     expected_bytes: Option<usize>,
     bytes: Vec<u8>,
     max_bytes: usize,
+    latest_level: u16,
     eof: bool,
     result: Option<Result<Vec<i16>, SourceError>>,
 }
@@ -147,6 +153,7 @@ impl Attempt {
                 match code {
                     READY if !self.ready => self.header.push(code),
                     WARNING if self.ready => *warning = true,
+                    LEVEL if self.ready => self.header.push(code),
                     AUDIO if self.ready => self.header.push(code),
                     UNAVAILABLE => return Err(SourceError::Unavailable),
                     DISCONNECTED => return Err(SourceError::Disconnected),
@@ -155,17 +162,26 @@ impl Attempt {
                 }
                 continue;
             }
-            let size = data.len().min(9 - self.header.len());
+            let expected_hdr = if self.header[0] == LEVEL { 3 } else { 9 };
+            let size = data.len().min(expected_hdr - self.header.len());
             self.header.extend_from_slice(&data[..size]);
             data = &data[size..];
-            if self.header.len() == 9 {
-                let value = u64::from_le_bytes(self.header[1..].try_into().unwrap());
+            if self.header.len() == expected_hdr {
                 match self.header[0] {
-                    READY if valid_ready(self.trigger, value) => {
-                        self.ready = true;
+                    LEVEL => {
+                        let val = u16::from_le_bytes([self.header[1], self.header[2]]);
+                        self.latest_level = val.min(10_000);
                     }
-                    READY => return Err(SourceError::Unavailable),
+                    READY => {
+                        let value = u64::from_le_bytes(self.header[1..].try_into().unwrap());
+                        if valid_ready(self.trigger, value) {
+                            self.ready = true;
+                        } else {
+                            return Err(SourceError::Unavailable);
+                        }
+                    }
                     AUDIO => {
+                        let value = u64::from_le_bytes(self.header[1..].try_into().unwrap());
                         let size =
                             usize::try_from(value).map_err(|_| SourceError::InvalidBuffer)?;
                         if size > self.max_bytes || !size.is_multiple_of(2) {
@@ -406,6 +422,7 @@ impl CaptureSource for PipeWireSource {
             expected_bytes: None,
             bytes: Vec::new(),
             max_bytes,
+            latest_level: 0,
             eof: false,
             result: None,
         });
@@ -447,6 +464,16 @@ impl CaptureSource for PipeWireSource {
         let _ = self.take_result();
         Ok(())
     }
+
+    fn poll_level(&mut self) -> Option<f64> {
+        self.update();
+        let attempt = self.attempt.as_ref()?;
+        if attempt.ready && attempt.result.is_none() {
+            Some((attempt.latest_level as f64) / 10_000.0)
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for PipeWireSource {
@@ -471,5 +498,48 @@ mod tests {
         assert!(valid_ready(trigger, trigger + 499_000_000));
         assert!(!valid_ready(trigger, trigger + 500_000_000));
         assert!(!valid_ready(trigger, trigger - 1));
+    }
+
+    #[test]
+    fn level_frames_parse_only_after_ready_and_clamp_scalar_rms() {
+        let (parent, _peer) = UnixStream::pair().unwrap();
+        let trigger = 1_000_000_000u64;
+        let mut attempt = Attempt {
+            child: None,
+            stream: parent,
+            trigger,
+            start_deadline: Instant::now() + START_TIMEOUT,
+            finish_deadline: Instant::now() + FINISH_TIMEOUT,
+            ready: false,
+            header: Vec::with_capacity(9),
+            expected_bytes: None,
+            bytes: Vec::new(),
+            max_bytes: 64,
+            latest_level: 0,
+            eof: false,
+            result: None,
+        };
+        let mut warning = false;
+        assert_eq!(
+            attempt.accept(&[LEVEL, 0x10, 0x00], &mut warning),
+            Err(SourceError::InvalidBuffer)
+        );
+        let mut wire = Vec::new();
+        wire.push(READY);
+        wire.extend_from_slice(&(trigger + 1_000).to_le_bytes());
+        wire.push(LEVEL);
+        wire.extend_from_slice(&4200u16.to_le_bytes());
+        wire.push(WARNING);
+        wire.push(LEVEL);
+        wire.extend_from_slice(&15_000u16.to_le_bytes());
+        wire.push(AUDIO);
+        wire.extend_from_slice(&4u64.to_le_bytes());
+        wire.extend_from_slice(&[1, 0, 2, 0]);
+        assert!(attempt.accept(&wire, &mut warning).is_ok());
+        assert!(attempt.ready);
+        assert!(warning);
+        assert_eq!(attempt.latest_level, 10_000);
+        assert_eq!(attempt.expected_bytes, Some(4));
+        assert_eq!(attempt.bytes, vec![1, 0, 2, 0]);
     }
 }

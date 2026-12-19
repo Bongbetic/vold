@@ -15,6 +15,9 @@ pub trait CaptureSource {
     fn is_finished(&mut self) -> bool {
         false
     }
+    fn poll_level(&mut self) -> Option<f64> {
+        None
+    }
 }
 pub trait SpeechDetector {
     fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String>;
@@ -72,6 +75,13 @@ impl<S: CaptureSource, V: SpeechDetector> CaptureController<S, V> {
     }
     pub fn source_mut(&mut self) -> &mut S {
         &mut self.source
+    }
+    pub fn poll_level(&mut self) -> Option<f64> {
+        if self.active.is_some() {
+            self.source.poll_level()
+        } else {
+            None
+        }
     }
     pub fn cancel(&mut self, id: u64) -> Result<(), CaptureError> {
         if self.active != Some(id) {

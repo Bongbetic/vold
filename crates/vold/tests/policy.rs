@@ -516,3 +516,102 @@ fn per_chunk_gate_and_command_clip_guards() {
         }
     ));
 }
+
+#[test]
+fn v11_launcher_dictation_allows_sole_mapped_launcher_and_blocks_password_or_lock() {
+    use vold::policy::PolicyConfig;
+    use vold::session::{LayerSurfaceInfo, SessionSnapshot, WindowInfo};
+    use vold_contract::LayerInteractivity;
+
+    let mut cfg = PolicyConfig::reference_default();
+    cfg.layer_allow_namespaces = vec!["dms:launcher".into(), "dms:spotlight".into()];
+    let mut engine = PolicyEngine::new(cfg).unwrap();
+
+    let bg_win = WindowInfo {
+        id: 1,
+        app_id: Some("code".into()),
+        title: Some("main.rs".into()),
+        output: Some("eDP-1".into()),
+    };
+    let launcher_snap = SessionSnapshot {
+        focused_window: Some(bg_win.clone()),
+        focused_output: "eDP-1".into(),
+        focused_layer: None,
+        mapped_layers: vec![
+            LayerSurfaceInfo {
+                namespace: "dms:bar".into(),
+                output: "eDP-1".into(),
+                interactivity: LayerInteractivity::None,
+            },
+            LayerSurfaceInfo {
+                namespace: "dms:launcher".into(),
+                output: "eDP-1".into(),
+                interactivity: LayerInteractivity::OnDemand,
+            },
+        ],
+        popup_focus_identifiable: false,
+    };
+
+    // Allowed when sole mapped Exclusive/OnDemand layer even with background window & popup_focus_identifiable=false.
+    let eff = engine.evaluate_trigger(Mode::Ptt, &launcher_snap);
+    assert!(matches!(
+        eff,
+        AuthorizedEffect::StartCapture {
+            destination: TargetDestination::AllowlistedPopup { ref namespace, .. },
+            sensitive: true,
+            ..
+        } if namespace == "dms:launcher"
+    ));
+
+    // Mid-utterance appearance of lock layer invalidates focus latch (fail-closed R3).
+    let mut lock_snap = launcher_snap.clone();
+    lock_snap.mapped_layers.push(LayerSurfaceInfo {
+        namespace: "dms:lock-curtain".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    });
+    engine.on_session_update(&lock_snap);
+    assert!(matches!(
+        engine.evaluate_pre_staging_with_context(&PreStagingContext {
+            clipboard_class: ClipboardClass::Restorable,
+            direct_type_available: true,
+            text_has_newlines: false,
+            live_snapshot: None,
+            command_clipboard_changed: false,
+        }),
+        AuthorizedEffect::AbortNoSideEffects { .. }
+    ));
+
+    // Also blocks triggering when a password prompt layer is mapped alongside dms:spotlight.
+    let polkit_snap = SessionSnapshot {
+        focused_window: Some(bg_win),
+        focused_output: "eDP-1".into(),
+        focused_layer: None,
+        mapped_layers: vec![
+            LayerSurfaceInfo {
+                namespace: "dms:spotlight".into(),
+                output: "eDP-1".into(),
+                interactivity: LayerInteractivity::Exclusive,
+            },
+            LayerSurfaceInfo {
+                namespace: "dms:polkit-auth-surface".into(),
+                output: "eDP-1".into(),
+                interactivity: LayerInteractivity::Exclusive,
+            },
+        ],
+        popup_focus_identifiable: false,
+    };
+    let mut fresh = PolicyEngine::new({
+        let mut c = PolicyConfig::reference_default();
+        c.layer_allow_namespaces = vec!["dms:spotlight".into()];
+        c
+    })
+    .unwrap();
+    assert!(matches!(
+        fresh.evaluate_trigger(Mode::Toggle, &polkit_snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::NoTargetWindow,
+            ..
+        }
+    ));
+}

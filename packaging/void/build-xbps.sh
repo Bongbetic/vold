@@ -2,7 +2,7 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PKGVER="${PKGVER:-1.0.0_1}"
+PKGVER="${PKGVER:-1.1.0_1}"
 ARCH="${ARCH:-$(xbps-uhelper arch)}"
 OUT_DIR="${OUT_DIR:-/tmp/vold-release-v1.0.0}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/vold-release-target}"
@@ -30,6 +30,7 @@ install -Dm755 "${CARGO_TARGET_DIR}/release/vold" "${STAGE_DIR}/usr/bin/vold"
 install -Dm755 "${CARGO_TARGET_DIR}/release/voldctl" "${STAGE_DIR}/usr/bin/voldctl"
 install -Dm755 "${CARGO_TARGET_DIR}/release/vold-asr" "${STAGE_DIR}/usr/bin/vold-asr"
 install -Dm755 "${CARGO_TARGET_DIR}/release/vold-capture-helper" "${STAGE_DIR}/usr/bin/vold-capture-helper"
+install -Dm755 "${ROOT}/packaging/void/vold-dashboard" "${STAGE_DIR}/usr/bin/vold-dashboard"
 
 install -Dm644 "${ROOT}/packaging/void/udev/99-vold-input.rules" \
     "${STAGE_DIR}/usr/lib/udev/rules.d/99-vold-input.rules"
@@ -51,7 +52,7 @@ install -Dm644 "${ROOT}/packaging/void/keyd/default.conf" \
 install -Dm644 "${ROOT}/packaging/void/niri/vold.kdl" \
     "${STAGE_DIR}/usr/share/vold/niri/vold.kdl"
 
-for asset in plugin.json StatusSpec.js EventReducer.js VoldStatusBar.qml shell.qml README.md; do
+for asset in plugin.json StatusSpec.js EventReducer.js VoldStatusBar.qml VoldBarWidget.qml VoldDashboardContent.qml VoldDashboard.qml VoldDashCard.qml VoldLauncher.qml VoldSettings.qml shell.qml dashboard-shell.qml tray-shell.qml README.md; do
     install -Dm644 "${ROOT}/ui/VoldStatusBar/${asset}" \
         "${STAGE_DIR}/usr/share/vold/ui/VoldStatusBar/${asset}"
 done

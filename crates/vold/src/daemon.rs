@@ -13,6 +13,11 @@ use crate::policy::{
 };
 use crate::session::{SessionCache, SessionUpdate};
 use crate::store::{HistoryRecord, SqliteStore, VoldStore};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 use vold_contract::{
     CommandMode, ControlRequest, ControlRequestWire, ControlResponse, ControlResponseWire,
@@ -63,11 +68,59 @@ fn profile_name(profile: Profile) -> &'static str {
     }
 }
 
+const MAX_RECENT_OUTCOMES: usize = 20;
+
+/// Strictly redacted outcome entry for the dashboard (`R4`: zero transcript/title/app text).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedOutcomeRecord {
+    pub utterance_id: Option<u64>,
+    pub mode: Option<Mode>,
+    pub outcome: Outcome,
+    pub latency_ms: Option<u64>,
+    pub fallback_used: bool,
+}
+
+fn query_gpu_vram_once() -> Option<serde_json::Value> {
+    let output = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    let mut parts = line.split(',').map(str::trim);
+    let name = parts.next()?.to_string();
+    let used_mib: u64 = parts.next()?.parse().ok()?;
+    let total_mib: u64 = parts.next()?.parse().ok()?;
+    Some(json!({
+        "name": name,
+        "used_mib": used_mib,
+        "total_mib": total_mib,
+    }))
+}
+
 fn ok_response(state: State, utterance_id: Option<u64>) -> ControlResponse {
+    ok_data_response(state, utterance_id, None)
+}
+
+fn ok_data_response(
+    state: State,
+    utterance_id: Option<u64>,
+    data: Option<serde_json::Value>,
+) -> ControlResponse {
     ControlResponse::try_from(ControlResponseWire::Success {
         ok: true,
         state,
         utterance_id,
+        data,
     })
     .expect("valid success response")
 }
@@ -135,6 +188,9 @@ pub struct DesktopDaemon<C, T, E> {
     command_copied_at: Option<Instant>,
     cold_warmup_active: bool,
     rejected_seq: u64,
+    config_path: Option<PathBuf>,
+    recent_outcomes: VecDeque<RedactedOutcomeRecord>,
+    active_started_at: Option<(u64, Mode, Instant)>,
 }
 
 impl<C, T, E> DesktopDaemon<C, T, E>
@@ -170,7 +226,28 @@ where
             command_copied_at: None,
             cold_warmup_active: false,
             rejected_seq: 1_000_000,
+            config_path: None,
+            recent_outcomes: VecDeque::with_capacity(MAX_RECENT_OUTCOMES),
+            active_started_at: None,
         })
+    }
+
+    pub fn set_config_path(&mut self, path: PathBuf) {
+        self.config_path = Some(path);
+    }
+
+    pub fn emit_audio_level(&mut self, utterance_id: u64, rms: f64) {
+        let clamped = if rms.is_finite() {
+            rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Ok(ev) = Event::redacted(EventWire::AudioLevel {
+            utterance_id,
+            rms: clamped,
+        }) {
+            let _ = self.events.publish(&ev);
+        }
     }
 
     pub fn breaker_resets(&self) -> u64 {
@@ -333,6 +410,23 @@ where
         total_chunks: u32,
     ) {
         let (destination, duration_ms) = outcome.presentation();
+        let (mode, latency_ms) = match (self.active_started_at, utterance_id) {
+            (Some((sid, smode, started)), Some(uid)) if sid == uid => {
+                self.active_started_at = None;
+                (Some(smode), Some(started.elapsed().as_millis() as u64))
+            }
+            _ => (None, None),
+        };
+        if self.recent_outcomes.len() >= MAX_RECENT_OUTCOMES {
+            self.recent_outcomes.pop_back();
+        }
+        self.recent_outcomes.push_front(RedactedOutcomeRecord {
+            utterance_id,
+            mode,
+            outcome,
+            latency_ms,
+            fallback_used,
+        });
         let ev = Event::redacted(EventWire::UtteranceCompleted {
             utterance_id,
             outcome,
@@ -382,6 +476,7 @@ where
                 destination,
                 sensitive,
             } => {
+                self.active_started_at = Some((utterance_id, mode, Instant::now()));
                 let app_id = match destination {
                     TargetDestination::Window { app_id, .. } => Some(app_id),
                     _ => None,
@@ -906,94 +1001,176 @@ where
                 action,
                 spoken,
                 canonical,
-            } => {
-                let res = match action {
-                    DictAction::Add => match (spoken.as_deref(), canonical.as_deref()) {
-                        (Some(s), Some(c)) => self.store.dict_add(s, c).map(|_| ()),
-                        _ => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing args",
-                            )
+                case_insensitive,
+            } => match action {
+                DictAction::Add => match (spoken.as_deref(), canonical.as_deref()) {
+                    (Some(s), Some(c)) => {
+                        match self
+                            .store
+                            .dict_add_with_case(s, c, case_insensitive.unwrap_or(true))
+                        {
+                            Ok(rec) => ok_data_response(
+                                self.policy.state(),
+                                self.policy.active_utterance_id(),
+                                Some(json!({
+                                    "entry": {
+                                        "id": rec.id,
+                                        "spoken_norm": rec.spoken_norm,
+                                        "canonical": rec.canonical,
+                                        "case_insensitive": rec.case_insensitive,
+                                        "created_at": rec.created_at,
+                                    }
+                                })),
+                            ),
+                            Err(_) => err_response(
+                                "STORE_ERROR",
+                                ExitCode::General,
+                                "dictionary operation failed",
+                            ),
                         }
+                    }
+                    _ => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing args"),
+                },
+                DictAction::Remove => match spoken.as_deref() {
+                    Some(s) => match self.store.dict_remove(s) {
+                        Ok(removed) => ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "removed": removed })),
+                        ),
+                        Err(_) => err_response(
+                            "STORE_ERROR",
+                            ExitCode::General,
+                            "dictionary operation failed",
+                        ),
                     },
-                    DictAction::Remove => match spoken.as_deref() {
-                        Some(s) => self.store.dict_remove(s).map(|_| ()),
-                        None => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing spoken",
-                            )
-                        }
-                    },
-                    DictAction::List => self.store.dict_list().map(|_| ()),
-                };
-                match res {
-                    Ok(()) => ok_response(self.policy.state(), self.policy.active_utterance_id()),
+                    None => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing spoken"),
+                },
+                DictAction::List => match self.store.dict_list() {
+                    Ok(list) => {
+                        let entries: Vec<serde_json::Value> = list
+                            .into_iter()
+                            .map(|r| {
+                                json!({
+                                    "id": r.id,
+                                    "spoken_norm": r.spoken_norm,
+                                    "canonical": r.canonical,
+                                    "case_insensitive": r.case_insensitive,
+                                    "created_at": r.created_at,
+                                })
+                            })
+                            .collect();
+                        ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "entries": entries })),
+                        )
+                    }
                     Err(_) => err_response(
                         "STORE_ERROR",
                         ExitCode::General,
                         "dictionary operation failed",
                     ),
-                }
-            }
+                },
+            },
             ControlRequestWire::Snippet {
                 action,
                 trigger,
                 body,
-            } => {
-                let res = match action {
-                    SnippetAction::Add => match (trigger.as_deref(), body.as_deref()) {
-                        (Some(t), Some(b)) => self.store.snippet_add(t, b).map(|_| ()),
-                        _ => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing args",
-                            )
-                        }
+            } => match action {
+                SnippetAction::Add => match (trigger.as_deref(), body.as_deref()) {
+                    (Some(t), Some(b)) => match self.store.snippet_add(t, b) {
+                        Ok(r) => ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({
+                                "entry": {
+                                    "id": r.id,
+                                    "trigger_norm": r.trigger_norm,
+                                    "body": r.body,
+                                    "enabled": r.enabled,
+                                    "created_at": r.created_at,
+                                }
+                            })),
+                        ),
+                        Err(_) => err_response(
+                            "STORE_ERROR",
+                            ExitCode::General,
+                            "snippet operation failed",
+                        ),
                     },
-                    SnippetAction::Remove => match trigger.as_deref() {
-                        Some(t) => self.store.snippet_remove(t).map(|_| ()),
-                        None => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing trigger",
-                            )
-                        }
+                    _ => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing args"),
+                },
+                SnippetAction::Remove => match trigger.as_deref() {
+                    Some(t) => match self.store.snippet_remove(t) {
+                        Ok(removed) => ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "removed": removed })),
+                        ),
+                        Err(_) => err_response(
+                            "STORE_ERROR",
+                            ExitCode::General,
+                            "snippet operation failed",
+                        ),
                     },
-                    SnippetAction::Enable => match trigger.as_deref() {
-                        Some(t) => self.store.snippet_set_enabled(t, true).map(|_| ()),
-                        None => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing trigger",
-                            )
-                        }
+                    None => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing trigger"),
+                },
+                SnippetAction::Enable => match trigger.as_deref() {
+                    Some(t) => match self.store.snippet_set_enabled(t, true) {
+                        Ok(updated) => ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "updated": updated })),
+                        ),
+                        Err(_) => err_response(
+                            "STORE_ERROR",
+                            ExitCode::General,
+                            "snippet operation failed",
+                        ),
                     },
-                    SnippetAction::Disable => match trigger.as_deref() {
-                        Some(t) => self.store.snippet_set_enabled(t, false).map(|_| ()),
-                        None => {
-                            return err_response(
-                                "INVALID_ARGS",
-                                ExitCode::InvalidArgs,
-                                "missing trigger",
-                            )
-                        }
+                    None => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing trigger"),
+                },
+                SnippetAction::Disable => match trigger.as_deref() {
+                    Some(t) => match self.store.snippet_set_enabled(t, false) {
+                        Ok(updated) => ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "updated": updated })),
+                        ),
+                        Err(_) => err_response(
+                            "STORE_ERROR",
+                            ExitCode::General,
+                            "snippet operation failed",
+                        ),
                     },
-                    SnippetAction::List => self.store.snippet_list().map(|_| ()),
-                };
-                match res {
-                    Ok(()) => ok_response(self.policy.state(), self.policy.active_utterance_id()),
+                    None => err_response("INVALID_ARGS", ExitCode::InvalidArgs, "missing trigger"),
+                },
+                SnippetAction::List => match self.store.snippet_list() {
+                    Ok(list) => {
+                        let entries: Vec<serde_json::Value> = list
+                            .into_iter()
+                            .map(|r| {
+                                json!({
+                                    "id": r.id,
+                                    "trigger_norm": r.trigger_norm,
+                                    "body": r.body,
+                                    "enabled": r.enabled,
+                                    "created_at": r.created_at,
+                                })
+                            })
+                            .collect();
+                        ok_data_response(
+                            self.policy.state(),
+                            self.policy.active_utterance_id(),
+                            Some(json!({ "entries": entries })),
+                        )
+                    }
                     Err(_) => {
                         err_response("STORE_ERROR", ExitCode::General, "snippet operation failed")
                     }
-                }
-            }
+                },
+            },
             ControlRequestWire::History { action, limit } => {
                 let res = match action {
                     HistoryAction::List => self.store.history_list(limit.unwrap_or(20)).map(|_| ()),
@@ -1005,6 +1182,88 @@ where
                         err_response("STORE_ERROR", ExitCode::General, "history operation failed")
                     }
                 }
+            }
+            ControlRequestWire::ConfigGet {} => {
+                let cfg_json =
+                    serde_json::to_value(&self.config).unwrap_or(serde_json::Value::Null);
+                let path = self
+                    .config_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                ok_data_response(
+                    self.policy.state(),
+                    self.policy.active_utterance_id(),
+                    Some(json!({ "config": cfg_json, "path": path })),
+                )
+            }
+            ControlRequestWire::ConfigSet { config } => {
+                let parsed: VoldConfig = match serde_json::from_value(config.clone()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return err_response(
+                            "INVALID_CONFIG",
+                            ExitCode::InvalidArgs,
+                            &format!("invalid config payload: {e}"),
+                        )
+                    }
+                };
+                if let Err(msg) = parsed.validate() {
+                    return err_response("INVALID_CONFIG", ExitCode::InvalidArgs, &msg);
+                }
+                let Some(path) = self.config_path.clone() else {
+                    return err_response(
+                        "CONFIG_PATH_UNSET",
+                        ExitCode::General,
+                        "daemon has no config path configured",
+                    );
+                };
+                if let Err(msg) = parsed.save_atomic(&path) {
+                    return err_response("CONFIG_SAVE_FAILED", ExitCode::General, &msg);
+                }
+                self.config = parsed;
+                ok_data_response(
+                    self.policy.state(),
+                    self.policy.active_utterance_id(),
+                    Some(json!({ "saved": true, "restart_recommended": true })),
+                )
+            }
+            ControlRequestWire::OutcomesList { limit } => {
+                let cap = limit.unwrap_or(MAX_RECENT_OUTCOMES as u32) as usize;
+                let entries: Vec<&RedactedOutcomeRecord> = self
+                    .recent_outcomes
+                    .iter()
+                    .take(cap.min(MAX_RECENT_OUTCOMES))
+                    .collect();
+                ok_data_response(
+                    self.policy.state(),
+                    self.policy.active_utterance_id(),
+                    Some(json!({ "entries": entries })),
+                )
+            }
+            ControlRequestWire::Telemetry {} => {
+                let dict_count = self.store.dict_list().map(|l| l.len()).unwrap_or(0);
+                let snippet_count = self.store.snippet_list().map(|l| l.len()).unwrap_or(0);
+                let allow_dms_launcher = self
+                    .config
+                    .privacy
+                    .layer_allow_namespaces
+                    .iter()
+                    .any(|ns| ns == "dms:launcher" || ns == "dms:spotlight");
+                let gpu = query_gpu_vram_once();
+                ok_data_response(
+                    self.policy.state(),
+                    self.policy.active_utterance_id(),
+                    Some(json!({
+                        "state": self.policy.state(),
+                        "model_profile": "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA",
+                        "dict_count": dict_count,
+                        "snippet_count": snippet_count,
+                        "ptt_key": self.config.general.ptt_key,
+                        "ptt_device_match": self.config.general.ptt_device_match,
+                        "allow_dms_launcher": allow_dms_launcher,
+                        "gpu": gpu,
+                    })),
+                )
             }
         }
     }

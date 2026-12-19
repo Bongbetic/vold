@@ -133,6 +133,10 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         next.chunk_current = 0;
         next.chunk_total = 1;
       }
+      if (next.state !== "LISTENING_PTT" && next.state !== "LISTENING_TOGGLE" &&
+          next.state !== "LISTENING_CMD_DRAFT" && next.state !== "LISTENING_CMD_CLIP") {
+        next.rms = 0.0;
+      }
       applyPresentation(next, spec);
       break;
     }
@@ -196,6 +200,7 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         next.state = "IDLE";
         next.mode = null;
         next.utterance_id = null;
+        next.rms = 0.0;
         next.chunk_current = 0;
         next.chunk_total = 1;
         next.output = resolveOutput(event.output, connectedOutputs);
@@ -230,11 +235,36 @@ function dismissOutcome(model, specArg) {
   return next;
 }
 
+function barBadge(model) {
+  if (!model || typeof model !== "object") {
+    return { label: "VOLD · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+  }
+  if (model.outcome_view && model.outcome_view.accent === "#fa4d56") {
+    return { label: "VOLD · ERR", dotColor: "#fa4d56", chip: "ERROR", accent: "#fa4d56" };
+  }
+  switch (model.state) {
+    case "LISTENING_PTT":
+    case "LISTENING_TOGGLE":
+      return { label: "VOLD · REC", dotColor: "#4589ff", chip: "LISTENING", accent: "#4589ff" };
+    case "LISTENING_CMD_DRAFT":
+    case "LISTENING_CMD_CLIP":
+      return { label: "VOLD · CMD", dotColor: "#a56eff", chip: "COMMAND", accent: "#a56eff" };
+    case "TRANSCRIBING":
+    case "FORMATTING":
+    case "STAGING_DISPATCH":
+    case "TYPING_IN_PROGRESS":
+      return { label: "VOLD · RUN", dotColor: "#33b1ff", chip: "PROCESSING", accent: "#33b1ff" };
+    default:
+      return { label: "VOLD · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+  }
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     createInitialState: createInitialState,
     resolveOutput: resolveOutput,
     applyEvent: applyEvent,
-    dismissOutcome: dismissOutcome
+    dismissOutcome: dismissOutcome,
+    barBadge: barBadge
   };
 }

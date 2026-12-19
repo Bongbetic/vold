@@ -87,6 +87,15 @@ impl std::error::Error for StoreError {}
 
 pub trait VoldStore {
     fn dict_add(&mut self, spoken: &str, canonical: &str) -> Result<DictionaryRecord, StoreError>;
+    fn dict_add_with_case(
+        &mut self,
+        spoken: &str,
+        canonical: &str,
+        case_insensitive: bool,
+    ) -> Result<DictionaryRecord, StoreError> {
+        let _ = case_insensitive;
+        self.dict_add(spoken, canonical)
+    }
     fn dict_remove(&mut self, spoken: &str) -> Result<bool, StoreError>;
     fn dict_list(&self) -> Result<Vec<DictionaryRecord>, StoreError>;
     fn snippet_add(&mut self, trigger: &str, body: &str) -> Result<SnippetRecord, StoreError>;

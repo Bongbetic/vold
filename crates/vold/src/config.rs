@@ -3,11 +3,14 @@ use crate::cleanup::Profile;
 use crate::policy::{InjectionStrategy, PolicyConfig, ProfileRule};
 use crate::session::PttConfig;
 use evdev::KeyCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VoldConfig {
     pub general: GeneralConfig,
     pub hardware: HardwareConfig,
@@ -19,7 +22,7 @@ pub struct VoldConfig {
     pub profiles: ProfilesConfig,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub ptt_key: String,
@@ -41,7 +44,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HardwareConfig {
     pub cuda_device: String,
@@ -55,7 +58,7 @@ impl Default for HardwareConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AsrConfig {
     pub engine: String,
@@ -79,7 +82,7 @@ impl Default for AsrConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanupLlmConfig {
     pub enabled: bool,
@@ -101,7 +104,7 @@ impl Default for CleanupLlmConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InjectionConfig {
     pub strategy: String,
@@ -132,7 +135,7 @@ impl Default for InjectionConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyConfig {
     pub blacklist_app_ids: Vec<String>,
@@ -157,13 +160,13 @@ impl Default for PrivacyConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub reduced_motion: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileToml {
     pub match_app_ids: Vec<String>,
@@ -193,7 +196,7 @@ impl Default for ProfileToml {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfilesConfig {
     pub code: ProfileToml,
@@ -284,6 +287,181 @@ impl VoldConfig {
         Self::from_toml_str(&raw)
     }
 
+    pub fn validate(&self) -> Result<(), String> {
+        if self.general.ptt_key.trim().is_empty() {
+            return Err("general.ptt_key must not be empty".into());
+        }
+        if self.general.max_utterance_sec < 5 || self.general.max_utterance_sec > 600 {
+            return Err("general.max_utterance_sec must be between 5 and 600".into());
+        }
+        if !(0.0..=1.0).contains(&self.asr.vad_threshold) || !self.asr.vad_threshold.is_finite() {
+            return Err("asr.vad_threshold must be between 0.0 and 1.0".into());
+        }
+        if !(0.0..=2.0).contains(&self.cleanup_llm.temperature)
+            || !self.cleanup_llm.temperature.is_finite()
+        {
+            return Err("cleanup_llm.temperature must be between 0.0 and 2.0".into());
+        }
+        if self.cleanup_llm.n_ctx == 0 {
+            return Err("cleanup_llm.n_ctx must be greater than 0".into());
+        }
+        if !matches!(
+            self.injection.strategy.as_str(),
+            "clipboard_paste" | "direct_type"
+        ) {
+            return Err("injection.strategy must be clipboard_paste or direct_type".into());
+        }
+        let policy = self.to_policy_config();
+        crate::policy::CompiledPolicyRules::compile(&policy)
+            .map_err(|e| format!("invalid regex in config: {e:?}"))?;
+        Ok(())
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        fn arr(items: &[String]) -> String {
+            let joined: Vec<String> = items.iter().map(|s| esc(s)).collect();
+            format!("[{}]", joined.join(", "))
+        }
+        fn profile_block(name: &str, p: &ProfileToml) -> String {
+            format!(
+                "[profiles.{name}]\nmatch_app_ids = {}\ntitle_scope_app_ids = {}\nmatch_title_regex = {}\ncapitalize_sentences = {}\nterminal_punctuation = {}\nallow_newlines = {}\nallow_snippet_newlines = {}\nascii_punctuation = {}\ntrailing_space = {}\n",
+                arr(&p.match_app_ids),
+                arr(&p.title_scope_app_ids),
+                arr(&p.match_title_regex),
+                p.capitalize_sentences,
+                p.terminal_punctuation,
+                p.allow_newlines,
+                p.allow_snippet_newlines,
+                p.ascii_punctuation,
+                p.trailing_space,
+            )
+        }
+        let mut s = String::new();
+        s.push_str(&format!(
+            "[general]\nptt_key = {}\nptt_device_match = {}\nmax_utterance_sec = {}\nidle_unload_sec = {}\nhistory_enabled = {}\n\n",
+            esc(&self.general.ptt_key),
+            esc(&self.general.ptt_device_match),
+            self.general.max_utterance_sec,
+            self.general.idle_unload_sec,
+            self.general.history_enabled,
+        ));
+        s.push_str(&format!(
+            "[hardware]\ncuda_device = {}\n\n",
+            esc(&self.hardware.cuda_device),
+        ));
+        s.push_str(&format!(
+            "[asr]\nengine = {}\nlanguage = {}\nvad_threshold = {}\ntranscribe_timeout_base_ms = {}\ntranscribe_timeout_per_audio_sec_ms = {}\nwarmup_timeout_ms = {}\n\n",
+            esc(&self.asr.engine),
+            esc(&self.asr.language),
+            self.asr.vad_threshold,
+            self.asr.transcribe_timeout_base_ms,
+            self.asr.transcribe_timeout_per_audio_sec_ms,
+            self.asr.warmup_timeout_ms,
+        ));
+        s.push_str(&format!(
+            "[cleanup_llm]\nenabled = {}\nmodel_path = {}\nn_gpu_layers = {}\nn_ctx = {}\ntemperature = {}\n\n",
+            self.cleanup_llm.enabled,
+            esc(&self.cleanup_llm.model_path),
+            self.cleanup_llm.n_gpu_layers,
+            self.cleanup_llm.n_ctx,
+            self.cleanup_llm.temperature,
+        ));
+        s.push_str(&format!(
+            "[injection]\nstrategy = {}\npaste_settle_ms = {}\nrestore_delay_ms = {}\ntype_chunk_delay_ms = {}\nmax_clipboard_snapshot_bytes = {}\nrestorable_mimes = {}\nignorable_mimes = {}\nallow_rich_clipboard_overwrite = {}\nterminal_app_ids = {}\n\n",
+            esc(&self.injection.strategy),
+            self.injection.paste_settle_ms,
+            self.injection.restore_delay_ms,
+            self.injection.type_chunk_delay_ms,
+            self.injection.max_clipboard_snapshot_bytes,
+            arr(&self.injection.restorable_mimes),
+            arr(&self.injection.ignorable_mimes),
+            self.injection.allow_rich_clipboard_overwrite,
+            arr(&self.injection.terminal_app_ids),
+        ));
+        s.push_str(&format!(
+            "[privacy]\nblacklist_app_ids = {}\nblacklist_title_regex = {}\nsecret_clipboard_mimes = {}\nlayer_allow_namespaces = {}\nlayer_ignore_namespaces = {}\nlayer_poll_interval_ms = {}\n\n",
+            arr(&self.privacy.blacklist_app_ids),
+            arr(&self.privacy.blacklist_title_regex),
+            arr(&self.privacy.secret_clipboard_mimes),
+            arr(&self.privacy.layer_allow_namespaces),
+            arr(&self.privacy.layer_ignore_namespaces),
+            self.privacy.layer_poll_interval_ms,
+        ));
+        s.push_str(&format!(
+            "[ui]\nreduced_motion = {}\n\n",
+            self.ui.reduced_motion,
+        ));
+        s.push_str(&profile_block("code", &self.profiles.code));
+        s.push('\n');
+        s.push_str(&profile_block("prompt", &self.profiles.prompt));
+        s.push('\n');
+        s.push_str(&profile_block("document", &self.profiles.document));
+        s.push('\n');
+        s.push_str(&profile_block("default", &self.profiles.default));
+        s
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        self.validate()?;
+        let encoded = self.to_toml_string();
+        let reparsed = Self::from_toml_str(&encoded)?;
+        if reparsed != *self {
+            return Err("config serialization round-trip mismatch".into());
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "config path has no parent directory".to_owned())?;
+        if !parent.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("create config dir: {e}"))?;
+        }
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            std::process::id()
+        );
+        let tmp_path = parent.join(tmp_name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp config: {e}"))?;
+        file.write_all(encoded.as_bytes())
+            .map_err(|e| format!("write temp config: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync temp config: {e}"))?;
+        drop(file);
+        fs::rename(&tmp_path, path).map_err(|e| format!("rename config: {e}"))?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
     pub fn to_policy_config(&self) -> PolicyConfig {
         let strategy = if self.injection.strategy.eq_ignore_ascii_case("direct_type") {
             InjectionStrategy::DirectType
@@ -360,4 +538,33 @@ pub fn parse_ptt_key(name: &str) -> Option<u16> {
         _ => return None,
     };
     Some(key.code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn save_atomic_enforces_0600_roundtrips_and_rejects_bad_regex() {
+        let dir = std::env::temp_dir().join(format!("vold-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let mut cfg = VoldConfig::default();
+        cfg.privacy.layer_allow_namespaces = vec!["dms:launcher".into(), "dms:spotlight".into()];
+        cfg.save_atomic(&path).unwrap();
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = VoldConfig::load_or_default(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let mut bad = cfg;
+        bad.privacy.blacklist_title_regex = vec!["[unclosed".into()];
+        assert!(bad.validate().is_err());
+        assert!(bad.save_atomic(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -18,6 +18,23 @@ pub enum Control {
 pub enum Notice {
     Started(u64),
     Warning,
+    Level(u16),
+}
+
+/// Compute normalized scalar RMS (`0..=10000` => `0.0000..=1.0000`) with gentle speech gain.
+/// Never logs or retains sample values (`R4`).
+pub fn normalized_rms_u16(frames: &[[u8; 2]]) -> u16 {
+    if frames.is_empty() {
+        return 0;
+    }
+    let mut sum_sq = 0.0f64;
+    for pair in frames {
+        let s = i16::from_le_bytes(*pair) as f64 / (i16::MAX as f64);
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / (frames.len() as f64)).sqrt();
+    let scaled = (rms * 3.5).clamp(0.0, 1.0);
+    (scaled * 10_000.0).round() as u16
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureFailure {
@@ -158,6 +175,7 @@ fn record_since(
         warned: false,
     }));
     let readiness = notices.clone();
+    let mut last_level_sent: Option<Instant> = None;
     let _listener = stream
         .add_local_listener_with_user_data(state.clone())
         .state_changed(|_, shared, _, new| {
@@ -221,10 +239,20 @@ fn record_since(
             }
             let (frames, _) = bytes[offset..end].as_chunks::<2>();
             let was_streaming = s.streaming;
-            s.on_frames(Instant::now(), frames);
+            let now = Instant::now();
+            s.on_frames(now, frames);
             if !was_streaming && s.streaming {
                 if let Ok(stamp) = process::monotonic_nanos() {
                     let _ = readiness.send(Notice::Started(stamp));
+                }
+            }
+            if s.streaming && !frames.is_empty() {
+                let due = last_level_sent.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_millis(33)
+                });
+                if due {
+                    last_level_sent = Some(now);
+                    let _ = readiness.send(Notice::Level(normalized_rms_u16(frames)));
                 }
             }
         })
@@ -334,5 +362,16 @@ mod tests {
         let mut retry = state(start + Duration::from_secs(1));
         retry.on_frames(start + Duration::from_millis(1499), &[[3, 0]]);
         assert_eq!(retry.samples, [3]);
+    }
+
+    #[test]
+    fn normalized_rms_bounds_and_scales_speech_levels() {
+        assert_eq!(normalized_rms_u16(&[]), 0);
+        assert_eq!(normalized_rms_u16(&[[0, 0]; 16]), 0);
+        let full = i16::MAX.to_le_bytes();
+        assert_eq!(normalized_rms_u16(&[full; 16]), 10_000);
+        let quiet = 1000i16.to_le_bytes();
+        let mid = normalized_rms_u16(&[quiet; 16]);
+        assert!(mid > 500 && mid < 2000, "unexpected mid level: {mid}");
     }
 }

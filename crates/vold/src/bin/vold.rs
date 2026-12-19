@@ -333,6 +333,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
 
     let mut daemon = DesktopDaemon::new(config, session, clipboard, typer, events, store)
         .map_err(|e| e.to_string())?;
+    daemon.set_config_path(config_path);
 
     SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: `handle_shutdown_signal` only stores to an `AtomicBool`.
@@ -392,6 +393,8 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut worker_rx: Option<std::sync::mpsc::Receiver<WorkerResult>> = None;
     #[cfg(feature = "native-capture")]
     let mut last_tick = Instant::now();
+    #[cfg(feature = "native-capture")]
+    let mut last_level_emit: Option<Instant> = None;
     let mut paste_deadline: Option<Instant> = None;
 
     while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
@@ -485,6 +488,8 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     let _ = token.cancel();
                 }
                 if let (Some(uid), Some(p)) = (active_capture_uid.take(), pipeline_slot.as_mut()) {
+                    daemon.emit_audio_level(uid, 0.0);
+                    last_level_emit = None;
                     if let Some(token) = cancel_token.take() {
                         let _ = p.cancel_capture(uid, &token);
                     }
@@ -534,10 +539,28 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 }
             }
 
+            // Stream live throttled RMS audio levels (~30 Hz) to events.sock while listening (`R4`: scalar only).
+            if is_listening {
+                if let (Some(uid), Some(p)) = (active_capture_uid, pipeline_slot.as_mut()) {
+                    let now = Instant::now();
+                    let due = last_level_emit.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_millis(33)
+                    });
+                    if due {
+                        if let Some(rms) = p.poll_audio_level() {
+                            last_level_emit = Some(now);
+                            daemon.emit_audio_level(uid, rms);
+                        }
+                    }
+                }
+            }
+
             // Hand off finished capture to background inference worker thread.
             if cur_state == State::Transcribing {
                 if let (Some(uid), Some(token)) = (active_capture_uid, cancel_token.clone()) {
                     if cur_uid == Some(uid) {
+                        daemon.emit_audio_level(uid, 0.0);
+                        last_level_emit = None;
                         if let Some(mut p) = pipeline_slot.take() {
                             let profile = daemon
                                 .policy

@@ -1,20 +1,20 @@
 # V.O.L.D Void Linux Package & Host Setup
 
-## XBPS Package Installation (`v1.0.0`)
+## XBPS Package Installation (`v1.1.0`)
 
-Install from a local XBPS repository directory containing `vold-1.0.0_1.x86_64.xbps` and `x86_64-repodata`:
+Install from a local XBPS repository directory containing `vold-1.1.0_1.x86_64.xbps` and `x86_64-repodata`:
 
 ```sh
 sudo xbps-install -R /path/to/repo -y vold
 ```
 
 Installed layout:
-- Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper}`
+- Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper,vold-dashboard}`
 - Udev rule: `/usr/lib/udev/rules.d/99-vold-input.rules`
 - Config & model manifests: `/usr/share/vold/config/reference.toml`, `/usr/share/vold/models/{reference-models,qwen-cuda-overlay}.toml`
 - User `runit` service templates: `/usr/share/vold/sv/vold/{run,log/run}`
 - Reference `keyd` / Niri configs: `/usr/share/vold/keyd/default.conf`, `/usr/share/vold/niri/vold.kdl`
-- DMS / Quickshell overlay: `/usr/share/vold/ui/VoldStatusBar` (symlink into `~/.config/DankMaterialShell/plugins/vold-status-bar`)
+- DMS / Quickshell composite plugin & standalone UI: `/usr/share/vold/ui/VoldStatusBar` (symlink into `~/.config/DankMaterialShell/plugins/voldStatusBar`)
 - Docs: `/usr/share/doc/vold/README.md`
 
 To build the `.xbps` package locally from source:

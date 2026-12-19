@@ -36,6 +36,7 @@ impl ControlHandler for EchoHandler {
             ok: true,
             state,
             utterance_id: Some(7),
+            data: None,
         })
         .unwrap()
     }

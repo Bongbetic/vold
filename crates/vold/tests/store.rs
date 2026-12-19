@@ -93,3 +93,16 @@ fn history_disabled_by_default_and_skips_sensitive_utterances() {
     assert_eq!(store.history_purge().unwrap(), 1);
     assert!(store.history_list(10).unwrap().is_empty());
 }
+
+#[test]
+fn v11_dict_add_with_case_persists_flag() {
+    let (_dir, db_path) = temp_db_path("dict-ci");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    let ci = store.dict_add_with_case("vold", "V.O.L.D", true).unwrap();
+    assert!(ci.case_insensitive);
+    let exact = store.dict_add_with_case("vold", "V.O.L.D", false).unwrap();
+    assert!(!exact.case_insensitive);
+    let list = store.dict_list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].case_insensitive);
+}

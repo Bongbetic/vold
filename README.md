@@ -16,9 +16,9 @@ Offline-first, CUDA-accelerated English voice dictation, cleanup, and command da
 
 ---
 
-## 1. Install the Void Linux Package (`v1.0.0`)
+## 1. Install the Void Linux Package (`v1.1.0`)
 
-Download `vold-1.0.0_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.0.0` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.0.0), verify checksums, and install via `xbps-install`:
+Download `vold-1.1.0_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.0` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.0), verify checksums, and install via `xbps-install`:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -26,12 +26,12 @@ sudo xbps-install -R "$PWD" -y vold
 ```
 
 Installed layout:
-- Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper}`
+- Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper,vold-dashboard}`
 - Udev rule: `/usr/lib/udev/rules.d/99-vold-input.rules`
 - Reference config & model manifests: `/usr/share/vold/config/reference.toml`, `/usr/share/vold/models/{reference-models,qwen-cuda-overlay}.toml`
 - User `runit` templates: `/usr/share/vold/sv/vold/{run,log/run}`
 - Reference `keyd` / Niri configs: `/usr/share/vold/keyd/default.conf`, `/usr/share/vold/niri/vold.kdl`
-- DMS / Quickshell overlay: `/usr/share/vold/ui/VoldStatusBar`
+- DMS / Quickshell composite plugin & standalone UI: `/usr/share/vold/ui/VoldStatusBar`
 
 To build the `.xbps` package locally from source:
 
@@ -140,30 +140,38 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
    - `Mod+Alt+C` — voice command (`--from-clipboard`)
    - `Mod+Escape` — cancel active utterance
 
-6. **Enable the Status Overlay (Optional — DMS / Quickshell):**
+6. **Enable the Status Overlay, Bar Widget, Launcher & Dashboard (`v1.1.0`):**
    ```sh
-   # DankMaterialShell plugin
-   ln -sfn /usr/share/vold/ui/VoldStatusBar ~/.config/DankMaterialShell/plugins/vold-status-bar
+   # DankMaterialShell v2.2+ composite plugin (overlay, bar pill, Dash tab/card, launcher trigger `v`, settings)
+   ln -sfn /usr/share/vold/ui/VoldStatusBar ~/.config/DankMaterialShell/plugins/voldStatusBar
 
-   # Or standalone Quickshell
-   qs -p /usr/share/vold/ui/VoldStatusBar
+   # Standalone Quickshell entrypoints (no DMS required)
+   vold-dashboard                                        # Full 7-tab dashboard window
+   qs -p /usr/share/vold/ui/VoldStatusBar/shell.qml      # Overlay only (live 30 Hz RMS waveform)
+   qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml # Overlay + clickable status pill + dashboard
    ```
+
+   To allow dictating directly into the DMS launcher (`dms:launcher`, `dms:spotlight`), add both namespaces to `layer_allow_namespaces` in `~/.config/vold/config.toml` (or toggle **Allow dictation into DMS Launcher** in the Dashboard's **Privacy & Launcher** tab). V.O.L.D remains fail-closed if any password-prompt or lock layer is mapped.
 
 ---
 
 ## 4. Verify & Use
 
 ```sh
-voldctl doctor        # verifies Wayland data-control, Niri, PipeWire, CUDA, evdev PTT, wtype, models, daemon
-voldctl models verify # re-checks SHA-256 of all 39 pinned artifacts
-voldctl status        # prints current daemon state
+voldctl doctor          # verifies Wayland data-control, Niri, PipeWire, CUDA, evdev PTT, wtype, models, daemon
+voldctl doctor --json   # structured JSON health matrix
+voldctl telemetry       # daemon state, model pair, dict/snippet counts & on-demand GPU VRAM
+voldctl outcomes list   # redacted recent utterance outcomes (zero transcripts)
+voldctl config get      # print active config JSON (save with `voldctl config set --stdin`)
+voldctl models verify   # re-checks SHA-256 of all 39 pinned artifacts
+voldctl status          # prints current daemon state
 ```
 
 Common CLI commands:
 - `voldctl toggle` / `voldctl stop` / `voldctl cancel`
 - `voldctl command --draft` / `voldctl command --from-clipboard`
-- `voldctl dict add <spoken> <canonical>` / `voldctl dict remove <spoken>`
-- `voldctl snippet add <trigger> <body>` / `voldctl snippet remove <trigger>` / `voldctl snippet enable|disable <trigger>`
+- `voldctl dict add [--exact] <spoken> <canonical>` / `remove <spoken>` / `list`
+- `voldctl snippet add <trigger> <body>` / `remove <trigger>` / `enable|disable <trigger>` / `list`
 - `voldctl history purge`
 
 ---

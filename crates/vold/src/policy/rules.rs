@@ -9,7 +9,7 @@ use vold_contract::LayerInteractivity;
 pub const OVERLAY_NAMESPACE: &str = "vold-overlay";
 
 const PASSWORD_PROMPT_PATTERN: &str =
-    "(?i)(polkit|pinentry|askpass|password|keyring|ssh-askpass|sudo|auth-agent)";
+    "(?i)(polkit|pinentry|askpass|password|keyring|ssh-askpass|sudo|auth-agent|lock)";
 
 #[derive(Clone)]
 pub struct CompiledPolicyRules {
@@ -172,37 +172,78 @@ pub fn has_ambiguous_layer_for_window(config: &PolicyConfig, snapshot: &SessionS
     false
 }
 
-/// Resolve the conditional allowlisted pop-up path (`REQ-PRV-04`, Q-004b).
+/// Resolve the conditional allowlisted pop-up path (`REQ-PRV-04`, Q-004b, v1.1 launcher dictation).
+///
+/// Fails closed whenever ANY mapped layer matches `PASSWORD_PROMPT_PATTERN` (including `lock`).
+/// - Path A (explicit compositor focus): `popup_focus_identifiable && focused_window.is_none()`
+///   and `focused_layer` is allowlisted with no other non-ignored interactive layer mapped.
+/// - Path B (Niri 26.04 sole-mapped-allowlisted-layer fallback): when exactly ONE non-ignored
+///   `Exclusive`/`OnDemand` layer is mapped and its namespace is in `layer_allow_namespaces`
+///   (e.g. `dms:launcher` / `dms:spotlight`), permit targeting it even if a background window
+///   remains focused and `popup_focus_identifiable` is `false`.
 pub fn resolve_allowlisted_popup(
     config: &PolicyConfig,
     snapshot: &SessionSnapshot,
 ) -> Option<LayerSurfaceInfo> {
-    if snapshot.focused_window.is_some() || !snapshot.popup_focus_identifiable {
+    if config.layer_allow_namespaces.is_empty() {
         return None;
     }
-    let layer = snapshot.focused_layer.as_ref()?;
-    if is_password_prompt_namespace(&layer.namespace) {
+    if snapshot
+        .mapped_layers
+        .iter()
+        .any(|l| is_password_prompt_namespace(&l.namespace))
+    {
         return None;
     }
+    if let Some(fl) = &snapshot.focused_layer {
+        if is_password_prompt_namespace(&fl.namespace) {
+            return None;
+        }
+    }
+
+    // Path A: explicit compositor layer focus without a focused window.
+    if snapshot.focused_window.is_none() && snapshot.popup_focus_identifiable {
+        if let Some(layer) = snapshot.focused_layer.as_ref() {
+            if config
+                .layer_allow_namespaces
+                .iter()
+                .any(|ns| ns == &layer.namespace)
+            {
+                let other_interactive = snapshot.mapped_layers.iter().any(|other| {
+                    !is_ignored_layer(config, &other.namespace)
+                        && !(other.namespace == layer.namespace && other.output == layer.output)
+                        && !matches!(other.interactivity, LayerInteractivity::None)
+                });
+                if !other_interactive {
+                    return Some(layer.clone());
+                }
+            }
+        }
+    }
+
+    // Path B: sole non-ignored interactive layer mapped and explicitly allowlisted.
+    let mut sole: Option<&LayerSurfaceInfo> = None;
+    for layer in &snapshot.mapped_layers {
+        if is_ignored_layer(config, &layer.namespace) {
+            continue;
+        }
+        if matches!(
+            layer.interactivity,
+            LayerInteractivity::Exclusive | LayerInteractivity::OnDemand
+        ) {
+            if sole.is_some() {
+                return None;
+            }
+            sole = Some(layer);
+        }
+    }
+    let layer = sole?;
     if !config
         .layer_allow_namespaces
         .iter()
         .any(|ns| ns == &layer.namespace)
     {
         return None;
-    }
-    for other in &snapshot.mapped_layers {
-        if is_ignored_layer(config, &other.namespace) {
-            continue;
-        }
-        if other.namespace == layer.namespace && other.output == layer.output {
-            continue;
-        }
-        match other.interactivity {
-            LayerInteractivity::Exclusive => return None,
-            LayerInteractivity::OnDemand => return None,
-            LayerInteractivity::None => {}
-        }
     }
     Some(layer.clone())
 }

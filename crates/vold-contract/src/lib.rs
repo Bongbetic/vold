@@ -33,6 +33,8 @@ pub enum ControlRequestWire {
         spoken: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         canonical: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_insensitive: Option<bool>,
     },
     #[serde(rename = "snippet")]
     Snippet {
@@ -48,6 +50,17 @@ pub enum ControlRequestWire {
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    #[serde(rename = "config_get")]
+    ConfigGet {},
+    #[serde(rename = "config_set")]
+    ConfigSet { config: serde_json::Value },
+    #[serde(rename = "outcomes_list")]
+    OutcomesList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    #[serde(rename = "telemetry")]
+    Telemetry {},
 }
 macro_rules! wire_enum { ($name:ident { $($variant:ident),+ $(,)? }) => { #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum $name { $($variant),+ } }; }
 wire_enum!(CommandMode {
@@ -267,6 +280,7 @@ pub enum ControlResponseWire {
         ok: bool,
         state: State,
         utterance_id: Option<u64>,
+        data: Option<serde_json::Value>,
     },
     Error {
         ok: bool,
@@ -323,6 +337,7 @@ impl ControlRequestWire {
                 action: DictAction::Add,
                 spoken,
                 canonical,
+                ..
             } if spoken.is_none() || canonical.is_none() => {
                 Err("dict add requires spoken and canonical")
             }
@@ -625,6 +640,8 @@ enum ResponseCodec {
         state: State,
         #[serde(deserialize_with = "required_option")]
         utterance_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
     },
     Error {
         ok: bool,
@@ -640,10 +657,12 @@ impl From<ControlResponseWire> for ResponseCodec {
                 ok,
                 state,
                 utterance_id,
+                data,
             } => Self::Success {
                 ok,
                 state,
                 utterance_id,
+                data,
             },
             ControlResponseWire::Error {
                 ok,
@@ -666,10 +685,12 @@ impl From<ResponseCodec> for ControlResponseWire {
                 ok,
                 state,
                 utterance_id,
+                data,
             } => Self::Success {
                 ok,
                 state,
                 utterance_id,
+                data,
             },
             ResponseCodec::Error {
                 ok,

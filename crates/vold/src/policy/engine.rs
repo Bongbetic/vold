@@ -400,30 +400,13 @@ impl PolicyEngine {
                 }
             }
             TargetDestination::AllowlistedPopup { namespace, .. } => {
-                let still_focused = snapshot.focused_window.is_none()
-                    && snapshot
-                        .focused_layer
-                        .as_ref()
-                        .is_some_and(|l| l.namespace == *namespace);
-                if !still_focused || compiled_is_password_prompt(&self.compiled, namespace) {
+                let still_valid = resolve_allowlisted_popup(&self.config, snapshot)
+                    .is_some_and(|l| l.namespace == *namespace)
+                    && !compiled_is_password_prompt(&self.compiled, namespace);
+                if !still_valid {
                     active.latches.target_lost = true;
                     active.latches.sensitive = true;
                     active.latches.focus_invalidated = true;
-                } else {
-                    for other in &snapshot.mapped_layers {
-                        if other.namespace == *namespace {
-                            continue;
-                        }
-                        if super::rules::is_ignored_layer(&self.config, &other.namespace) {
-                            continue;
-                        }
-                        if !matches!(other.interactivity, vold_contract::LayerInteractivity::None) {
-                            active.latches.target_lost = true;
-                            active.latches.sensitive = true;
-                            active.latches.focus_invalidated = true;
-                            break;
-                        }
-                    }
                 }
             }
             TargetDestination::ClipboardOnly => {}
@@ -702,6 +685,40 @@ impl UtterancePolicy for PolicyEngine {
         // Non-blocking pending_restore cancellation for PTT / toggle / command --draft.
         self.pending_restore = false;
 
+        // Check conditional allowlisted pop-up FIRST (e.g. DMS launcher mapped over a window; `REQ-PRV-04`, v1.1).
+        if let Some(layer) = resolve_allowlisted_popup(&self.config, snapshot) {
+            if mode == Mode::CommandDraft {
+                return AuthorizedEffect::RejectTrigger {
+                    outcome: Outcome::PrivacyBlocked,
+                    exit_code: ExitCode::PrivacyBlocked as u8,
+                };
+            }
+            let destination = TargetDestination::AllowlistedPopup {
+                namespace: layer.namespace,
+                output: layer.output,
+            };
+            let id = self.alloc_utterance_id();
+            self.active = Some(ActiveUtterance {
+                id,
+                mode,
+                profile: Profile::Default,
+                destination: destination.clone(),
+                latches: UtteranceLatches {
+                    sensitive: true,
+                    ..UtteranceLatches::default()
+                },
+                chunks_typed: 0,
+            });
+            self.state = Self::listening_state(mode);
+            return AuthorizedEffect::StartCapture {
+                utterance_id: id,
+                mode,
+                profile: Profile::Default,
+                destination,
+                sensitive: true,
+            };
+        }
+
         if let Some(win) = &snapshot.focused_window {
             if has_ambiguous_layer_for_window(&self.config, snapshot) {
                 return if mode == Mode::CommandDraft {
@@ -758,40 +775,6 @@ impl UtterancePolicy for PolicyEngine {
                 profile,
                 destination,
                 sensitive,
-            };
-        }
-
-        // No focused window: check conditional allowlisted pop-up (`REQ-PRV-04`, Q-004b).
-        if let Some(layer) = resolve_allowlisted_popup(&self.config, snapshot) {
-            if mode == Mode::CommandDraft {
-                return AuthorizedEffect::RejectTrigger {
-                    outcome: Outcome::PrivacyBlocked,
-                    exit_code: ExitCode::PrivacyBlocked as u8,
-                };
-            }
-            let destination = TargetDestination::AllowlistedPopup {
-                namespace: layer.namespace,
-                output: layer.output,
-            };
-            let id = self.alloc_utterance_id();
-            self.active = Some(ActiveUtterance {
-                id,
-                mode,
-                profile: Profile::Default,
-                destination: destination.clone(),
-                latches: UtteranceLatches {
-                    sensitive: true,
-                    ..UtteranceLatches::default()
-                },
-                chunks_typed: 0,
-            });
-            self.state = Self::listening_state(mode);
-            return AuthorizedEffect::StartCapture {
-                utterance_id: id,
-                mode,
-                profile: Profile::Default,
-                destination,
-                sensitive: true,
             };
         }
 

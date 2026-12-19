@@ -101,7 +101,7 @@ fn send_daemon_request(ctl_socket: PathBuf, wire: ControlRequestWire) -> i32 {
     }
 }
 
-fn run_doctor(home: &Path, ctl_socket: PathBuf) -> i32 {
+fn run_doctor(home: &Path, ctl_socket: PathBuf, json_output: bool) -> i32 {
     let cfg = VoldConfig::load_or_default(&default_config_path(home)).unwrap_or_default();
     let doctor = LocalDoctor::new(DoctorConfig {
         home: home.to_path_buf(),
@@ -109,6 +109,34 @@ fn run_doctor(home: &Path, ctl_socket: PathBuf) -> i32 {
         ptt_config: cfg.to_ptt_config(),
     });
     let report = doctor.probe_local();
+    if json_output {
+        let proto = report.data_control.map(|p| match p {
+            vold_contract::DataControlProtocol::ExtDataControlV1 => "ext_data_control_v1",
+            vold_contract::DataControlProtocol::ZwlrDataControlV1 => "zwlr_data_control_v1",
+        });
+        let checks: Vec<serde_json::Value> = report
+            .checks
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "ok": c.ok,
+                    "code": c.code,
+                    "detail": c.detail,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "checks": checks,
+            "data_control": proto,
+            "daemon_online": report.daemon_online,
+            "exit_code": report.exit_code as i32,
+        });
+        if let Ok(text) = serde_json::to_string(&payload) {
+            println!("{text}");
+        }
+        return report.exit_code as i32;
+    }
     for check in &report.checks {
         let status = if check.ok { "ok" } else { "fail" };
         match &check.code {
@@ -220,7 +248,11 @@ fn main() {
 
     if str_args.as_slice() == ["doctor"] {
         let h = home.unwrap_or_else(|| PathBuf::from("/"));
-        std::process::exit(run_doctor(&h, ctl_socket));
+        std::process::exit(run_doctor(&h, ctl_socket, false));
+    }
+    if str_args.as_slice() == ["doctor", "--json"] {
+        let h = home.unwrap_or_else(|| PathBuf::from("/"));
+        std::process::exit(run_doctor(&h, ctl_socket, true));
     }
 
     let wire = match str_args.as_slice() {
@@ -246,16 +278,25 @@ fn main() {
             action: DictAction::Add,
             spoken: Some((*spoken).to_string()),
             canonical: Some((*canonical).to_string()),
+            case_insensitive: Some(true),
+        },
+        ["dict", "add", "--exact", spoken, canonical] => ControlRequestWire::Dict {
+            action: DictAction::Add,
+            spoken: Some((*spoken).to_string()),
+            canonical: Some((*canonical).to_string()),
+            case_insensitive: Some(false),
         },
         ["dict", "remove", spoken] => ControlRequestWire::Dict {
             action: DictAction::Remove,
             spoken: Some((*spoken).to_string()),
             canonical: None,
+            case_insensitive: None,
         },
         ["dict", "list"] => ControlRequestWire::Dict {
             action: DictAction::List,
             spoken: None,
             canonical: None,
+            case_insensitive: None,
         },
         ["snippet", "add", trigger, body] => ControlRequestWire::Snippet {
             action: SnippetAction::Add,
@@ -300,6 +341,32 @@ fn main() {
             action: HistoryAction::Purge,
             limit: None,
         },
+        ["config", "get"] => ControlRequestWire::ConfigGet {},
+        ["config", "set", "--stdin"] => {
+            use std::io::Read;
+            let mut body = String::new();
+            if std::io::stdin().read_to_string(&mut body).is_err() {
+                eprintln!("voldctl: failed to read config JSON from stdin");
+                std::process::exit(2);
+            }
+            let config: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("voldctl: invalid config JSON");
+                    std::process::exit(2);
+                }
+            };
+            ControlRequestWire::ConfigSet { config }
+        }
+        ["outcomes", "list"] => ControlRequestWire::OutcomesList { limit: Some(20) },
+        ["outcomes", "list", "--limit", n] => match n.parse::<u32>() {
+            Ok(limit) => ControlRequestWire::OutcomesList { limit: Some(limit) },
+            Err(_) => {
+                eprintln!("voldctl: invalid limit");
+                std::process::exit(2);
+            }
+        },
+        ["telemetry"] => ControlRequestWire::Telemetry {},
         _ => {
             eprintln!("voldctl: invalid arguments");
             std::process::exit(2);

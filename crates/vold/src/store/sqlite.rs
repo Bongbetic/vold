@@ -100,19 +100,30 @@ impl SqliteStore {
 
 impl VoldStore for SqliteStore {
     fn dict_add(&mut self, spoken: &str, canonical: &str) -> Result<DictionaryRecord, StoreError> {
+        self.dict_add_with_case(spoken, canonical, true)
+    }
+
+    fn dict_add_with_case(
+        &mut self,
+        spoken: &str,
+        canonical: &str,
+        case_insensitive: bool,
+    ) -> Result<DictionaryRecord, StoreError> {
         let spoken_norm = normalize_key(spoken)?;
         if canonical.trim().is_empty() {
             return Err(StoreError::InvalidInput);
         }
         let created_at = unix_now_secs();
+        let ci_val: i64 = if case_insensitive { 1 } else { 0 };
         let tx = self.conn.transaction().map_err(db_err)?;
         tx.execute(
             "INSERT INTO dictionary (spoken_norm, canonical, case_insensitive, created_at)
-             VALUES (?1, ?2, 1, ?3)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(spoken_norm) DO UPDATE SET
                 canonical = excluded.canonical,
+                case_insensitive = excluded.case_insensitive,
                 created_at = excluded.created_at",
-            params![spoken_norm, canonical, created_at],
+            params![spoken_norm, canonical, ci_val, created_at],
         )
         .map_err(db_err)?;
         let record = tx
