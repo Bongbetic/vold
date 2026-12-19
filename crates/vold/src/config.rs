@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VoldConfig {
     pub general: GeneralConfig,
     pub hardware: HardwareConfig,
@@ -244,21 +244,6 @@ impl Default for ProfilesConfig {
                 trailing_space: true,
             },
             default: ProfileToml::default(),
-        }
-    }
-}
-
-impl Default for VoldConfig {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            hardware: HardwareConfig::default(),
-            asr: AsrConfig::default(),
-            cleanup_llm: CleanupLlmConfig::default(),
-            injection: InjectionConfig::default(),
-            privacy: PrivacyConfig::default(),
-            ui: UiConfig::default(),
-            profiles: ProfilesConfig::default(),
         }
     }
 }
