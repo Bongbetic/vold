@@ -1,0 +1,933 @@
+//! Full M2 desktop daemon coordinator tying together `session`, `policy`, `delivery`, `ipc`, and `store`.
+use crate::cleanup::Profile;
+use crate::config::VoldConfig;
+use crate::delivery::{
+    classify_offer, execute_pre_paste_action, has_text_mime, is_secret_offer, ClipboardAdapter,
+    ClipboardClass, ClipboardSnapshot, DeliveryError, DirectTypeController, DirectTyper,
+    PasteShortcut, PendingRestoreManager, SourceOwnership,
+};
+use crate::ipc::{ControlHandler, EventSink};
+use crate::policy::{
+    AuthorizedEffect, CommandClipboardProbe, PolicyEngine, PolicyError, PreStagingContext,
+    TargetDestination, UtterancePolicy,
+};
+use crate::session::{SessionCache, SessionUpdate};
+use crate::store::{HistoryRecord, SqliteStore, VoldStore};
+use std::time::{Duration, Instant};
+use vold_contract::{
+    CommandMode, ControlRequest, ControlRequestWire, ControlResponse, ControlResponseWire,
+    DictAction, Event, EventWire, ExitCode, FallbackReason, HistoryAction, Mode, NoticeCode,
+    Outcome, SnippetAction, State,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessedUtterance {
+    pub raw_asr: String,
+    pub final_text: String,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<FallbackReason>,
+    pub fallback_chunks: u32,
+    pub total_chunks: u32,
+}
+
+#[derive(Clone, Debug)]
+struct StagedDispatch {
+    utterance_id: u64,
+    mode: Mode,
+    profile: Profile,
+    app_id: Option<String>,
+    sensitive: bool,
+    source_id: u64,
+    snapshot: ClipboardSnapshot,
+    text: String,
+    raw_asr: String,
+    shortcut: PasteShortcut,
+    fallback_used: bool,
+    fallback_reason: Option<FallbackReason>,
+    fallback_chunks: u32,
+    total_chunks: u32,
+}
+
+#[derive(Clone, Debug)]
+struct CommandClipSession {
+    original_snapshot: ClipboardSnapshot,
+    initial_text_bytes: Vec<u8>,
+}
+
+fn profile_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Default => "default",
+        Profile::Code => "code",
+        Profile::Prompt => "prompt",
+        Profile::Document => "document",
+    }
+}
+
+fn ok_response(state: State, utterance_id: Option<u64>) -> ControlResponse {
+    ControlResponse::try_from(ControlResponseWire::Success {
+        ok: true,
+        state,
+        utterance_id,
+    })
+    .expect("valid success response")
+}
+
+fn err_response(code: &str, exit_code: ExitCode, message: &str) -> ControlResponse {
+    ControlResponse::try_from(ControlResponseWire::Error {
+        ok: false,
+        code: code.to_string(),
+        exit_code: exit_code as u8,
+        message: message.to_string(),
+    })
+    .expect("valid error response")
+}
+
+fn outcome_code(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::NoTargetWindow => "NO_TARGET_WINDOW",
+        Outcome::PrivacyBlocked => "PRIVACY_BLOCKED",
+        Outcome::CommandEmptyClipboard => "COMMAND_EMPTY_CLIPBOARD",
+        Outcome::CommandNonTextClipboard => "COMMAND_NON_TEXT_CLIPBOARD",
+        Outcome::CommandBlockedSensitiveClipboard => "COMMAND_BLOCKED_SENSITIVE_CLIPBOARD",
+        Outcome::SelectionTooLarge => "SELECTION_TOO_LARGE",
+        Outcome::CommandAbortedClipboardChanged => "COMMAND_ABORTED_CLIPBOARD_CHANGED",
+        Outcome::LlmUnavailable => "LLM_UNAVAILABLE",
+        Outcome::PartialTypingCancelled => "PARTIAL_TYPING_CANCELLED",
+        _ => "ERROR",
+    }
+}
+
+fn exit_from_u8(code: u8) -> ExitCode {
+    match code {
+        4 => ExitCode::Busy,
+        5 => ExitCode::AlreadyCommitted,
+        6 => ExitCode::PartialTypingCancelled,
+        7 => ExitCode::PrivacyBlocked,
+        8 => ExitCode::ModelVerifyFailed,
+        _ => ExitCode::General,
+    }
+}
+
+fn extract_plain_text_bytes(snapshot: &ClipboardSnapshot) -> Option<Vec<u8>> {
+    for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        if let Some(p) = snapshot.payloads.iter().find(|p| p.mime == mime) {
+            return Some(p.bytes.clone());
+        }
+    }
+    None
+}
+
+pub struct DesktopDaemon<C, T, E> {
+    pub config: VoldConfig,
+    pub policy: PolicyEngine,
+    pub session: SessionCache,
+    pub clipboard: C,
+    pub typer: T,
+    pub events: E,
+    pub store: SqliteStore,
+    pub pending_restore: PendingRestoreManager,
+    staged: Option<StagedDispatch>,
+    cmd_clip: Option<CommandClipSession>,
+    attached_session: Option<(String, String)>,
+    breaker_resets: u64,
+    cold_warmup_active: bool,
+    rejected_seq: u64,
+}
+
+impl<C, T, E> DesktopDaemon<C, T, E>
+where
+    C: ClipboardAdapter,
+    T: DirectTyper,
+    E: EventSink,
+{
+    pub fn new(
+        config: VoldConfig,
+        session: SessionCache,
+        clipboard: C,
+        typer: T,
+        events: E,
+        store: SqliteStore,
+    ) -> Result<Self, PolicyError> {
+        let policy = PolicyEngine::new(config.to_policy_config())?;
+        Ok(Self {
+            config,
+            policy,
+            session,
+            clipboard,
+            typer,
+            events,
+            store,
+            pending_restore: PendingRestoreManager::new(),
+            staged: None,
+            cmd_clip: None,
+            attached_session: None,
+            breaker_resets: 0,
+            cold_warmup_active: false,
+            rejected_seq: 1_000_000,
+        })
+    }
+
+    pub fn breaker_resets(&self) -> u64 {
+        self.breaker_resets
+    }
+
+    pub fn attached_session(&self) -> Option<&(String, String)> {
+        self.attached_session.as_ref()
+    }
+
+    pub fn state(&self) -> State {
+        self.policy.state()
+    }
+
+    pub fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    pub fn tick_pending_restore(&mut self, now: Instant) -> Result<bool, DeliveryError> {
+        let restored = self.pending_restore.poll_due(now, &mut self.clipboard)?;
+        if !self.pending_restore.is_pending() {
+            self.policy.set_pending_restore(false);
+        }
+        Ok(restored)
+    }
+
+    pub fn on_session_update(&mut self, update: SessionUpdate) {
+        self.session.apply_update(update);
+        let snap = self.session.snapshot();
+        self.policy.on_session_update(&snap);
+    }
+
+    pub fn notify_cold_warmup(&mut self, utterance_id: u64) {
+        self.cold_warmup_active = true;
+        let _ = self.events.publish(
+            &Event::redacted(EventWire::TransientNotice {
+                code: NoticeCode::ColdWarmup,
+                utterance_id: Some(utterance_id),
+                duration_ms: None,
+                output: self.session.active_output(),
+            })
+            .expect("valid cold_warmup notice"),
+        );
+    }
+
+    pub fn clear_cold_warmup(&mut self, utterance_id: u64) {
+        if self.cold_warmup_active {
+            self.cold_warmup_active = false;
+            let _ = self.events.publish(
+                &Event::redacted(EventWire::TransientCleared {
+                    code: NoticeCode::ColdWarmup,
+                    utterance_id,
+                })
+                .expect("valid transient_cleared"),
+            );
+        }
+    }
+
+    fn emit_state_changed(
+        &mut self,
+        mode: Option<Mode>,
+        uid: Option<u64>,
+        profile: Option<Profile>,
+        app_id: Option<String>,
+        sensitive: bool,
+    ) {
+        let state = self.policy.state();
+        let (mode, uid, profile, app_id) = if state == State::Idle {
+            (None, None, None, None)
+        } else {
+            (
+                mode,
+                uid,
+                profile.map(|p| profile_name(p).to_string()),
+                app_id,
+            )
+        };
+        let ev = Event::redacted(EventWire::StateChanged {
+            state,
+            mode,
+            utterance_id: uid,
+            profile,
+            app_id,
+            sensitive,
+            output: self.session.active_output(),
+        })
+        .expect("valid state_changed event");
+        let _ = self.events.publish(&ev);
+    }
+
+    fn emit_completed(
+        &mut self,
+        utterance_id: Option<u64>,
+        outcome: Outcome,
+        fallback_used: bool,
+        fallback_reason: Option<FallbackReason>,
+        fallback_chunks: u32,
+        total_chunks: u32,
+    ) {
+        let (destination, duration_ms) = outcome.presentation();
+        let ev = Event::redacted(EventWire::UtteranceCompleted {
+            utterance_id,
+            outcome,
+            destination,
+            fallback_used,
+            fallback_reason,
+            fallback_chunks,
+            total_chunks: total_chunks.max(1),
+            output: self.session.active_output(),
+            duration_ms,
+        })
+        .expect("valid utterance_completed event");
+        let _ = self.events.publish(&ev);
+    }
+
+    fn emit_busy_notice(&mut self) {
+        let ev = Event::redacted(EventWire::TransientNotice {
+            code: NoticeCode::Busy,
+            utterance_id: self.policy.active_utterance_id(),
+            duration_ms: Some(1500),
+            output: self.session.active_output(),
+        })
+        .expect("valid busy notice");
+        let _ = self.events.publish(&ev);
+    }
+
+    fn trigger_mode(&mut self, mode: Mode) -> ControlResponse {
+        let snapshot = self.session.snapshot();
+        let effect = if mode == Mode::CommandClip {
+            // SRS §4.1 / AT-26b: flush pending_restore synchronously before probing clipboard.
+            let _ = self.pending_restore.flush_now(&mut self.clipboard);
+            self.policy.set_pending_restore(false);
+            let probe = self.probe_command_clipboard();
+            self.policy
+                .evaluate_trigger_for_command_clip(&snapshot, probe)
+        } else {
+            // Non-blocking cancel of pending_restore for PTT / toggle / command --draft.
+            let _ = self.pending_restore.cancel_nonblocking();
+            self.policy.evaluate_trigger(mode, &snapshot)
+        };
+
+        match effect {
+            AuthorizedEffect::StartCapture {
+                utterance_id,
+                mode,
+                profile,
+                destination,
+                sensitive,
+            } => {
+                let app_id = match destination {
+                    TargetDestination::Window { app_id, .. } => Some(app_id),
+                    _ => None,
+                };
+                self.emit_state_changed(
+                    Some(mode),
+                    Some(utterance_id),
+                    Some(profile),
+                    app_id,
+                    sensitive,
+                );
+                ok_response(self.policy.state(), Some(utterance_id))
+            }
+            AuthorizedEffect::RejectTrigger { outcome, exit_code } => {
+                if exit_code == ExitCode::Busy as u8 {
+                    self.emit_busy_notice();
+                    err_response("BUSY", ExitCode::Busy, "utterance active")
+                } else {
+                    let event_id = if outcome == Outcome::NoTargetWindow {
+                        None
+                    } else {
+                        self.policy.active_utterance_id().or_else(|| {
+                            self.rejected_seq = self.rejected_seq.saturating_add(1);
+                            Some(self.rejected_seq)
+                        })
+                    };
+                    self.emit_completed(event_id, outcome, false, None, 0, 1);
+                    err_response(
+                        outcome_code(outcome),
+                        exit_from_u8(exit_code),
+                        outcome_code(outcome),
+                    )
+                }
+            }
+            _ => err_response(
+                "INTERNAL_ERROR",
+                ExitCode::General,
+                "unexpected trigger effect",
+            ),
+        }
+    }
+
+    fn probe_command_clipboard(&mut self) -> CommandClipboardProbe {
+        let Ok(offer) = self.clipboard.inspect_offer() else {
+            return CommandClipboardProbe::Empty;
+        };
+        if is_secret_offer(&offer, &self.config.privacy.secret_clipboard_mimes) {
+            return CommandClipboardProbe::Sensitive;
+        }
+        if offer.mimes.is_empty() {
+            return CommandClipboardProbe::Empty;
+        }
+        if !has_text_mime(&offer) {
+            return CommandClipboardProbe::NonText;
+        }
+        let snapshot = match self.clipboard.snapshot_restorable(
+            &self.config.injection.restorable_mimes,
+            self.config.injection.max_clipboard_snapshot_bytes,
+        ) {
+            Ok(snap) => snap,
+            Err(DeliveryError::OfferTooLarge) => return CommandClipboardProbe::TooLarge,
+            Err(_) => return CommandClipboardProbe::Empty,
+        };
+        let Some(bytes) = extract_plain_text_bytes(&snapshot) else {
+            return CommandClipboardProbe::NonText;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return CommandClipboardProbe::NonText;
+        };
+        if text.trim().is_empty() {
+            return CommandClipboardProbe::Empty;
+        }
+        // Cold char cap per REQ-TOK-01 (4000 chars); exact token check happens post-ASR.
+        if text.chars().count() > 4000 {
+            return CommandClipboardProbe::TooLarge;
+        }
+        self.cmd_clip = Some(CommandClipSession {
+            original_snapshot: snapshot,
+            initial_text_bytes: bytes,
+        });
+        CommandClipboardProbe::Ready {
+            text_tokens: 0,
+            max_tokens: 400,
+        }
+    }
+
+    pub fn trigger_ptt_press(&mut self) -> ControlResponse {
+        self.trigger_mode(Mode::Ptt)
+    }
+
+    pub fn trigger_ptt_release(&mut self) -> Option<u64> {
+        let uid = self.policy.handle_ptt_release()?;
+        self.emit_state_changed(
+            self.policy.active_mode(),
+            Some(uid),
+            self.policy.active_profile(),
+            self.active_app_id(),
+            self.policy.latches().is_some_and(|l| l.sensitive),
+        );
+        Some(uid)
+    }
+
+    fn active_app_id(&self) -> Option<String> {
+        match self.policy.active_destination() {
+            Some(TargetDestination::Window { app_id, .. }) => Some(app_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Run pre-staging and delivery (or stage for paste-settle window).
+    /// Returns `true` if staged awaiting `finish_pre_paste`.
+    pub fn stage_or_deliver(&mut self, result: ProcessedUtterance) -> bool {
+        let Some(uid) = self.policy.active_utterance_id() else {
+            return false;
+        };
+        let mode = self.policy.active_mode().unwrap_or(Mode::Ptt);
+        let profile = self.policy.active_profile().unwrap_or(Profile::Default);
+        let app_id = self.active_app_id();
+        let initial_sensitive = self.policy.latches().is_some_and(|l| l.sensitive);
+
+        let offer = self.clipboard.inspect_offer().ok();
+        let (clipboard_class, snapshot) = match offer {
+            Some(ref off) => {
+                let class = classify_offer(
+                    off,
+                    &self.config.injection.restorable_mimes,
+                    &self.config.injection.ignorable_mimes,
+                );
+                if class == ClipboardClass::Restorable {
+                    match self.clipboard.snapshot_restorable(
+                        &self.config.injection.restorable_mimes,
+                        self.config.injection.max_clipboard_snapshot_bytes,
+                    ) {
+                        Ok(snap) => (ClipboardClass::Restorable, snap),
+                        Err(DeliveryError::OfferTooLarge) => {
+                            (ClipboardClass::Protected, ClipboardSnapshot::default())
+                        }
+                        Err(_) => (ClipboardClass::Protected, ClipboardSnapshot::default()),
+                    }
+                } else {
+                    (ClipboardClass::Protected, ClipboardSnapshot::default())
+                }
+            }
+            None => (ClipboardClass::Restorable, ClipboardSnapshot::default()),
+        };
+
+        let command_clipboard_changed = if mode == Mode::CommandClip {
+            if let Some(ref clip_sess) = self.cmd_clip {
+                let cur = self
+                    .clipboard
+                    .snapshot_restorable(
+                        &self.config.injection.restorable_mimes,
+                        self.config.injection.max_clipboard_snapshot_bytes,
+                    )
+                    .ok()
+                    .and_then(|s| extract_plain_text_bytes(&s));
+                cur.as_deref() != Some(clip_sess.initial_text_bytes.as_slice())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let ctx = PreStagingContext {
+            clipboard_class,
+            direct_type_available: self.typer.backend().is_some(),
+            text_has_newlines: result.final_text.contains('\n') || result.final_text.contains('\r'),
+            live_snapshot: Some(self.session.snapshot()),
+            command_clipboard_changed,
+        };
+        let effect = self.policy.evaluate_pre_staging_with_context(&ctx);
+        let sensitive = initial_sensitive || self.policy.latches().is_some_and(|l| l.sensitive);
+
+        match effect {
+            AuthorizedEffect::StageAndPaste {
+                utterance_id,
+                shortcut,
+            } => {
+                if let Ok(source_id) = self.clipboard.stage_secret(&result.final_text) {
+                    self.staged = Some(StagedDispatch {
+                        utterance_id,
+                        mode,
+                        profile,
+                        app_id,
+                        sensitive,
+                        source_id,
+                        snapshot,
+                        text: result.final_text,
+                        raw_asr: result.raw_asr,
+                        shortcut,
+                        fallback_used: result.fallback_used,
+                        fallback_reason: result.fallback_reason,
+                        fallback_chunks: result.fallback_chunks,
+                        total_chunks: result.total_chunks,
+                    });
+                    self.emit_state_changed(
+                        Some(mode),
+                        Some(utterance_id),
+                        Some(profile),
+                        self.active_app_id(),
+                        sensitive,
+                    );
+                    return true;
+                }
+                self.policy.evaluate_pre_paste_live(true);
+                self.emit_completed(
+                    Some(utterance_id),
+                    Outcome::DispatchAbortedClipboardChanged,
+                    result.fallback_used,
+                    result.fallback_reason,
+                    result.fallback_chunks,
+                    result.total_chunks,
+                );
+                false
+            }
+            AuthorizedEffect::DirectType {
+                utterance_id,
+                flatten_newlines,
+            } => {
+                self.emit_state_changed(
+                    Some(mode),
+                    Some(utterance_id),
+                    Some(profile),
+                    app_id.clone(),
+                    sensitive,
+                );
+                let mut policy = std::mem::replace(
+                    &mut self.policy,
+                    PolicyEngine::new(self.config.to_policy_config()).expect("valid policy"),
+                );
+                let report = DirectTypeController::type_text(
+                    &mut self.typer,
+                    &result.final_text,
+                    flatten_newlines,
+                    Duration::from_millis(self.config.injection.type_chunk_delay_ms),
+                    |typed| policy.evaluate_next_chunk(typed),
+                    |_| {},
+                );
+                let outcome = match report {
+                    Ok(r) if r.aborted.is_some() => r.aborted.unwrap().outcome,
+                    Ok(_) => policy.complete_direct_typing(),
+                    Err(_) => {
+                        let _ = policy.handle_cancel();
+                        Outcome::PrivacyNoDirectBackend
+                    }
+                };
+                self.policy = policy;
+                self.record_history_if_allowed(
+                    utterance_id,
+                    mode,
+                    app_id,
+                    profile,
+                    sensitive,
+                    &result,
+                    outcome,
+                );
+                self.emit_completed(
+                    Some(utterance_id),
+                    outcome,
+                    result.fallback_used,
+                    result.fallback_reason,
+                    result.fallback_chunks,
+                    result.total_chunks,
+                );
+                self.emit_state_changed(None, None, None, None, false);
+                false
+            }
+            AuthorizedEffect::CopyRecovery { utterance_id } => {
+                let _ = self.clipboard.publish_recovery(&result.final_text);
+                self.record_history_if_allowed(
+                    utterance_id,
+                    mode,
+                    app_id,
+                    profile,
+                    sensitive,
+                    &result,
+                    Outcome::FocusChangedCopied,
+                );
+                self.emit_completed(
+                    Some(utterance_id),
+                    Outcome::FocusChangedCopied,
+                    result.fallback_used,
+                    result.fallback_reason,
+                    result.fallback_chunks,
+                    result.total_chunks,
+                );
+                self.emit_state_changed(None, None, None, None, false);
+                false
+            }
+            AuthorizedEffect::CommandCopy { utterance_id } => {
+                let _ = self.cmd_clip.take();
+                let _ = self.clipboard.publish_recovery(&result.final_text);
+                self.emit_completed(
+                    Some(utterance_id),
+                    Outcome::CommandCopied,
+                    false,
+                    None,
+                    0,
+                    1,
+                );
+                self.emit_state_changed(Some(mode), Some(utterance_id), Some(profile), None, false);
+                false
+            }
+            AuthorizedEffect::AbortNoSideEffects {
+                utterance_id,
+                outcome,
+            } => {
+                let _ = self.cmd_clip.take();
+                self.emit_completed(
+                    Some(utterance_id),
+                    outcome,
+                    result.fallback_used,
+                    result.fallback_reason,
+                    result.fallback_chunks,
+                    result.total_chunks,
+                );
+                self.emit_state_changed(None, None, None, None, false);
+                false
+            }
+            _ => {
+                let _ = uid;
+                false
+            }
+        }
+    }
+
+    /// Execute the Pre-Paste Gate (`REQ-INJ-05`) for a staged utterance after `paste_settle_ms`.
+    pub fn finish_pre_paste(&mut self, now: Instant) -> Option<Outcome> {
+        let staged = self.staged.take()?;
+        let ownership_lost = self.clipboard.ownership(staged.source_id) != SourceOwnership::Owned;
+        let decision = self.policy.evaluate_pre_paste_live(ownership_lost);
+        let delay = Duration::from_millis(self.config.injection.restore_delay_ms);
+        let _ = execute_pre_paste_action(
+            &mut self.clipboard,
+            decision,
+            staged.source_id,
+            &staged.snapshot,
+            &staged.text,
+            staged.shortcut,
+            &mut self.pending_restore,
+            now,
+            delay,
+        );
+        self.policy
+            .set_pending_restore(self.pending_restore.is_pending());
+        self.record_history_if_allowed(
+            staged.utterance_id,
+            staged.mode,
+            staged.app_id,
+            staged.profile,
+            staged.sensitive,
+            &ProcessedUtterance {
+                raw_asr: staged.raw_asr,
+                final_text: staged.text,
+                fallback_used: staged.fallback_used,
+                fallback_reason: staged.fallback_reason,
+                fallback_chunks: staged.fallback_chunks,
+                total_chunks: staged.total_chunks,
+            },
+            decision.outcome,
+        );
+        self.emit_completed(
+            Some(staged.utterance_id),
+            decision.outcome,
+            staged.fallback_used,
+            staged.fallback_reason,
+            staged.fallback_chunks,
+            staged.total_chunks,
+        );
+        self.emit_state_changed(None, None, None, None, false);
+        Some(decision.outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_history_if_allowed(
+        &mut self,
+        utterance_id: u64,
+        mode: Mode,
+        app_id: Option<String>,
+        profile: Profile,
+        sensitive: bool,
+        result: &ProcessedUtterance,
+        outcome: Outcome,
+    ) {
+        let mode_str = match mode {
+            Mode::Ptt => "ptt",
+            Mode::Toggle => "toggle",
+            Mode::CommandDraft => "command_draft",
+            Mode::CommandClip => "command_clip",
+        };
+        let entry = HistoryRecord {
+            id: 0,
+            utterance_id,
+            mode: mode_str.into(),
+            app_id,
+            profile: profile_name(profile).into(),
+            raw_asr: result.raw_asr.clone(),
+            final_text: result.final_text.clone(),
+            outcome: outcome_code(outcome).into(),
+            fallback_used: result.fallback_used,
+            created_at: 0,
+        };
+        let _ = self.store.history_record_guarded(
+            self.config.general.history_enabled,
+            sensitive,
+            &entry,
+        );
+    }
+
+    pub fn cancel_active_direct_type(&mut self) -> (Outcome, u8) {
+        let (_, _, exit) = self.policy.handle_cancel();
+        let outcome = if exit == ExitCode::PartialTypingCancelled as u8 {
+            Outcome::PartialTypingCancelled
+        } else {
+            Outcome::Cancelled
+        };
+        (outcome, exit)
+    }
+
+    pub fn restore_command_clip_if_needed(&self) -> Option<&ClipboardSnapshot> {
+        self.cmd_clip.as_ref().map(|c| &c.original_snapshot)
+    }
+}
+
+impl<C, T, E> ControlHandler for DesktopDaemon<C, T, E>
+where
+    C: ClipboardAdapter,
+    T: DirectTyper,
+    E: EventSink,
+{
+    fn handle_request(&mut self, request: ControlRequest) -> ControlResponse {
+        match request.as_wire() {
+            ControlRequestWire::Toggle {} => {
+                if self.policy.state() == State::ListeningToggle {
+                    if let Some(uid) = self.policy.handle_stop() {
+                        self.emit_state_changed(
+                            Some(Mode::Toggle),
+                            Some(uid),
+                            self.policy.active_profile(),
+                            self.active_app_id(),
+                            self.policy.latches().is_some_and(|l| l.sensitive),
+                        );
+                        return ok_response(self.policy.state(), Some(uid));
+                    }
+                }
+                self.trigger_mode(Mode::Toggle)
+            }
+            ControlRequestWire::Stop {} => {
+                if let Some(uid) = self.policy.handle_stop() {
+                    self.emit_state_changed(
+                        self.policy.active_mode(),
+                        Some(uid),
+                        self.policy.active_profile(),
+                        self.active_app_id(),
+                        self.policy.latches().is_some_and(|l| l.sensitive),
+                    );
+                    ok_response(self.policy.state(), Some(uid))
+                } else {
+                    ok_response(self.policy.state(), self.policy.active_utterance_id())
+                }
+            }
+            ControlRequestWire::Cancel {} => {
+                let (state, eff, exit) = self.policy.handle_cancel();
+                if exit == ExitCode::AlreadyCommitted as u8 {
+                    return err_response(
+                        "ALREADY_COMMITTED",
+                        ExitCode::AlreadyCommitted,
+                        "command already committed",
+                    );
+                }
+                if let Some(AuthorizedEffect::AbortNoSideEffects {
+                    utterance_id,
+                    outcome,
+                }) = eff
+                {
+                    let _ = self.cmd_clip.take();
+                    self.emit_completed(Some(utterance_id), outcome, false, None, 0, 1);
+                    self.emit_state_changed(None, None, None, None, false);
+                }
+                if exit == ExitCode::PartialTypingCancelled as u8 {
+                    return err_response(
+                        "PARTIAL_TYPING_CANCELLED",
+                        ExitCode::PartialTypingCancelled,
+                        "partial typing cancelled",
+                    );
+                }
+                ok_response(state, self.policy.active_utterance_id())
+            }
+            ControlRequestWire::Command { mode } => match mode {
+                CommandMode::Draft => self.trigger_mode(Mode::CommandDraft),
+                CommandMode::FromClipboard => self.trigger_mode(Mode::CommandClip),
+            },
+            ControlRequestWire::Status {} => {
+                ok_response(self.policy.state(), self.policy.active_utterance_id())
+            }
+            ControlRequestWire::AttachSession {
+                wayland_display,
+                niri_socket,
+            } => {
+                self.attached_session = Some((wayland_display.clone(), niri_socket.clone()));
+                ok_response(self.policy.state(), self.policy.active_utterance_id())
+            }
+            ControlRequestWire::Doctor {} => {
+                self.breaker_resets = self.breaker_resets.saturating_add(1);
+                ok_response(self.policy.state(), self.policy.active_utterance_id())
+            }
+            ControlRequestWire::Models { .. } => {
+                ok_response(self.policy.state(), self.policy.active_utterance_id())
+            }
+            ControlRequestWire::Dict {
+                action,
+                spoken,
+                canonical,
+            } => {
+                let res = match action {
+                    DictAction::Add => match (spoken.as_deref(), canonical.as_deref()) {
+                        (Some(s), Some(c)) => self.store.dict_add(s, c).map(|_| ()),
+                        _ => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing args",
+                            )
+                        }
+                    },
+                    DictAction::Remove => match spoken.as_deref() {
+                        Some(s) => self.store.dict_remove(s).map(|_| ()),
+                        None => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing spoken",
+                            )
+                        }
+                    },
+                    DictAction::List => self.store.dict_list().map(|_| ()),
+                };
+                match res {
+                    Ok(()) => ok_response(self.policy.state(), self.policy.active_utterance_id()),
+                    Err(_) => err_response(
+                        "STORE_ERROR",
+                        ExitCode::General,
+                        "dictionary operation failed",
+                    ),
+                }
+            }
+            ControlRequestWire::Snippet {
+                action,
+                trigger,
+                body,
+            } => {
+                let res = match action {
+                    SnippetAction::Add => match (trigger.as_deref(), body.as_deref()) {
+                        (Some(t), Some(b)) => self.store.snippet_add(t, b).map(|_| ()),
+                        _ => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing args",
+                            )
+                        }
+                    },
+                    SnippetAction::Remove => match trigger.as_deref() {
+                        Some(t) => self.store.snippet_remove(t).map(|_| ()),
+                        None => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing trigger",
+                            )
+                        }
+                    },
+                    SnippetAction::Enable => match trigger.as_deref() {
+                        Some(t) => self.store.snippet_set_enabled(t, true).map(|_| ()),
+                        None => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing trigger",
+                            )
+                        }
+                    },
+                    SnippetAction::Disable => match trigger.as_deref() {
+                        Some(t) => self.store.snippet_set_enabled(t, false).map(|_| ()),
+                        None => {
+                            return err_response(
+                                "INVALID_ARGS",
+                                ExitCode::InvalidArgs,
+                                "missing trigger",
+                            )
+                        }
+                    },
+                    SnippetAction::List => self.store.snippet_list().map(|_| ()),
+                };
+                match res {
+                    Ok(()) => ok_response(self.policy.state(), self.policy.active_utterance_id()),
+                    Err(_) => {
+                        err_response("STORE_ERROR", ExitCode::General, "snippet operation failed")
+                    }
+                }
+            }
+            ControlRequestWire::History { action, limit } => {
+                let res = match action {
+                    HistoryAction::List => self.store.history_list(limit.unwrap_or(20)).map(|_| ()),
+                    HistoryAction::Purge => self.store.history_purge().map(|_| ()),
+                };
+                match res {
+                    Ok(()) => ok_response(self.policy.state(), self.policy.active_utterance_id()),
+                    Err(_) => {
+                        err_response("STORE_ERROR", ExitCode::General, "history operation failed")
+                    }
+                }
+            }
+        }
+    }
+}

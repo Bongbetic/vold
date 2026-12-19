@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/vold/log"
+umask 077
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+exec svlogd -tt "$LOG_DIR"

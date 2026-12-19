@@ -308,7 +308,10 @@ impl VoldStore for SqliteStore {
     }
 
     fn history_purge(&mut self) -> Result<u64, StoreError> {
-        let deleted = self.conn.execute("DELETE FROM history", []).map_err(db_err)?;
+        let deleted = self
+            .conn
+            .execute("DELETE FROM history", [])
+            .map_err(db_err)?;
         Ok(deleted as u64)
     }
 }

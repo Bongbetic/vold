@@ -1,5 +1,15 @@
-use std::{ffi::OsString, path::Path};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use vold::client::{
+    exit_code_for_response, ClientError, ControlClient, DoctorConfig, DoctorProbe, LocalDoctor,
+    UdsControlClient,
+};
+use vold::config::VoldConfig;
 use vold::models::{Manifest, ModelError, ModelStore};
+use vold_contract::{
+    CommandMode, ControlRequest, ControlRequestWire, ControlResponseWire, DictAction, ExitCode,
+    HistoryAction, SnippetAction,
+};
 
 fn models(args: &[OsString], home: &Path) -> Result<(), ModelError> {
     if args[0] == "install" {
@@ -37,62 +47,264 @@ fn models(args: &[OsString], home: &Path) -> Result<(), ModelError> {
         _ => unreachable!(),
     }
 }
-fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let manifest = match args.as_slice() {
-        [head, command] if head == "models" && command == "manifest" => Some(false),
-        [head, command, profile]
-            if head == "models" && command == "manifest" && profile == "--cuda-qwen-1.5b" =>
-        {
-            Some(true)
+
+fn default_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("vold")
+}
+
+fn default_config_path(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("vold")
+        .join("config.toml")
+}
+
+fn send_daemon_request(ctl_socket: PathBuf, wire: ControlRequestWire) -> i32 {
+    let req = match ControlRequest::try_from(wire) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("voldctl: {msg}");
+            return ExitCode::InvalidArgs as i32;
         }
-        _ => None,
     };
-    if let Some(cuda) = manifest {
-        match Manifest::embedded_document(cuda) {
-            Ok(document) => print!("{document}"),
-            Err(error) => {
-                eprintln!("{}", error.code());
-                std::process::exit(error.exit_code() as i32);
+    let client = UdsControlClient::new(ctl_socket);
+    match client.send(&req) {
+        Ok(resp) => {
+            if let Ok(json) = serde_json::to_string(&resp) {
+                println!("{json}");
             }
+            if let ControlResponseWire::Error { code, .. } = resp.as_wire() {
+                eprintln!("{code}");
+            }
+            exit_code_for_response(&resp) as i32
+        }
+        Err(ClientError::DaemonOffline) => {
+            eprintln!("DAEMON_OFFLINE");
+            ExitCode::DaemonOffline as i32
+        }
+        Err(ClientError::UnsafeSocket) => {
+            eprintln!("UNSAFE_SOCKET");
+            ExitCode::General as i32
+        }
+        Err(ClientError::MalformedResponse) => {
+            eprintln!("MALFORMED_RESPONSE");
+            ExitCode::General as i32
+        }
+        Err(ClientError::Io(_)) => {
+            eprintln!("IO_ERROR");
+            ExitCode::General as i32
+        }
+    }
+}
+
+fn run_doctor(home: &Path, ctl_socket: PathBuf) -> i32 {
+    let cfg = VoldConfig::load_or_default(&default_config_path(home)).unwrap_or_default();
+    let doctor = LocalDoctor::new(DoctorConfig {
+        home: home.to_path_buf(),
+        ctl_socket,
+        ptt_config: cfg.to_ptt_config(),
+    });
+    let report = doctor.probe_local();
+    for check in &report.checks {
+        let status = if check.ok { "ok" } else { "fail" };
+        match &check.code {
+            Some(code) => println!("{}: {status} ({code}) - {}", check.name, check.detail),
+            None => println!("{}: {status} - {}", check.name, check.detail),
+        }
+    }
+    if let Some(proto) = report.data_control {
+        let name = match proto {
+            vold_contract::DataControlProtocol::ExtDataControlV1 => "ext_data_control_v1",
+            vold_contract::DataControlProtocol::ZwlrDataControlV1 => "zwlr_data_control_v1",
+        };
+        println!("data_control={name}");
+    }
+    println!("daemon_online={}", report.daemon_online);
+    report.exit_code as i32
+}
+
+fn main() {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut runtime_dir = default_runtime_dir();
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--runtime-dir" && i + 1 < raw_args.len() {
+            runtime_dir = PathBuf::from(&raw_args[i + 1]);
+            i += 2;
+        } else {
+            args.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
+
+    let ctl_socket = runtime_dir.join("ctl.sock");
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+
+    // Offline `models` commands preserve exact M1 CLI contract.
+    if args.first().is_some_and(|a| a == "models") {
+        let manifest = match args.as_slice() {
+            [head, command] if head == "models" && command == "manifest" => Some(false),
+            [head, command, profile]
+                if head == "models" && command == "manifest" && profile == "--cuda-qwen-1.5b" =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(cuda) = manifest {
+            match Manifest::embedded_document(cuda) {
+                Ok(document) => print!("{document}"),
+                Err(error) => {
+                    eprintln!("{}", error.code());
+                    std::process::exit(error.exit_code() as i32);
+                }
+            }
+            return;
+        }
+        let valid = match args.as_slice() {
+            [head, command] if head == "models" && (command == "list" || command == "verify") => {
+                true
+            }
+            [head, command, option, source]
+                if head == "models"
+                    && command == "install"
+                    && option == "--from-dir"
+                    && !source.is_empty() =>
+            {
+                true
+            }
+            [head, command, profile, option, source]
+                if head == "models"
+                    && command == "install"
+                    && profile == "--cuda-qwen-1.5b"
+                    && option == "--from-dir"
+                    && !source.is_empty() =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !valid {
+            eprintln!("voldctl: invalid arguments");
+            std::process::exit(2);
+        }
+        let Some(home) = home else {
+            eprintln!("MODEL_VERIFY_FAILED");
+            std::process::exit(8);
+        };
+        if let Err(error) = models(&args[1..], &home) {
+            eprintln!("{}", error.code());
+            std::process::exit(error.exit_code() as i32);
         }
         return;
     }
-    let valid = match args.as_slice() {
-        [head, command] if head == "models" && (command == "list" || command == "verify") => true,
-        [head, command, option, source]
-            if head == "models"
-                && command == "install"
-                && option == "--from-dir"
-                && !source.is_empty() =>
-        {
-            true
+
+    let str_args: Vec<&str> = match args
+        .iter()
+        .map(|s| s.to_str().ok_or(()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(()) => {
+            eprintln!("voldctl: invalid arguments");
+            std::process::exit(2);
         }
-        [head, command, profile, option, source]
-            if head == "models"
-                && command == "install"
-                && profile == "--cuda-qwen-1.5b"
-                && option == "--from-dir"
-                && !source.is_empty() =>
-        {
-            true
+    };
+
+    if str_args.as_slice() == ["doctor"] {
+        let h = home.unwrap_or_else(|| PathBuf::from("/"));
+        std::process::exit(run_doctor(&h, ctl_socket));
+    }
+
+    let wire = match str_args.as_slice() {
+        ["toggle"] => ControlRequestWire::Toggle {},
+        ["stop"] => ControlRequestWire::Stop {},
+        ["cancel"] => ControlRequestWire::Cancel {},
+        ["status"] => ControlRequestWire::Status {},
+        ["command", "--draft"] => ControlRequestWire::Command {
+            mode: CommandMode::Draft,
+        },
+        ["command", "--from-clipboard"] => ControlRequestWire::Command {
+            mode: CommandMode::FromClipboard,
+        },
+        ["attach-session"] => ControlRequestWire::AttachSession {
+            wayland_display: std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
+            niri_socket: std::env::var("NIRI_SOCKET").unwrap_or_default(),
+        },
+        ["attach-session", wayland_display, niri_socket] => ControlRequestWire::AttachSession {
+            wayland_display: (*wayland_display).to_string(),
+            niri_socket: (*niri_socket).to_string(),
+        },
+        ["dict", "add", spoken, canonical] => ControlRequestWire::Dict {
+            action: DictAction::Add,
+            spoken: Some((*spoken).to_string()),
+            canonical: Some((*canonical).to_string()),
+        },
+        ["dict", "remove", spoken] => ControlRequestWire::Dict {
+            action: DictAction::Remove,
+            spoken: Some((*spoken).to_string()),
+            canonical: None,
+        },
+        ["dict", "list"] => ControlRequestWire::Dict {
+            action: DictAction::List,
+            spoken: None,
+            canonical: None,
+        },
+        ["snippet", "add", trigger, body] => ControlRequestWire::Snippet {
+            action: SnippetAction::Add,
+            trigger: Some((*trigger).to_string()),
+            body: Some((*body).to_string()),
+        },
+        ["snippet", "remove", trigger] => ControlRequestWire::Snippet {
+            action: SnippetAction::Remove,
+            trigger: Some((*trigger).to_string()),
+            body: None,
+        },
+        ["snippet", "enable", trigger] => ControlRequestWire::Snippet {
+            action: SnippetAction::Enable,
+            trigger: Some((*trigger).to_string()),
+            body: None,
+        },
+        ["snippet", "disable", trigger] => ControlRequestWire::Snippet {
+            action: SnippetAction::Disable,
+            trigger: Some((*trigger).to_string()),
+            body: None,
+        },
+        ["snippet", "list"] => ControlRequestWire::Snippet {
+            action: SnippetAction::List,
+            trigger: None,
+            body: None,
+        },
+        ["history", "list"] => ControlRequestWire::History {
+            action: HistoryAction::List,
+            limit: Some(20),
+        },
+        ["history", "list", "--limit", n] => match n.parse::<u32>() {
+            Ok(limit) => ControlRequestWire::History {
+                action: HistoryAction::List,
+                limit: Some(limit),
+            },
+            Err(_) => {
+                eprintln!("voldctl: invalid limit");
+                std::process::exit(2);
+            }
+        },
+        ["history", "purge"] => ControlRequestWire::History {
+            action: HistoryAction::Purge,
+            limit: None,
+        },
+        _ => {
+            eprintln!("voldctl: invalid arguments");
+            std::process::exit(2);
         }
-        _ => false,
     };
-    if !valid {
-        eprintln!("voldctl: invalid arguments");
-        std::process::exit(2);
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        eprintln!("MODEL_VERIFY_FAILED");
-        std::process::exit(8);
-    };
-    if !Path::new(&home).is_absolute() {
-        eprintln!("MODEL_VERIFY_FAILED");
-        std::process::exit(8);
-    }
-    if let Err(error) = models(&args[1..], Path::new(&home)) {
-        eprintln!("{}", error.code());
-        std::process::exit(error.exit_code() as i32);
-    }
+
+    std::process::exit(send_daemon_request(ctl_socket, wire));
 }

@@ -139,11 +139,158 @@ fn reference() -> Result<(), ()> {
     runner.shutdown().map_err(|_| ())
 }
 
-fn main() {
-    #[cfg(feature = "native-capture")]
-    if reference().is_ok() {
-        return;
+fn default_paths() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    let config_path = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("vold")
+        .join("config.toml");
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("vold");
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("vold");
+    (config_path, runtime_dir, data_dir)
+}
+
+fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use vold::config::VoldConfig;
+    use vold::daemon::DesktopDaemon;
+    use vold::delivery::{
+        probe_data_control_protocols, SystemDirectTyper, WaylandClipboardAdapter,
+    };
+    use vold::ipc::{ensure_private_dir, ControlServer, EventBroadcaster};
+    use vold::session::{
+        EvdevPttSource, NiriClientConfig, NiriSessionClient, PttEvent, PttInputSource,
+        SessionCache, SessionSource,
+    };
+    use vold::store::SqliteStore;
+
+    let (mut config_path, mut runtime_dir, mut data_dir) = default_paths();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--config") if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            Some("--runtime-dir") if i + 1 < args.len() => {
+                runtime_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            Some("--data-dir") if i + 1 < args.len() => {
+                data_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            _ => return Err("invalid daemon arguments".into()),
+        }
     }
-    eprintln!("vold: pipeline unavailable");
-    std::process::exit(1);
+
+    // Fail closed if compositor lacks Wayland data-control protocol (`AT-54`).
+    let protocols = probe_data_control_protocols().unwrap_or_default();
+    if protocols.is_empty() {
+        return Err("DATA_CONTROL_UNAVAILABLE".into());
+    }
+
+    let config = VoldConfig::load_or_default(&config_path)?;
+    ensure_private_dir(&runtime_dir).map_err(|e| e.to_string())?;
+    ensure_private_dir(&data_dir).map_err(|e| e.to_string())?;
+
+    let ctl_server =
+        ControlServer::bind(&runtime_dir.join("ctl.sock")).map_err(|e| e.to_string())?;
+    let events =
+        EventBroadcaster::bind(&runtime_dir.join("events.sock")).map_err(|e| e.to_string())?;
+    let store = SqliteStore::open(&data_dir.join("vold.db")).map_err(|e| e.to_string())?;
+    let clipboard = WaylandClipboardAdapter::connect().map_err(|e| e.to_string())?;
+    let typer = SystemDirectTyper::detect_from_path();
+
+    let mut niri_client = std::env::var_os("NIRI_SOCKET")
+        .filter(|s| !s.is_empty())
+        .and_then(|sock| {
+            let mut cfg = NiriClientConfig::new(PathBuf::from(sock));
+            cfg.layer_poll_interval = if config.privacy.layer_poll_interval_ms > 0 {
+                Some(Duration::from_millis(config.privacy.layer_poll_interval_ms))
+            } else {
+                None
+            };
+            NiriSessionClient::connect(cfg).ok()
+        });
+    let session = niri_client
+        .as_ref()
+        .and_then(|c| c.snapshot().ok())
+        .map(SessionCache::from_snapshot)
+        .unwrap_or_else(|| SessionCache::new(false));
+
+    let mut ptt = EvdevPttSource::new(config.to_ptt_config()).ok();
+    if ptt
+        .as_ref()
+        .is_none_or(|p| p.filter().attached_count() == 0)
+    {
+        eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+    }
+
+    let mut daemon = DesktopDaemon::new(config, session, clipboard, typer, events, store)
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        let _ = daemon.events.accept_subscribers();
+        let _ = ctl_server.poll_once(&mut daemon);
+        if let Some(client) = niri_client.as_mut() {
+            while let Ok(Some(update)) = client.next_update() {
+                daemon.on_session_update(update);
+            }
+            if let Ok(Some(update)) = client.poll_layers_if_due(Instant::now()) {
+                daemon.on_session_update(update);
+            }
+        }
+        if let Some(source) = ptt.as_mut() {
+            while let Ok(Some(ev)) = source.next_event() {
+                match ev {
+                    PttEvent::Pressed => {
+                        let _ = daemon.trigger_ptt_press();
+                    }
+                    PttEvent::Released => {
+                        let _ = daemon.trigger_ptt_release();
+                    }
+                    PttEvent::DeviceMissing => {
+                        eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+                    }
+                    PttEvent::DeviceDisconnected | PttEvent::WakeFromSuspend => {
+                        let _ = daemon.policy.handle_wake_from_suspend();
+                    }
+                    PttEvent::DeviceRecovered => {}
+                }
+            }
+        }
+        let _ = daemon.tick_pending_restore(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let is_reference = args
+        .first()
+        .is_some_and(|a| a == "--reference-stream" || a == "--reference-pcm");
+    if is_reference {
+        #[cfg(feature = "native-capture")]
+        if reference().is_ok() {
+            return;
+        }
+        eprintln!("vold: pipeline unavailable");
+        std::process::exit(1);
+    }
+
+    if let Err(err) = run_daemon(&args) {
+        eprintln!("ERROR: {err}");
+        std::process::exit(1);
+    }
 }

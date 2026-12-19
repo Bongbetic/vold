@@ -101,7 +101,8 @@ impl DoctorEnvironment for SystemDoctorEnv {
 
     fn query_daemon_doctor(&self, ctl_socket: &Path) -> Result<bool, String> {
         let client = UdsControlClient::new(ctl_socket.to_path_buf());
-        let req = ControlRequest::try_from(ControlRequestWire::Doctor {}).expect("valid doctor req");
+        let req =
+            ControlRequest::try_from(ControlRequestWire::Doctor {}).expect("valid doctor req");
         match client.send(&req) {
             Ok(resp) => match resp.as_wire() {
                 ControlResponseWire::Success { ok: true, .. } => Ok(true),

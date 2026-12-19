@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
+
+case "${1:-}" in
+  --self-test)
+    exec python3 "$HERE/harness.py" --self-test
+    ;;
+  --verify-evidence)
+    EVIDENCE="${2:-$ROOT/.bong/evidence/m2-acceptance.json}"
+    exec python3 "$HERE/harness.py" --verify "$EVIDENCE"
+    ;;
+  --list-ids)
+    exec python3 "$HERE/harness.py" --list-ids
+    ;;
+  *)
+    echo "usage: $0 --self-test | --verify-evidence [PATH] | --list-ids" >&2
+    exit 2
+    ;;
+esac

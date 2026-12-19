@@ -44,10 +44,7 @@ impl ControlClient for UdsControlClient {
         })?;
 
         let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
-            if matches!(
-                e.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) {
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
                 ClientError::DaemonOffline
             } else {
                 ClientError::Io(e.kind().to_string())

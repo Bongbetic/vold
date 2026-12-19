@@ -89,7 +89,9 @@ impl EventBroadcaster {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(true).ok();
-                    stream.set_write_timeout(Some(Duration::from_millis(50))).ok();
+                    stream
+                        .set_write_timeout(Some(Duration::from_millis(50)))
+                        .ok();
                     if stream.write_all(&snapshot_bytes).is_ok() {
                         let _ = stream.flush();
                         self.subscribers.push(stream);
@@ -104,23 +106,22 @@ impl EventBroadcaster {
     }
 
     fn broadcast_raw(&mut self, bytes: &[u8]) {
-        self.subscribers.retain_mut(|stream| {
-            match stream.write_all(bytes) {
+        self.subscribers
+            .retain_mut(|stream| match stream.write_all(bytes) {
                 Ok(()) => {
                     let _ = stream.flush();
                     true
                 }
                 Err(_) => false,
-            }
-        });
+            });
     }
 }
 
 impl EventSink for EventBroadcaster {
     fn publish(&mut self, event: &Event) -> Result<(), IpcError> {
         // Defense-in-depth redaction (`R4`, §8.3): sensitive events never expose app_id.
-        let safe = Event::redacted(event.as_wire().clone())
-            .map_err(|_| IpcError::MalformedMessage)?;
+        let safe =
+            Event::redacted(event.as_wire().clone()).map_err(|_| IpcError::MalformedMessage)?;
 
         // SRS §8.3 / AT-46: clear every open notice for an utterance BEFORE `utterance_completed`.
         if let EventWire::UtteranceCompleted {
@@ -175,8 +176,8 @@ impl EventSink for EventBroadcaster {
 }
 
 fn encode_event(event: &Event) -> Result<Vec<u8>, IpcError> {
-    let mut bytes = serde_json::to_vec(event)
-        .map_err(|_| IpcError::Io("event serialization failed".into()))?;
+    let mut bytes =
+        serde_json::to_vec(event).map_err(|_| IpcError::Io("event serialization failed".into()))?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -209,8 +210,8 @@ impl EventSubscriber {
                 Err(IpcError::MalformedMessage)
             }
             Ok(_) => {
-                let event =
-                    serde_json::from_slice::<Event>(&buf).map_err(|_| IpcError::MalformedMessage)?;
+                let event = serde_json::from_slice::<Event>(&buf)
+                    .map_err(|_| IpcError::MalformedMessage)?;
                 Ok(Some(event))
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),

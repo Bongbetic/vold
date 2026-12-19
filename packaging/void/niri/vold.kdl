@@ -1,0 +1,12 @@
+// Reference Niri integration snippet matching SRS v3.6 §8.6.
+spawn-at-startup "voldctl" "attach-session"
+binds {
+    Mod+Shift+V { spawn "voldctl" "toggle"; }
+    Mod+Alt+V   { spawn "voldctl" "command" "--draft"; }
+    Mod+Alt+C   { spawn "voldctl" "command" "--from-clipboard"; }
+    Mod+Escape  { spawn "voldctl" "cancel"; }
+}
+layer-rule {
+    match namespace="^vold-overlay$"
+    block-out-from "screencast"
+}

@@ -1,0 +1,87 @@
+[general]
+ptt_key = "KEY_F13"
+ptt_device_match = "keyd virtual keyboard"
+max_utterance_sec = 120
+idle_unload_sec = 600
+history_enabled = false
+
+[hardware]
+cuda_device = "0"
+
+[asr]
+engine = "parakeet-tdt-0.6b"
+language = "en"
+vad_threshold = 0.5
+transcribe_timeout_base_ms = 3000
+transcribe_timeout_per_audio_sec_ms = 100
+warmup_timeout_ms = 10000
+
+[cleanup_llm]
+enabled = true
+model_path = "~/.local/share/vold/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+n_gpu_layers = 0
+n_ctx = 1024
+temperature = 0.05
+
+[injection]
+strategy = "clipboard_paste"
+paste_settle_ms = 20
+restore_delay_ms = 300
+type_chunk_delay_ms = 10
+max_clipboard_snapshot_bytes = 1048576
+restorable_mimes = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", "text/html"]
+ignorable_mimes = ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "text/_moz_htmlcontext", "text/_moz_htmlinfo", "chromium/x-*"]
+allow_rich_clipboard_overwrite = false
+terminal_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+
+[privacy]
+blacklist_app_ids = ["org.keepassxc.KeePassXC", "bitwarden", "1password"]
+blacklist_title_regex = ["(?i)incognito", "(?i)private browsing", "(?i)\\bsudo\\b"]
+secret_clipboard_mimes = ["x-kde-passwordManagerHint"]
+layer_allow_namespaces = []
+layer_ignore_namespaces = []
+layer_poll_interval_ms = 50
+
+[ui]
+reduced_motion = false
+
+[profiles.code]
+match_app_ids = ["code", "dev.zed.Zed", "neovide"]
+title_scope_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+match_title_regex = ["(?i)\\b(nvim|vim|helix)\\b"]
+capitalize_sentences = false
+terminal_punctuation = false
+allow_newlines = false
+allow_snippet_newlines = true
+ascii_punctuation = true
+trailing_space = false
+
+[profiles.prompt]
+match_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+title_scope_app_ids = ["firefox", "chromium", "google-chrome", "brave-browser"]
+match_title_regex = ["(?i)(ChatGPT|Claude|Gemini|Perplexity)"]
+capitalize_sentences = true
+terminal_punctuation = true
+allow_newlines = false
+allow_snippet_newlines = false
+ascii_punctuation = true
+trailing_space = false
+
+[profiles.document]
+match_app_ids = ["obsidian", "libreoffice-writer"]
+title_scope_app_ids = []
+match_title_regex = []
+capitalize_sentences = true
+terminal_punctuation = true
+allow_newlines = true
+allow_snippet_newlines = true
+ascii_punctuation = false
+trailing_space = true
+
+[profiles.default]
+capitalize_sentences = true
+terminal_punctuation = true
+allow_newlines = false
+allow_snippet_newlines = false
+ascii_punctuation = false
+trailing_space = true

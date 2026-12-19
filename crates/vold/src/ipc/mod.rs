@@ -25,7 +25,9 @@ pub enum IpcError {
 impl std::fmt::Display for IpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnsafePermissions => f.write_str("unsafe runtime directory or socket permissions"),
+            Self::UnsafePermissions => {
+                f.write_str("unsafe runtime directory or socket permissions")
+            }
             Self::MalformedMessage => f.write_str("malformed IPC message"),
             Self::Disconnected => f.write_str("IPC peer disconnected"),
             Self::Io(msg) => write!(f, "IPC I/O error: {msg}"),

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+export HOME="${HOME:-/home/$(id -un)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+umask 077
+mkdir -p "$XDG_RUNTIME_DIR/vold" "$XDG_DATA_HOME/vold" "$XDG_STATE_HOME/vold/log"
+chmod 700 "$XDG_RUNTIME_DIR/vold" "$XDG_DATA_HOME/vold" "$XDG_STATE_HOME/vold/log"
+
+exec vold \
+    --config "$XDG_CONFIG_HOME/vold/config.toml" \
+    --runtime-dir "$XDG_RUNTIME_DIR/vold" \
+    --data-dir "$XDG_DATA_HOME/vold"

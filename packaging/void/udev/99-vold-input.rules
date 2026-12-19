@@ -1,0 +1,6 @@
+# V.O.L.D evdev read access for push-to-talk (keyd virtual keyboard / physical keyboard)
+# Prefer systemd/elogind uaccess when available; otherwise grant group `input` read-only access.
+KERNEL=="event*", SUBSYSTEM=="input", MODE="0640", GROUP="input"
+
+# Optional ydotool fallback (only needed when `wtype` is absent)
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", MODE="0660", GROUP="input"
