@@ -1,0 +1,45 @@
+# Template file for 'vold'
+pkgname=vold
+version=1.0.0
+revision=1
+build_style=cargo
+hostmakedepends="pkg-config"
+makedepends="sqlite-devel pipewire-devel zlib-devel"
+depends="wtype"
+short_desc="CUDA-first offline English voice dictation daemon for Void Linux"
+maintainer="soubarna <soubarna@live.in>"
+license="custom:proprietary"
+homepage="https://github.com/Bongbetic/vold"
+distfiles="https://github.com/Bongbetic/vold/archive/refs/tags/v${version}.tar.gz"
+checksum=0000000000000000000000000000000000000000000000000000000000000000
+
+do_build() {
+	cargo build --release --locked --target "${RUST_TARGET}" -p vold --features native-capture --bins
+	cargo build --release --locked --target "${RUST_TARGET}" -p vold-asr --bin vold-asr
+}
+
+do_install() {
+	local outdir="target/${RUST_TARGET}/release"
+	vbin "${outdir}/vold"
+	vbin "${outdir}/voldctl"
+	vbin "${outdir}/vold-asr"
+	vbin "${outdir}/vold-capture-helper"
+
+	vinstall packaging/void/udev/99-vold-input.rules 644 usr/lib/udev/rules.d
+
+	vinstall config/reference.toml 644 usr/share/vold/config
+	vinstall models/reference-models.toml 644 usr/share/vold/models
+	vinstall models/qwen-cuda-overlay.toml 644 usr/share/vold/models
+
+	vinstall packaging/void/sv/vold/run 755 usr/share/vold/sv/vold
+	vinstall packaging/void/sv/vold/log/run 755 usr/share/vold/sv/vold/log
+
+	vinstall packaging/void/keyd/default.conf 644 usr/share/vold/keyd
+	vinstall packaging/void/niri/vold.kdl 644 usr/share/vold/niri
+
+	for asset in plugin.json StatusSpec.js EventReducer.js VoldStatusBar.qml shell.qml README.md; do
+		vinstall "ui/VoldStatusBar/${asset}" 644 usr/share/vold/ui/VoldStatusBar
+	done
+
+	vdoc packaging/void/README.md
+}

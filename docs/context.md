@@ -4,9 +4,9 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Active Focus
 
-- Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: **`#9` (M1 CUDA reference), `#18` (M2 live desktop), M3 live overlay, and `#21` combined release gate are ALL verified PASS on `bong/spec-1` (`release_pass: true`).** Awaiting explicit owner instruction to close remaining GitHub issues (`#9`, `#21`) and merge `bong/spec-1` → `main`.
-- Current milestone / goal: **All V.O.L.D v1 acceptance gates PASS on the Void RTX 2050 host (`OQ-05`, `M1 6/6`, `M2 83/83`, `M3 5/5`, combined `#21` release gate `release_pass: true`).**
+- Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1) (CLOSED)
+- Active tickets: **None — all v1 tickets (`#2`–`#21`) and parent spec `#1` are CLOSED.** `bong/spec-1` is fast-forward merged into `main` at `23b0111`.
+- Current milestone / goal: **V.O.L.D v1.0.0 released and packaged for Void Linux (`xbps`).** All acceptance gates PASS on the Void RTX 2050 host (`OQ-05`, `M1 6/6`, `M2 83/83`, `M3 5/5`, combined `#21` release gate `release_pass: true`).
 
 ## Architecture Snapshot
 
