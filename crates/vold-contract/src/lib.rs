@@ -761,3 +761,309 @@ impl Outcome {
         }
     }
 }
+
+wire_enum!(DataControlProtocol {
+    ExtDataControlV1,
+    ZwlrDataControlV1,
+});
+wire_enum!(LayerInteractivity {
+    None,
+    OnDemand,
+    Exclusive,
+});
+wire_enum!(GatePhase {
+    Trigger,
+    PreStaging,
+    PrePaste,
+    PerChunk,
+});
+wire_enum!(ClipboardAction {
+    None,
+    RestorePrevious,
+    ClearOrRestorePrevious,
+    RepublishRecovery,
+    EmitPasteAndPendingRestore,
+});
+
+/// Snapshot of gate inputs evaluated simultaneously at the Pre-Paste Gate (`REQ-INJ-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrePasteInput {
+    pub ownership_lost: bool,
+    pub cancel_requested: bool,
+    pub target_lost: bool,
+    pub sensitive: bool,
+    pub focus_invalidated: bool,
+}
+
+/// Single deterministic outcome of the Pre-Paste Gate (`REQ-INJ-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrePasteDecision {
+    pub action: ClipboardAction,
+    pub outcome: Outcome,
+    pub emit_paste_keystroke: bool,
+}
+
+/// Resolve competing conditions at the Pre-Paste Gate in strict SRS `REQ-INJ-05` order.
+pub fn resolve_pre_paste_gate(input: PrePasteInput) -> PrePasteDecision {
+    if input.ownership_lost {
+        let outcome = if input.cancel_requested {
+            Outcome::Cancelled
+        } else if input.target_lost {
+            Outcome::TargetLostAbortedPostStage
+        } else if input.sensitive {
+            Outcome::PrivacyAbortedPostStage
+        } else {
+            Outcome::DispatchAbortedClipboardChanged
+        };
+        return PrePasteDecision {
+            action: ClipboardAction::None,
+            outcome,
+            emit_paste_keystroke: false,
+        };
+    }
+    if input.cancel_requested {
+        return PrePasteDecision {
+            action: ClipboardAction::RestorePrevious,
+            outcome: Outcome::Cancelled,
+            emit_paste_keystroke: false,
+        };
+    }
+    if input.sensitive {
+        let outcome = if input.target_lost {
+            Outcome::TargetLostAbortedPostStage
+        } else {
+            Outcome::PrivacyAbortedPostStage
+        };
+        return PrePasteDecision {
+            action: ClipboardAction::ClearOrRestorePrevious,
+            outcome,
+            emit_paste_keystroke: false,
+        };
+    }
+    if input.focus_invalidated {
+        return PrePasteDecision {
+            action: ClipboardAction::RepublishRecovery,
+            outcome: Outcome::FocusChangedCopied,
+            emit_paste_keystroke: false,
+        };
+    }
+    PrePasteDecision {
+        action: ClipboardAction::EmitPasteAndPendingRestore,
+        outcome: Outcome::PasteDispatched,
+        emit_paste_keystroke: true,
+    }
+}
+
+/// Canonical synthetic replay fixtures for M2 contracts and SRS §8 wire payloads.
+pub mod fixtures {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PrePasteCase {
+        pub name: &'static str,
+        pub input: PrePasteInput,
+        pub expected: PrePasteDecision,
+    }
+
+    pub fn pre_paste_precedence_cases() -> Vec<PrePasteCase> {
+        vec![
+            PrePasteCase {
+                name: "row1_ownership_lost_with_cancel",
+                input: PrePasteInput {
+                    ownership_lost: true,
+                    cancel_requested: true,
+                    target_lost: true,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::None,
+                    outcome: Outcome::Cancelled,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row1_ownership_lost_with_target_lost",
+                input: PrePasteInput {
+                    ownership_lost: true,
+                    cancel_requested: false,
+                    target_lost: true,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::None,
+                    outcome: Outcome::TargetLostAbortedPostStage,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row1_ownership_lost_with_sensitive",
+                input: PrePasteInput {
+                    ownership_lost: true,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::None,
+                    outcome: Outcome::PrivacyAbortedPostStage,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row1_ownership_lost_with_focus_drift",
+                input: PrePasteInput {
+                    ownership_lost: true,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: false,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::None,
+                    outcome: Outcome::DispatchAbortedClipboardChanged,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row1_ownership_lost_only",
+                input: PrePasteInput {
+                    ownership_lost: true,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: false,
+                    focus_invalidated: false,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::None,
+                    outcome: Outcome::DispatchAbortedClipboardChanged,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row2_owned_cancel_beats_sensitive_and_focus",
+                input: PrePasteInput {
+                    ownership_lost: false,
+                    cancel_requested: true,
+                    target_lost: true,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::RestorePrevious,
+                    outcome: Outcome::Cancelled,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row3_owned_target_lost_sensitive",
+                input: PrePasteInput {
+                    ownership_lost: false,
+                    cancel_requested: false,
+                    target_lost: true,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::ClearOrRestorePrevious,
+                    outcome: Outcome::TargetLostAbortedPostStage,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row3_owned_privacy_sensitive",
+                input: PrePasteInput {
+                    ownership_lost: false,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: true,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::ClearOrRestorePrevious,
+                    outcome: Outcome::PrivacyAbortedPostStage,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row4_owned_focus_invalidated",
+                input: PrePasteInput {
+                    ownership_lost: false,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: false,
+                    focus_invalidated: true,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::RepublishRecovery,
+                    outcome: Outcome::FocusChangedCopied,
+                    emit_paste_keystroke: false,
+                },
+            },
+            PrePasteCase {
+                name: "row5_clear_dispatch",
+                input: PrePasteInput {
+                    ownership_lost: false,
+                    cancel_requested: false,
+                    target_lost: false,
+                    sensitive: false,
+                    focus_invalidated: false,
+                },
+                expected: PrePasteDecision {
+                    action: ClipboardAction::EmitPasteAndPendingRestore,
+                    outcome: Outcome::PasteDispatched,
+                    emit_paste_keystroke: true,
+                },
+            },
+        ]
+    }
+
+    pub fn srs_section8_control_requests() -> &'static [&'static str] {
+        &[
+            r#"{"cmd":"toggle"}"#,
+            r#"{"cmd":"stop"}"#,
+            r#"{"cmd":"cancel"}"#,
+            r#"{"cmd":"command","mode":"draft"}"#,
+            r#"{"cmd":"command","mode":"from_clipboard"}"#,
+            r#"{"cmd":"status"}"#,
+            r#"{"cmd":"attach-session","wayland_display":"wayland-1","niri_socket":"/run/user/1000/niri.sock"}"#,
+            r#"{"cmd":"doctor"}"#,
+            r#"{"cmd":"models","action":"verify"}"#,
+            r#"{"cmd":"models","action":"list"}"#,
+            r#"{"cmd":"models","action":"install","from_dir":"/tmp/models"}"#,
+            r#"{"cmd":"dict","action":"add","spoken":"cafe","canonical":"café"}"#,
+            r#"{"cmd":"dict","action":"remove","spoken":"cafe"}"#,
+            r#"{"cmd":"dict","action":"list"}"#,
+            r#"{"cmd":"snippet","action":"add","trigger":"bug","body":"Steps:"}"#,
+            r#"{"cmd":"snippet","action":"remove","trigger":"bug"}"#,
+            r#"{"cmd":"snippet","action":"enable","trigger":"bug"}"#,
+            r#"{"cmd":"snippet","action":"disable","trigger":"bug"}"#,
+            r#"{"cmd":"snippet","action":"list"}"#,
+            r#"{"cmd":"history","action":"list","limit":20}"#,
+            r#"{"cmd":"history","action":"purge"}"#,
+        ]
+    }
+
+    pub fn srs_section8_control_responses() -> &'static [&'static str] {
+        &[
+            r#"{"ok":true,"state":"LISTENING_TOGGLE","utterance_id":42}"#,
+            r#"{"ok":false,"code":"BUSY","exit_code":4,"message":"Utterance 42 active"}"#,
+            r#"{"ok":false,"code":"DATA_CONTROL_UNAVAILABLE","exit_code":1,"message":"Missing data-control"}"#,
+        ]
+    }
+
+    pub fn srs_section8_events() -> &'static [&'static str] {
+        &[
+            r#"{"event":"state_snapshot","state":"LISTENING_PTT","mode":"ptt","utterance_id":42,"profile":"code","app_id":"foot","sensitive":false,"output":"eDP-1"}"#,
+            r#"{"event":"state_changed","state":"FORMATTING","mode":"ptt","utterance_id":42,"profile":"code","app_id":"foot","sensitive":false,"output":"eDP-1"}"#,
+            r#"{"event":"audio_level","utterance_id":42,"rms":0.42}"#,
+            r#"{"event":"chunk_progress","utterance_id":42,"current_chunk":2,"total_chunks":3}"#,
+            r#"{"event":"transient_notice","code":"BUSY","utterance_id":42,"duration_ms":1500,"output":"eDP-1"}"#,
+            r#"{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":42,"duration_ms":null,"output":"eDP-1"}"#,
+            r#"{"event":"transient_cleared","code":"COLD_WARMUP","utterance_id":42}"#,
+            r#"{"event":"utterance_completed","utterance_id":42,"outcome":"FOCUS_CHANGED_COPIED","destination":"clipboard","fallback_used":true,"fallback_reason":"timeout","fallback_chunks":1,"total_chunks":1,"output":"eDP-1","duration_ms":3500}"#,
+        ]
+    }
+}

@@ -6,7 +6,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
 - Active tickets: #9–#21 open. #2–#8 closed after checks and independent review.
-- Current milestone / goal: #9 reference benchmark and model decisions. The #8 acceptance harness is on `bong/spec-1`. The reference run awaits an owner-provisioned network namespace and measured hardware evidence. M1 exit requires explicit owner approval before M2.
+- Current milestone / goal: Building agent-ready M2 tickets (#10, #12–#16) under owner exception `m2-unblock-before-m1-hw`; #9 remains open for isolated hardware/corpus closure afterward, pausing at human gates (#11, #17–#19).
 
 ## Architecture Snapshot
 
@@ -19,6 +19,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Decision Log (ADRs)
 
+- 2026-12-19: Stage 2 cleanup remediation (`3aaa09b`) landed (`128/130` clean, `95/130` saved Parakeet ASR, `98/130` co-resident Granite CUDA + `2,258 MiB` peak VRAM). Owner approved building agent-ready M2 code tickets (`#10`, `#12`–`#16`) now while keeping `#9` open for isolated hardware/corpus closure afterward, pausing only at human-only host/UI gates (`#11`, `#17`–`#19`).
 - 2026-12-13: The owner selected Granite as the preferred ASR candidate for qualification and approved work on the remaining #9 blockers, including Stage 2. Parakeet remains the production default until a separately reviewed Granite increment and unchanged acceptance gates pass.
 - 2026-12-13: Granite's isolated candidate frontend and CTC decoder are CPU-parity checked against its pinned processor; they do not select a provider or qualify its graph, runtime placement, accuracy, or latency.
 - 2026-12-13: The optional `granite_candidate` worker is built only with the `granite-candidate` feature and reads its separately pinned artifacts from the private HOME candidate directory; it does not change the installed profile or default worker.

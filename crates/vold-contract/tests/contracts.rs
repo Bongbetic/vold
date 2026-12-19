@@ -521,3 +521,59 @@ fn audio_level_rejects_nonfinite_and_roundtrips_finite_rms() {
     let decoded: Event = serde_json::from_str(&encoded).unwrap();
     assert!(event == decoded);
 }
+
+#[test]
+fn m2_pre_paste_gate_fixtures_match_req_inj_05_precedence() {
+    use vold_contract::{
+        fixtures, resolve_pre_paste_gate, ClipboardAction, DataControlProtocol, GatePhase,
+        LayerInteractivity, Outcome, PrePasteInput,
+    };
+    for case in fixtures::pre_paste_precedence_cases() {
+        assert_eq!(
+            resolve_pre_paste_gate(case.input),
+            case.expected,
+            "{}",
+            case.name
+        );
+    }
+    // Exhaustive check: ownership loss always emits zero paste keystrokes and performs no clipboard action.
+    for bits in 0..32u8 {
+        let input = PrePasteInput {
+            ownership_lost: bits & 1 != 0,
+            cancel_requested: bits & 2 != 0,
+            target_lost: bits & 4 != 0,
+            sensitive: bits & 8 != 0,
+            focus_invalidated: bits & 16 != 0,
+        };
+        let decision = resolve_pre_paste_gate(input);
+        if input.ownership_lost {
+            assert_eq!(decision.action, ClipboardAction::None);
+            assert!(!decision.emit_paste_keystroke);
+        }
+        if decision.emit_paste_keystroke {
+            assert_eq!(decision.outcome, Outcome::PasteDispatched);
+            assert!(!input.ownership_lost);
+            assert!(!input.cancel_requested);
+            assert!(!input.sensitive);
+            assert!(!input.focus_invalidated);
+        }
+    }
+    roundtrip::<DataControlProtocol>("\"ext_data_control_v1\"");
+    roundtrip::<DataControlProtocol>("\"zwlr_data_control_v1\"");
+    roundtrip::<LayerInteractivity>("\"on_demand\"");
+    roundtrip::<GatePhase>("\"pre_paste\"");
+}
+
+#[test]
+fn m2_section8_replay_fixtures_roundtrip() {
+    use vold_contract::{fixtures, ControlRequest, ControlResponse};
+    for raw in fixtures::srs_section8_control_requests() {
+        roundtrip::<ControlRequest>(raw);
+    }
+    for raw in fixtures::srs_section8_control_responses() {
+        roundtrip::<ControlResponse>(raw);
+    }
+    for raw in fixtures::srs_section8_events() {
+        roundtrip::<Event>(raw);
+    }
+}

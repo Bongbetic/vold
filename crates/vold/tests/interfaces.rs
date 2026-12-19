@@ -236,3 +236,56 @@ fn review_cleanup_shared_boundary_rejects_mode_mismatch() {
         CleanupResult::Command(Err(CommandFailure::Timeout))
     ));
 }
+
+#[test]
+fn m2_module_contracts_and_schema_are_consistent() {
+    use vold::{
+        client::DoctorReport,
+        delivery::{ClipboardClass, PasteShortcut, SourceOwnership},
+        ipc::{SOCKET_DIR_MODE, SOCKET_FILE_MODE},
+        policy::{resolve_pre_paste_gate, PrePasteInput, UtteranceLatches},
+        session::{LayerSurfaceInfo, SessionSnapshot},
+        store::SCHEMA_SQL,
+    };
+    use vold_contract::{DataControlProtocol, ExitCode, LayerInteractivity, Outcome};
+
+    assert_eq!((SOCKET_DIR_MODE, SOCKET_FILE_MODE), (0o700, 0o600));
+    assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS dictionary"));
+    assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS snippets"));
+    assert!(SCHEMA_SQL.contains("CREATE TABLE IF NOT EXISTS history"));
+
+    let snap = SessionSnapshot {
+        focused_window: None,
+        focused_output: "eDP-1".into(),
+        mapped_layers: vec![LayerSurfaceInfo {
+            namespace: "dms-bar".into(),
+            output: "eDP-1".into(),
+            interactivity: LayerInteractivity::None,
+        }],
+        focused_layer: None,
+        popup_focus_identifiable: false,
+    };
+    assert_eq!(snap.mapped_layers.len(), 1);
+    let _ = (
+        ClipboardClass::Restorable,
+        PasteShortcut::CtrlShiftV,
+        SourceOwnership::Owned,
+        UtteranceLatches::default(),
+    );
+    let report = DoctorReport {
+        data_control: Some(DataControlProtocol::ExtDataControlV1),
+        checks: vec![],
+        daemon_online: false,
+        exit_code: ExitCode::Success,
+    };
+    assert_eq!(report.exit_code, ExitCode::Success);
+    let d = resolve_pre_paste_gate(PrePasteInput {
+        ownership_lost: true,
+        cancel_requested: false,
+        target_lost: false,
+        sensitive: false,
+        focus_invalidated: true,
+    });
+    assert_eq!(d.outcome, Outcome::DispatchAbortedClipboardChanged);
+    assert!(!d.emit_paste_keystroke);
+}
