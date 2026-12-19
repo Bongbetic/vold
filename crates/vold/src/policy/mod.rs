@@ -1,7 +1,18 @@
 //! Utterance state owner and dispatch-policy contracts (`REQ-CTX`, `REQ-PRV`, `REQ-INJ-05`).
+pub mod engine;
+pub mod rules;
+
 use crate::cleanup::Profile;
 use crate::delivery::{ClipboardClass, PasteShortcut};
 use crate::session::SessionSnapshot;
+pub use engine::{
+    ChunkGateDecision, CommandClipboardProbe, PolicyEngine, PolicyError, PreStagingContext,
+};
+pub use rules::{
+    has_ambiguous_layer_for_window, is_ignored_layer, is_password_prompt_namespace,
+    is_sensitive_window, is_terminal_app, resolve_allowlisted_popup, select_profile,
+    CompiledPolicyRules,
+};
 pub use vold_contract::{resolve_pre_paste_gate, PrePasteDecision, PrePasteInput};
 use vold_contract::{Mode, Outcome, State};
 
@@ -35,6 +46,95 @@ pub struct PolicyConfig {
     pub profiles: Vec<ProfileRule>,
     pub strategy: InjectionStrategy,
     pub history_enabled: bool,
+}
+
+impl PolicyConfig {
+    /// Reference defaults matching SRS v3.6 §8.5 verbatim.
+    pub fn reference_default() -> Self {
+        let s = |v: &str| v.to_string();
+        Self {
+            restorable_mimes: vec![
+                s("text/plain;charset=utf-8"),
+                s("text/plain"),
+                s("UTF8_STRING"),
+                s("text/html"),
+            ],
+            ignorable_mimes: vec![
+                s("TARGETS"),
+                s("TIMESTAMP"),
+                s("MULTIPLE"),
+                s("SAVE_TARGETS"),
+                s("STRING"),
+                s("TEXT"),
+                s("COMPOUND_TEXT"),
+                s("chromium/x-web-custom-data"),
+                s("chromium/x-renderer-taint"),
+                s("application/x-moz-*"),
+                s("text/_moz_htmlcontext"),
+                s("text/_moz_htmlinfo"),
+            ],
+            max_clipboard_snapshot_bytes: 1_048_576,
+            allow_rich_clipboard_overwrite: false,
+            terminal_app_ids: vec![
+                s("foot"),
+                s("Alacritty"),
+                s("kitty"),
+                s("org.wezfurlong.wezterm"),
+            ],
+            blacklist_app_ids: vec![
+                s("org.keepassxc.KeePassXC"),
+                s("bitwarden"),
+                s("1Password"),
+                s("gcr-prompter"),
+                s("pinentry-gtk"),
+                s("pinentry-qt"),
+                s("polkit-gnome-authentication-agent-1"),
+            ],
+            blacklist_title_regex: vec![s(
+                "(?i)(password|passphrase|pinentry|otp|2fa|private key|secret)",
+            )],
+            secret_clipboard_mimes: vec![s("x-kde-passwordManagerHint")],
+            layer_allow_namespaces: Vec::new(),
+            layer_ignore_namespaces: Vec::new(),
+            layer_poll_interval_ms: 50,
+            profiles: vec![
+                ProfileRule {
+                    profile: Profile::Code,
+                    match_app_ids: vec![
+                        s("foot"),
+                        s("Alacritty"),
+                        s("kitty"),
+                        s("org.wezfurlong.wezterm"),
+                        s("code-oss"),
+                        s("VSCodium"),
+                        s("dev.zed.Zed"),
+                    ],
+                    title_scope_app_ids: vec![s("firefox"), s("chromium")],
+                    match_title_regex: vec![s("GitHub|GitLab|Codeberg")],
+                },
+                ProfileRule {
+                    profile: Profile::Prompt,
+                    match_app_ids: Vec::new(),
+                    title_scope_app_ids: vec![s("firefox"), s("chromium")],
+                    match_title_regex: vec![s("Claude|ChatGPT|Gemini|Perplexity")],
+                },
+                ProfileRule {
+                    profile: Profile::Document,
+                    match_app_ids: vec![s("obsidian"), s("libreoffice-writer")],
+                    title_scope_app_ids: Vec::new(),
+                    match_title_regex: Vec::new(),
+                },
+                ProfileRule {
+                    profile: Profile::Default,
+                    match_app_ids: Vec::new(),
+                    title_scope_app_ids: Vec::new(),
+                    match_title_regex: Vec::new(),
+                },
+            ],
+            strategy: InjectionStrategy::ClipboardPaste,
+            history_enabled: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

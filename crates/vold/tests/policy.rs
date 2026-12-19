@@ -1,0 +1,457 @@
+use vold::cleanup::Profile;
+use vold::delivery::{ClipboardClass, PasteShortcut};
+use vold::policy::{
+    AuthorizedEffect, ChunkGateDecision, CommandClipboardProbe, PolicyConfig, PolicyEngine,
+    PreStagingContext, TargetDestination, UtterancePolicy,
+};
+use vold::session::{LayerSurfaceInfo, SessionSnapshot, WindowInfo};
+use vold_contract::{fixtures, ClipboardAction, LayerInteractivity, Mode, Outcome, State};
+
+fn window_snap(id: u64, app_id: &str, title: &str, output: &str) -> SessionSnapshot {
+    SessionSnapshot {
+        focused_window: Some(WindowInfo {
+            id,
+            app_id: Some(app_id.into()),
+            title: Some(title.into()),
+            output: Some(output.into()),
+        }),
+        focused_output: output.into(),
+        mapped_layers: Vec::new(),
+        focused_layer: None,
+        popup_focus_identifiable: false,
+    }
+}
+
+fn empty_snap(output: &str) -> SessionSnapshot {
+    SessionSnapshot {
+        focused_window: None,
+        focused_output: output.into(),
+        mapped_layers: Vec::new(),
+        focused_layer: None,
+        popup_focus_identifiable: false,
+    }
+}
+
+#[test]
+fn srs_section_4_1_state_transitions_and_cancel_exit_codes() {
+    let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+    let snap = window_snap(1, "foot", "zsh", "eDP-1");
+
+    // Idle cancel is a no-op with exit 0.
+    assert_eq!(engine.handle_cancel(), (State::Idle, None, 0));
+
+    // Toggle starts recording, second trigger rejects BUSY (exit 4), stop moves to Transcribing.
+    let eff = engine.evaluate_trigger(Mode::Toggle, &snap);
+    let uid = match eff {
+        AuthorizedEffect::StartCapture { utterance_id, .. } => utterance_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(engine.state(), State::ListeningToggle);
+    assert_eq!(
+        engine.evaluate_trigger(Mode::Ptt, &snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::Cancelled,
+            exit_code: 4
+        }
+    );
+    // Wake from suspend does NOT disrupt toggle.
+    assert!(engine.handle_wake_from_suspend().is_none());
+    assert_eq!(engine.state(), State::ListeningToggle);
+
+    assert_eq!(engine.handle_stop(), Some(uid));
+    assert_eq!(engine.state(), State::Transcribing);
+    assert!(engine.begin_formatting(uid));
+    assert_eq!(engine.state(), State::Formatting);
+
+    let (st, eff, exit) = engine.handle_cancel();
+    assert_eq!(st, State::Idle);
+    assert_eq!(exit, 0);
+    assert_eq!(
+        eff,
+        Some(AuthorizedEffect::AbortNoSideEffects {
+            utterance_id: uid,
+            outcome: Outcome::Cancelled
+        })
+    );
+
+    // PTT disconnect & wake abort ListeningPtt.
+    assert!(matches!(
+        engine.evaluate_trigger(Mode::Ptt, &snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    assert_eq!(engine.state(), State::ListeningPtt);
+    assert!(matches!(
+        engine.handle_wake_from_suspend(),
+        Some(AuthorizedEffect::AbortNoSideEffects {
+            outcome: Outcome::DeviceDisconnected,
+            ..
+        })
+    ));
+    assert_eq!(engine.state(), State::Idle);
+
+    // CommandCopied cancel returns ALREADY_COMMITTED (exit 5).
+    assert!(matches!(
+        engine.evaluate_trigger(Mode::CommandDraft, &snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    engine.handle_stop();
+    let copy = engine.evaluate_pre_staging(ClipboardClass::Restorable);
+    assert!(matches!(copy, AuthorizedEffect::CommandCopy { .. }));
+    assert_eq!(engine.state(), State::CommandCopied);
+    assert_eq!(engine.handle_cancel(), (State::CommandCopied, None, 5));
+
+    // New trigger is accepted cleanly from CommandCopied.
+    assert!(matches!(
+        engine.evaluate_trigger(Mode::Ptt, &snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+}
+
+#[test]
+fn profile_selection_follows_strict_declaration_order() {
+    let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+
+    let foot = window_snap(1, "foot", "cargo test", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &foot) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Code),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    let gh = window_snap(2, "firefox", "Bongbetic/vold - GitHub", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &gh) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Code),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    let claude = window_snap(3, "chromium", "Claude", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &claude) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Prompt),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    let obs = window_snap(4, "obsidian", "Notes", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &obs) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Document),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    // Command --from-clipboard always uses Profile::Default.
+    match engine.evaluate_trigger_for_command_clip(
+        &foot,
+        CommandClipboardProbe::Ready {
+            text_tokens: 10,
+            max_tokens: 500,
+        },
+    ) {
+        AuthorizedEffect::StartCapture { profile, .. } => assert_eq!(profile, Profile::Default),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn irreversible_latches_survive_focus_bounce_and_transient_privacy() {
+    let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+    let a = window_snap(1, "obsidian", "Draft", "eDP-1");
+    let b = window_snap(2, "foot", "other", "eDP-1");
+    let secret = window_snap(3, "org.keepassxc.KeePassXC", "Vault", "eDP-1");
+
+    // A -> B -> A must remain focus_invalidated.
+    engine.evaluate_trigger(Mode::Ptt, &a);
+    engine.on_session_update(&b);
+    engine.on_session_update(&a);
+    assert!(engine.latches().unwrap().focus_invalidated);
+    assert!(matches!(
+        engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::CopyRecovery { .. }
+    ));
+
+    // Protected clipboard blocks recovery copy.
+    engine.evaluate_trigger(Mode::Ptt, &a);
+    engine.on_session_update(&b);
+    assert!(matches!(
+        engine.evaluate_pre_staging(ClipboardClass::Protected),
+        AuthorizedEffect::AbortNoSideEffects {
+            outcome: Outcome::RecoveryBlockedRichClipboard,
+            ..
+        }
+    ));
+
+    // Transient sensitive window latches sensitive AND focus_invalidated -> FocusChangedDiscarded.
+    engine.evaluate_trigger(Mode::Ptt, &a);
+    engine.on_session_update(&secret);
+    engine.on_session_update(&a);
+    let latches = engine.latches().unwrap();
+    assert!(latches.sensitive);
+    assert!(latches.focus_invalidated);
+    assert!(matches!(
+        engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::AbortNoSideEffects {
+            outcome: Outcome::FocusChangedDiscarded,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn surface_ambiguity_gate_and_allowlisted_popup_rules() {
+    let mut cfg = PolicyConfig::reference_default();
+    cfg.layer_ignore_namespaces = vec!["dms-bar".into(), "polkit-agent".into()];
+    cfg.layer_allow_namespaces = vec!["launcher".into()];
+    let mut engine = PolicyEngine::new(cfg).unwrap();
+
+    // Ignored non-password layer does not block.
+    let mut ok_snap = window_snap(1, "foot", "zsh", "eDP-1");
+    ok_snap.mapped_layers.push(LayerSurfaceInfo {
+        namespace: "dms-bar".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    });
+    ok_snap.mapped_layers.push(LayerSurfaceInfo {
+        namespace: "vold-overlay".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    });
+    assert!(matches!(
+        engine.evaluate_trigger(Mode::Ptt, &ok_snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    engine.handle_cancel();
+
+    // Password-prompt namespace is NEVER ignored even if configured in layer_ignore_namespaces.
+    let mut pw_snap = window_snap(1, "foot", "zsh", "eDP-1");
+    pw_snap.mapped_layers.push(LayerSurfaceInfo {
+        namespace: "polkit-agent".into(),
+        output: "DP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    });
+    assert_eq!(
+        engine.evaluate_trigger(Mode::Ptt, &pw_snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::NoTargetWindow,
+            exit_code: 1
+        }
+    );
+    assert_eq!(
+        engine.evaluate_trigger(Mode::CommandDraft, &pw_snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::PrivacyBlocked,
+            exit_code: 7
+        }
+    );
+
+    // Allowlisted popup with verifiable focus -> Default profile + sensitive=true.
+    let mut popup_snap = empty_snap("eDP-1");
+    popup_snap.popup_focus_identifiable = true;
+    popup_snap.focused_layer = Some(LayerSurfaceInfo {
+        namespace: "launcher".into(),
+        output: "eDP-1".into(),
+        interactivity: LayerInteractivity::Exclusive,
+    });
+    match engine.evaluate_trigger(Mode::Ptt, &popup_snap) {
+        AuthorizedEffect::StartCapture {
+            profile,
+            sensitive,
+            destination,
+            ..
+        } => {
+            assert_eq!(profile, Profile::Default);
+            assert!(sensitive);
+            assert!(matches!(
+                destination,
+                TargetDestination::AllowlistedPopup { .. }
+            ));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    // CommandDraft is blocked on allowlisted popups (always sensitive).
+    assert_eq!(
+        engine.evaluate_trigger(Mode::CommandDraft, &popup_snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::PrivacyBlocked,
+            exit_code: 7
+        }
+    );
+
+    // Q-004b fallback when popup_focus_identifiable is false.
+    popup_snap.popup_focus_identifiable = false;
+    assert_eq!(
+        engine.evaluate_trigger(Mode::Ptt, &popup_snap),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::NoTargetWindow,
+            exit_code: 1
+        }
+    );
+}
+
+#[test]
+fn terminal_multiline_and_as12_rich_clipboard_fallback() {
+    let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+    let term = window_snap(5, "foot", "nvim", "eDP-1");
+
+    // Restorable clipboard + terminal multiline -> CtrlShiftV paste.
+    engine.evaluate_trigger(Mode::Ptt, &term);
+    let eff = engine.evaluate_pre_staging_with_context(&PreStagingContext {
+        clipboard_class: ClipboardClass::Restorable,
+        direct_type_available: true,
+        text_has_newlines: true,
+        live_snapshot: Some(term.clone()),
+        command_clipboard_changed: false,
+    });
+    assert!(matches!(
+        eff,
+        AuthorizedEffect::StageAndPaste {
+            shortcut: PasteShortcut::CtrlShiftV,
+            ..
+        }
+    ));
+    let _ = engine.evaluate_pre_paste_live(false);
+
+    // AS-12: Protected clipboard + terminal multiline -> direct type with flatten_newlines=true.
+    engine.evaluate_trigger(Mode::Ptt, &term);
+    let eff = engine.evaluate_pre_staging_with_context(&PreStagingContext {
+        clipboard_class: ClipboardClass::Protected,
+        direct_type_available: true,
+        text_has_newlines: true,
+        live_snapshot: Some(term),
+        command_clipboard_changed: false,
+    });
+    assert!(matches!(
+        eff,
+        AuthorizedEffect::DirectType {
+            flatten_newlines: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pre_paste_gate_matches_all_srs_req_inj_05_cases() {
+    for case in fixtures::pre_paste_precedence_cases() {
+        let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+        let snap = window_snap(1, "obsidian", "Doc", "eDP-1");
+        engine.evaluate_trigger(Mode::Ptt, &snap);
+        assert!(matches!(
+            engine.evaluate_pre_staging(ClipboardClass::Restorable),
+            AuthorizedEffect::StageAndPaste { .. }
+        ));
+        if case.input.cancel_requested {
+            engine.handle_cancel();
+        }
+        if case.input.focus_invalidated {
+            engine.on_session_update(&window_snap(2, "foot", "Other", "eDP-1"));
+        }
+        if case.input.sensitive {
+            engine.on_session_update(&window_snap(3, "bitwarden", "Vault", "eDP-1"));
+        }
+        if case.input.target_lost {
+            let mut layer_snap = window_snap(1, "obsidian", "Doc", "eDP-1");
+            layer_snap.mapped_layers.push(LayerSurfaceInfo {
+                namespace: "polkit".into(),
+                output: "eDP-1".into(),
+                interactivity: LayerInteractivity::Exclusive,
+            });
+            engine.on_session_update(&layer_snap);
+        }
+        let actual = engine.evaluate_pre_paste_live(case.input.ownership_lost);
+        assert_eq!(actual, case.expected, "case {}", case.name);
+        assert_eq!(
+            engine.is_pending_restore(),
+            actual.action == ClipboardAction::EmitPasteAndPendingRestore
+        );
+    }
+}
+
+#[test]
+fn per_chunk_gate_and_command_clip_guards() {
+    let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+    let secret = window_snap(1, "bitwarden", "Vault", "eDP-1");
+
+    // Sensitive direct type aborted by cancel after 2 chunks -> PartialTypingCancelled (exit 6).
+    engine.evaluate_trigger(Mode::Ptt, &secret);
+    assert!(matches!(
+        engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::DirectType { .. }
+    ));
+    assert_eq!(engine.evaluate_next_chunk(0), ChunkGateDecision::Continue);
+    assert_eq!(engine.evaluate_next_chunk(2), ChunkGateDecision::Continue);
+    assert_eq!(engine.handle_cancel(), (State::TypingInProgress, None, 6));
+    assert_eq!(
+        engine.evaluate_next_chunk(2),
+        ChunkGateDecision::Abort {
+            outcome: Outcome::PartialTypingCancelled,
+            exit_code: 6
+        }
+    );
+
+    // Command clip pre-recording guards.
+    let ok = window_snap(2, "obsidian", "Doc", "eDP-1");
+    assert_eq!(
+        engine.evaluate_trigger_for_command_clip(&ok, CommandClipboardProbe::Empty),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::CommandEmptyClipboard,
+            exit_code: 1
+        }
+    );
+    assert_eq!(
+        engine.evaluate_trigger_for_command_clip(&ok, CommandClipboardProbe::NonText),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::CommandNonTextClipboard,
+            exit_code: 1
+        }
+    );
+    assert_eq!(
+        engine.evaluate_trigger_for_command_clip(&ok, CommandClipboardProbe::Sensitive),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::CommandBlockedSensitiveClipboard,
+            exit_code: 7
+        }
+    );
+    assert_eq!(
+        engine.evaluate_trigger_for_command_clip(
+            &ok,
+            CommandClipboardProbe::Ready {
+                text_tokens: 600,
+                max_tokens: 500
+            }
+        ),
+        AuthorizedEffect::RejectTrigger {
+            outcome: Outcome::SelectionTooLarge,
+            exit_code: 1
+        }
+    );
+
+    // Clipboard change before CommandCopy aborts cleanly.
+    assert!(PolicyEngine::needs_pending_restore_flush(Mode::CommandClip));
+    assert!(!PolicyEngine::needs_pending_restore_flush(Mode::Ptt));
+    assert!(!PolicyEngine::needs_pending_restore_flush(Mode::Toggle));
+    assert!(!PolicyEngine::needs_pending_restore_flush(Mode::CommandDraft));
+    assert!(matches!(
+        engine.evaluate_trigger_for_command_clip(
+            &ok,
+            CommandClipboardProbe::Ready {
+                text_tokens: 10,
+                max_tokens: 500
+            }
+        ),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    assert!(matches!(
+        engine.evaluate_pre_staging_with_context(&PreStagingContext {
+            clipboard_class: ClipboardClass::Restorable,
+            direct_type_available: true,
+            text_has_newlines: false,
+            live_snapshot: None,
+            command_clipboard_changed: true,
+        }),
+        AuthorizedEffect::AbortNoSideEffects {
+            outcome: Outcome::CommandAbortedClipboardChanged,
+            ..
+        }
+    ));
+}
