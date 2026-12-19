@@ -1,0 +1,67 @@
+{
+  "digest": "203d392728627015997390afcca6cf32c4dc431f91fb9adaa134cc95f14fbab9",
+  "git_revision": "a6c79b93105ea77ceb3c72856ad9291cc968d23e",
+  "host": {
+    "dms": "dms v2.2.0 (Quickshell 0.3.2)",
+    "niri": "niri 26.04 (unknown commit)",
+    "os": "Void Linux x86_64 glibc",
+    "physical_outputs": [
+      "eDP-1"
+    ]
+  },
+  "live_quickshell": {
+    "run_a_live_daemon": {
+      "focus_unchanged": true,
+      "overlay_interactivity": "None",
+      "overlay_layer": "Overlay",
+      "overlay_mapped": true,
+      "overlay_output": "eDP-1",
+      "qml_errors": 0
+    },
+    "run_b_replay_normal": {
+      "focus_unchanged": true,
+      "overlay_interactivity": "None",
+      "overlay_layer": "Overlay",
+      "overlay_mapped": true,
+      "qml_errors": 0,
+      "reconnected": true
+    },
+    "run_b_replay_reduced_motion": {
+      "focus_unchanged": true,
+      "overlay_interactivity": "None",
+      "overlay_layer": "Overlay",
+      "overlay_mapped": true,
+      "qml_errors": 0,
+      "reconnected": true
+    }
+  },
+  "measured_at": "2026-12-19",
+  "prototype_sha256": "23fd070f772fce5422984896e658952424dcf897e78206c6ebca869b1bedf6a4",
+  "provenance": {
+    "live_quickshell_single_monitor": [
+      "AT-12",
+      "AT-29",
+      "AT-30",
+      "AT-47",
+      "AT-53"
+    ],
+    "note": "Host has one physical monitor (eDP-1, 1.0x); dual-monitor 1.0x/1.5x and DP-1 routing verified via EventReducer.js replay fixtures alongside live Quickshell 0.3.2 + Niri 26.04 execution."
+  },
+  "replay_summary": {
+    "dual_monitor_routing_outputs": [
+      "eDP-1",
+      "DP-1"
+    ],
+    "outcomes": 30,
+    "transients": 3,
+    "warmup_cleared_by_complete": true
+  },
+  "results": {
+    "AT-12": "pass",
+    "AT-29": "pass",
+    "AT-30": "pass",
+    "AT-47": "pass",
+    "AT-53": "pass"
+  },
+  "schema": 1
+}
