@@ -705,3 +705,29 @@ fn m2_privacy_profiles_surface_ambiguity_and_command_clip_abort() {
         Some(Outcome::PasteDispatched)
     );
 }
+
+#[test]
+fn telemetry_reports_redacted_active_target() {
+    use vold::ipc::ControlHandler;
+
+    let mut d = make_daemon(
+        win_snap(47, "antigravity-app", "SECRET_TITLE_DO_NOT_LEAK", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    let resp = d.handle_request(req(ControlRequestWire::Telemetry {}));
+    let encoded = serde_json::to_string(&resp).unwrap();
+    assert!(!encoded.contains("SECRET_TITLE_DO_NOT_LEAK"));
+    match resp.as_wire() {
+        ControlResponseWire::Success {
+            data: Some(data), ..
+        } => {
+            let target = data.get("target").expect("target field present");
+            assert_eq!(target["ready"], serde_json::json!(true));
+            assert_eq!(target["kind"], serde_json::json!("window"));
+            assert_eq!(target["app_id"], serde_json::json!("antigravity-app"));
+            assert_eq!(target["paste_shortcut"], serde_json::json!("ctrl+v"));
+            assert_eq!(target["is_terminal"], serde_json::json!(false));
+        }
+        _ => panic!("expected telemetry success with data"),
+    }
+}

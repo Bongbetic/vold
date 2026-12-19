@@ -317,8 +317,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         });
     let session = niri_client
         .as_ref()
-        .and_then(|c| c.snapshot().ok())
-        .map(SessionCache::from_snapshot)
+        .map(|c| c.cache().clone())
         .unwrap_or_else(|| SessionCache::new(false));
 
     let mut ptt = EvdevPttSource::new(config.to_ptt_config()).ok();
@@ -419,9 +418,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     None
                 };
                 if let Ok(client) = NiriSessionClient::connect(cfg) {
-                    if let Ok(snap) = client.snapshot() {
-                        daemon.session = SessionCache::from_snapshot(snap);
-                    }
+                    daemon.session = client.cache().clone();
                     niri_client = Some(client);
                 }
             }

@@ -23,6 +23,7 @@ fn temp_socket_path(label: &str) -> PathBuf {
 struct MockNiriServer {
     path: PathBuf,
     event_tx: mpsc::Sender<Value>,
+    windows: Arc<Mutex<Value>>,
     layers: Arc<Mutex<Value>>,
     handle: Option<thread::JoinHandle<()>>,
     stop: Arc<Mutex<bool>>,
@@ -46,6 +47,8 @@ impl MockNiriServer {
 
         let (event_tx, event_rx) = mpsc::channel::<Value>();
         let event_rx = Arc::new(Mutex::new(event_rx));
+        let windows = Arc::new(Mutex::new(windows));
+        let windows_ref = Arc::clone(&windows);
         let layers = Arc::new(Mutex::new(initial_layers));
         let layers_ref = Arc::clone(&layers);
         let stop = Arc::new(Mutex::new(false));
@@ -67,7 +70,9 @@ impl MockNiriServer {
                         let req = line.trim();
                         let reply = match req {
                             "\"Workspaces\"" => json!({ "Ok": { "Workspaces": workspaces } }),
-                            "\"Windows\"" => json!({ "Ok": { "Windows": windows } }),
+                            "\"Windows\"" => {
+                                json!({ "Ok": { "Windows": *windows_ref.lock().unwrap() } })
+                            }
                             "\"FocusedWindow\"" => {
                                 json!({ "Ok": { "FocusedWindow": focused_window } })
                             }
@@ -108,10 +113,15 @@ impl MockNiriServer {
         Self {
             path,
             event_tx,
+            windows,
             layers,
             handle: Some(handle),
             stop,
         }
+    }
+
+    fn set_windows(&self, windows: Value) {
+        *self.windows.lock().unwrap() = windows;
     }
 
     fn push_event(&self, event: Value) {
@@ -433,5 +443,115 @@ fn ptt_filter_handles_missing_hotplug_disconnect_repeats_and_wake() {
     assert_eq!(
         filter.handle_key_event("/dev/input/event5", f13, 1),
         Some(PttEvent::Pressed)
+    );
+}
+
+#[test]
+fn niri_client_emits_windows_changed_and_self_heals_unknown_focus_id() {
+    let server = MockNiriServer::start(
+        "win-sync",
+        json!([{ "id": 1, "output": "eDP-1", "is_focused": true }]),
+        json!([
+            { "id": 10, "app_id": "foot", "title": "term", "workspace_id": 1, "is_focused": true },
+            { "id": 47, "app_id": "antigravity-app", "title": "Antigravity", "workspace_id": 1, "is_focused": false }
+        ]),
+        json!({ "id": 10, "app_id": "foot", "title": "term", "workspace_id": 1, "is_focused": true }),
+        json!({ "name": "eDP-1" }),
+        json!([]),
+    );
+    let mut cfg = NiriClientConfig::new(server.path.clone());
+    cfg.layer_poll_interval = None;
+    let mut client = NiriSessionClient::connect(cfg).expect("connect mock niri");
+    let mut daemon_cache = client.cache().clone();
+
+    // Switching to pre-existing unfocused window resolves immediately from cloned cache.
+    server.push_event(json!({ "WindowFocusChanged": { "id": 47 } }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if let Some(upd) = client.next_update().unwrap() {
+            daemon_cache.apply_update(upd);
+            if daemon_cache
+                .snapshot()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.id == 47)
+            {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        daemon_cache
+            .snapshot()
+            .focused_window
+            .as_ref()
+            .and_then(|w| w.app_id.as_deref()),
+        Some("antigravity-app")
+    );
+
+    // WindowsChanged replaces the window list on daemon_cache too.
+    server.push_event(json!({
+        "WindowsChanged": {
+            "windows": [
+                { "id": 47, "app_id": "antigravity-app", "title": "Antigravity", "workspace_id": 1, "is_focused": false },
+                { "id": 55, "app_id": "com.mitchellh.ghostty", "title": "ghostty", "workspace_id": 1, "is_focused": true }
+            ]
+        }
+    }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if let Some(upd) = client.next_update().unwrap() {
+            daemon_cache.apply_update(upd);
+            if daemon_cache
+                .snapshot()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.id == 55)
+            {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        daemon_cache
+            .snapshot()
+            .focused_window
+            .as_ref()
+            .and_then(|w| w.app_id.as_deref()),
+        Some("com.mitchellh.ghostty")
+    );
+
+    // WindowFocusChanged for an unseen id triggers a self-healing Windows query.
+    server.set_windows(json!([
+        { "id": 47, "app_id": "antigravity-app", "title": "Antigravity", "workspace_id": 1, "is_focused": false },
+        { "id": 99, "app_id": "code", "title": "Editor", "workspace_id": 1, "is_focused": true }
+    ]));
+    server.push_event(json!({ "WindowFocusChanged": { "id": 99 } }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut saw_windows_changed = false;
+    while Instant::now() < deadline {
+        if let Some(upd) = client.next_update().unwrap() {
+            if matches!(upd, SessionUpdate::WindowsChanged(_)) {
+                saw_windows_changed = true;
+            }
+            daemon_cache.apply_update(upd);
+            if daemon_cache
+                .snapshot()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.id == 99)
+            {
+                break;
+            }
+        }
+    }
+    assert!(saw_windows_changed);
+    assert_eq!(
+        daemon_cache
+            .snapshot()
+            .focused_window
+            .as_ref()
+            .and_then(|w| w.app_id.as_deref()),
+        Some("code")
     );
 }

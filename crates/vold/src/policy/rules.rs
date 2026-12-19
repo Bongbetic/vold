@@ -75,10 +75,10 @@ pub fn is_ignored_layer(config: &PolicyConfig, namespace: &str) -> bool {
 }
 
 pub fn is_terminal_app(config: &PolicyConfig, app_id: &str) -> bool {
-    config
-        .terminal_app_ids
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(app_id))
+    let tail = app_id.rsplit('.').next().unwrap_or(app_id);
+    config.terminal_app_ids.iter().any(|id| {
+        id.eq_ignore_ascii_case(app_id) || (!id.contains('.') && id.eq_ignore_ascii_case(tail))
+    })
 }
 
 pub fn is_sensitive_window(

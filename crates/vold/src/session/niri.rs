@@ -152,6 +152,7 @@ pub struct NiriSessionClient {
     config: NiriClientConfig,
     cache: SessionCache,
     event_reader: Option<BufReader<UnixStream>>,
+    event_line_buf: String,
     ipc_query_count: Arc<AtomicU64>,
     layer_events_seen: bool,
     last_layer_poll: Option<Instant>,
@@ -168,6 +169,7 @@ impl NiriSessionClient {
             cache: SessionCache::new(config.popup_focus_identifiable),
             config,
             event_reader: None,
+            event_line_buf: String::new(),
             ipc_query_count,
             layer_events_seen: false,
             last_layer_poll: None,
@@ -200,6 +202,7 @@ impl NiriSessionClient {
         }
         self.config.socket_path = new_socket.clone();
         self.event_reader = None;
+        self.event_line_buf.clear();
         self.pending_updates.clear();
         self.layer_events_seen = false;
         self.last_layer_poll = None;
@@ -320,9 +323,21 @@ impl NiriSessionClient {
             return Err(SessionError::Disconnected);
         }
         let _ = parse_ok_field(&ack, "EventStream")?;
+        let _ = reader.get_ref().set_nonblocking(true);
+        self.event_line_buf.clear();
         self.event_reader = Some(reader);
 
         Ok(snapshot)
+    }
+
+    fn query_windows(&self, socket_path: &Path) -> Result<Vec<WindowInfo>, SessionError> {
+        let windows_val = self.send_query(socket_path, "Windows")?;
+        let raw_windows: Vec<NiriWindow> = serde_json::from_value(windows_val)
+            .map_err(|_| SessionError::Protocol("invalid Windows payload".into()))?;
+        Ok(raw_windows
+            .into_iter()
+            .map(|w| to_window_info(w, &self.cache.workspace_outputs))
+            .collect())
     }
 
     fn query_layers(&self, socket_path: &Path) -> Result<Vec<LayerSurfaceInfo>, SessionError> {
@@ -410,7 +425,7 @@ impl NiriSessionClient {
                             to_window_info(w, &ws_map)
                         })
                         .collect();
-                    self.cache.set_windows(windows);
+                    updates.push(SessionUpdate::WindowsChanged(windows));
                     if focused_id.is_some() {
                         updates.push(SessionUpdate::WindowFocusChanged(focused_id));
                     }
@@ -437,6 +452,14 @@ impl NiriSessionClient {
         }
         if let Some(focus_ev) = obj.get("WindowFocusChanged") {
             let id = focus_ev.get("id").and_then(Value::as_u64);
+            if let Some(win_id) = id {
+                if !self.cache.has_window(win_id) {
+                    let socket = self.config.socket_path.clone();
+                    if let Ok(windows) = self.query_windows(&socket) {
+                        updates.push(SessionUpdate::WindowsChanged(windows));
+                    }
+                }
+            }
             updates.push(SessionUpdate::WindowFocusChanged(id));
         }
         if let Some(layers_ev) = obj.get("LayersChanged") {
@@ -482,14 +505,18 @@ impl SessionSource for NiriSessionClient {
         let Some(reader) = self.event_reader.as_mut() else {
             return Ok(None);
         };
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match reader.read_line(&mut self.event_line_buf) {
             Ok(0) => {
                 self.event_reader = None;
+                self.event_line_buf.clear();
                 self.cache.apply_update(SessionUpdate::SessionDisconnected);
                 Ok(Some(SessionUpdate::SessionDisconnected))
             }
             Ok(_) => {
+                if !self.event_line_buf.ends_with('\n') {
+                    return Ok(None);
+                }
+                let line = std::mem::take(&mut self.event_line_buf);
                 let mut updates = self.parse_event_line(&line)?;
                 if updates.is_empty() {
                     Ok(None)
@@ -503,6 +530,7 @@ impl SessionSource for NiriSessionClient {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
             Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
                 self.event_reader = None;
+                self.event_line_buf.clear();
                 self.cache.apply_update(SessionUpdate::SessionDisconnected);
                 Ok(Some(SessionUpdate::SessionDisconnected))
             }

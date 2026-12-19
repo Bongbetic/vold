@@ -6,7 +6,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1) (CLOSED)
 - Active tickets: **None — all v1 tickets (`#2`–`#21`) and parent spec `#1` are CLOSED.** `bong/spec-1` is fast-forward merged into `main` at `23b0111`.
-- Current milestone / goal: **V.O.L.D v1.1.0** — adds live 30 Hz `audio_level` RMS waveform streaming, fail-closed DMS launcher dictation (`dms:launcher` / `dms:spotlight`), backward-compatible IPC (`dict/snippet list`, `config get/set`, redacted `outcomes list`, `telemetry`, `doctor --json`), DMS `v2.2.1` composite plugin (`voldStatusBar`), and standalone `vold-dashboard` / `tray-shell.qml`. `v1.0.0` remains published with all 8 Void Linux + model bundle assets.
+- Current milestone / goal: **V.O.L.D v1.1.1** — fixes Niri window-cache sync for pre-existing windows (e.g. `antigravity-app`) via full `SessionCache` clone, `SessionUpdate::WindowsChanged`, and self-healing `Windows` re-query; switches Niri `EventStream` to non-blocking buffered reads for smooth ~30 Hz `audio_level` streaming; adds reverse-DNS terminal matching (`com.mitchellh.ghostty` → `ghostty`) and redacted `telemetry.data.target`. Builds on `v1.1.0` (DMS `v2.2.1` composite plugin `voldStatusBar`, standalone `vold-dashboard` / `tray-shell.qml`, fail-closed launcher dictation) and `v1.0.0` (all 8 Void Linux + model bundle assets).
 
 ## Architecture Snapshot
 

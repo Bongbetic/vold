@@ -1250,6 +1250,49 @@ where
                     .iter()
                     .any(|ns| ns == "dms:launcher" || ns == "dms:spotlight");
                 let gpu = query_gpu_vram_once();
+                let snap = self.session.snapshot();
+                let pcfg = self.policy.config();
+                let target = if let Some(layer) =
+                    crate::policy::resolve_allowlisted_popup(pcfg, &snap)
+                {
+                    json!({
+                        "ready": true,
+                        "kind": "popup",
+                        "app_id": layer.namespace,
+                        "paste_shortcut": "direct_type",
+                        "is_terminal": false,
+                    })
+                } else if let Some(win) = snap.focused_window.as_ref() {
+                    if !crate::policy::has_ambiguous_layer_for_window(pcfg, &snap) {
+                        let is_terminal = win
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|id| crate::policy::is_terminal_app(pcfg, id));
+                        json!({
+                            "ready": true,
+                            "kind": "window",
+                            "app_id": win.app_id,
+                            "paste_shortcut": if is_terminal { "ctrl+shift+v" } else { "ctrl+v" },
+                            "is_terminal": is_terminal,
+                        })
+                    } else {
+                        json!({
+                            "ready": false,
+                            "kind": "none",
+                            "app_id": null,
+                            "paste_shortcut": null,
+                            "is_terminal": false,
+                        })
+                    }
+                } else {
+                    json!({
+                        "ready": false,
+                        "kind": "none",
+                        "app_id": null,
+                        "paste_shortcut": null,
+                        "is_terminal": false,
+                    })
+                };
                 ok_data_response(
                     self.policy.state(),
                     self.policy.active_utterance_id(),
@@ -1262,6 +1305,7 @@ where
                         "ptt_device_match": self.config.general.ptt_device_match,
                         "allow_dms_launcher": allow_dms_launcher,
                         "gpu": gpu,
+                        "target": target,
                     })),
                 )
             }

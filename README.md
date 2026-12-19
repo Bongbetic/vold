@@ -1,6 +1,14 @@
-# V.O.L.D — Void Oriented Linux Dictation
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.png" />
+    <img alt="Bongbetic" src="assets/wordmark-light.png" width="300" />
+  </picture>
+  <h1><code>V.O.L.D</code> — Void Oriented Linux Dictation</h1>
+  <p>Offline-first, CUDA-accelerated English voice dictation, cleanup, and command daemon for <strong>Void Linux</strong> (<code>x86_64</code>, Niri, PipeWire, user <code>runit</code>).</p>
+</div>
 
-Offline-first, CUDA-accelerated English voice dictation, cleanup, and command daemon for **Void Linux** (`x86_64`, Niri, PipeWire, user `runit`).
+**[V.O.L.D v1.1.1](https://github.com/Bongbetic/vold/releases/tag/v1.1.1)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 - **Zero runtime network calls:** all speech recognition (Parakeet TDT 0.6B v2 FP16), VAD (Silero v5.1.2), and LLM cleanup/command formatting (Qwen2.5-1.5B-Instruct Q4_K_M) execute locally.
 - **Privacy-first:** enforces focus lock, privacy latches (blacklisted apps/titles, secret clipboard MIME hints), private `0700`/`0600` directories and sockets, and never logs raw transcripts or keystrokes.
@@ -16,9 +24,9 @@ Offline-first, CUDA-accelerated English voice dictation, cleanup, and command da
 
 ---
 
-## 1. Install the Void Linux Package (`v1.1.0`)
+## 1. Install the Void Linux Package (`v1.1.1`)
 
-Download `vold-1.1.0_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.0` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.0), verify checksums, and install via `xbps-install`:
+Download `vold-1.1.1_1.x86_64.xbps`, `x86_64-repodata`, and `SHA256SUMS` from the [`v1.1.1` GitHub Release](https://github.com/Bongbetic/vold/releases/tag/v1.1.1), verify checksums, and install via `xbps-install`:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -182,3 +190,7 @@ Common CLI commands:
 - **Private state:** Runtime sockets (`ctl.sock`, `events.sock`) are `0600` under `0700` `$XDG_RUNTIME_DIR/vold`; model files, config, and logs live under `0700`/`0600` user paths.
 - **No transcript logging:** Raw audio, transcripts, keystrokes, clipboard payloads, and window titles are never logged.
 - **Third-party licenses:** Parakeet TDT 0.6B v2 is CC-BY-4.0, Qwen2.5-1.5B-Instruct is Apache-2.0, Silero VAD / ONNX Runtime / `llama.cpp` are MIT, and NVIDIA CUDA/cuDNN runtime libraries are subject to the NVIDIA CUDA and cuDNN End User License Agreements.
+
+---
+
+Built by [Bongbetic](https://github.com/Bongbetic).

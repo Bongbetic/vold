@@ -38,6 +38,7 @@ pub struct SessionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionUpdate {
     Snapshot(SessionSnapshot),
+    WindowsChanged(Vec<WindowInfo>),
     WindowFocusChanged(Option<u64>),
     WindowOpenedOrChanged(WindowInfo),
     WindowClosed(u64),
@@ -112,6 +113,10 @@ impl SessionCache {
             .map(String::as_str)
     }
 
+    pub fn has_window(&self, id: u64) -> bool {
+        self.windows.contains_key(&id)
+    }
+
     pub fn set_windows(&mut self, windows: Vec<WindowInfo>) {
         self.windows.clear();
         for window in windows {
@@ -132,6 +137,9 @@ impl SessionCache {
                 self.focused_layer = snapshot.focused_layer;
                 self.popup_focus_identifiable = snapshot.popup_focus_identifiable;
                 self.connected = true;
+            }
+            SessionUpdate::WindowsChanged(windows) => {
+                self.set_windows(windows);
             }
             SessionUpdate::WindowFocusChanged(id) => {
                 self.focused_window_id = id;

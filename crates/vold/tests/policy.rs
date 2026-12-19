@@ -615,3 +615,42 @@ fn v11_launcher_dictation_allows_sole_mapped_launcher_and_blocks_password_or_loc
         }
     ));
 }
+
+#[test]
+fn reverse_dns_terminal_app_id_uses_ctrl_shift_v() {
+    let config = PolicyConfig::reference_default();
+    assert!(vold::policy::is_terminal_app(
+        &config,
+        "com.mitchellh.ghostty"
+    ));
+    assert!(vold::policy::is_terminal_app(&config, "ghostty"));
+    assert!(!vold::policy::is_terminal_app(&config, "antigravity-app"));
+
+    let mut term_engine = PolicyEngine::new(config.clone()).unwrap();
+    let term_snap = window_snap(55, "com.mitchellh.ghostty", "shell", "eDP-1");
+    assert!(matches!(
+        term_engine.evaluate_trigger(Mode::Ptt, &term_snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    assert!(matches!(
+        term_engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::StageAndPaste {
+            shortcut: PasteShortcut::CtrlShiftV,
+            ..
+        }
+    ));
+
+    let mut app_engine = PolicyEngine::new(config).unwrap();
+    let app_snap = window_snap(47, "antigravity-app", "Antigravity", "eDP-1");
+    assert!(matches!(
+        app_engine.evaluate_trigger(Mode::Ptt, &app_snap),
+        AuthorizedEffect::StartCapture { .. }
+    ));
+    assert!(matches!(
+        app_engine.evaluate_pre_staging(ClipboardClass::Restorable),
+        AuthorizedEffect::StageAndPaste {
+            shortcut: PasteShortcut::CtrlV,
+            ..
+        }
+    ));
+}
