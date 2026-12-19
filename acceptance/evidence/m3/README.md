@@ -1,7 +1,7 @@
 # M3 `VoldStatusBar` Live Overlay Evidence (`#21` M3 Gate)
 
 - **Date:** 2026-12-19
-- **Tested Revision:** `a6c79b93105ea77ceb3c72856ad9291cc968d23e` (`bong/spec-1`)
+- **Tested Revision:** `12387e6920987f1f3e377d6eb2778d3aefaabc89` (`bong/spec-1`)
 - **Approved Prototype SHA-256:** `23fd070f772fce5422984896e658952424dcf897e78206c6ebca869b1bedf6a4` (matches `docs/design.md`)
 - **Reference Host:** Void Linux `x86_64` glibc, `niri 26.04`, `dms v2.2.0` (`Quickshell 0.3.2`), physical output `eDP-1` (`1920x1080 @ 1.0x`)
 - **Privacy (R4):** Zero raw transcripts, clipboard contents, window titles, or raw keystrokes recorded.
@@ -25,4 +25,4 @@
 - `./acceptance/m3/verify.sh --replay`: `{"ok": true, "outcomes": 30, "transients": 3, "warmupClearedByComplete": true}`
 - `./acceptance/m3/verify.sh --self-test`: `5/5` passed (`AT-12` reconnect + `sensitive` masking, `AT-29` `Formatting 1/3..3/3`, `AT-30` all 30 outcomes + durations + accents + `Fallback` badge, `AT-47` independent `COLD_WARMUP` clear, `AT-53` cross-monitor `DP-1` routing).
 - **Single-Monitor Note:** Host has one physical monitor (`eDP-1`, `1.0x`); dual-monitor `1.0x`/`1.5x` and `DP-1` routing (`AT-12` / `AT-53`) are verified via `EventReducer.js` replay fixtures alongside live `Quickshell 0.3.2` + `Niri 26.04` execution.
-- **Release Gate Status:** `#21` combined `acceptance/evidence/release/evidence.json` awaits `#9` (isolated M1 hardware/corpus closure).
+- **Release Gate Status:** Combined `#21` release bundle verified at [`../release/evidence.json`](../release/evidence.json) (`release_pass: true`).

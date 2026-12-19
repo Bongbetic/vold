@@ -5,8 +5,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 ## Active Focus
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1)
-- Active tickets: `#9` and `#21` (combined release bundle only) open. **`#18` (M2) verified green (`m2_pass: true`, `83/83`, owner accepted `AT-41`) and M3 live overlay verified green (`m3_pass: true`, `5/5`).** `#2`–`#8` closed; `#10`–`#20` implemented and verified on `bong/spec-1`.
-- Current milestone / goal: **Both M2 (`acceptance/evidence/m2/`) and M3 (`acceptance/evidence/m3/`) live gates PASS on the Void RTX 2050 host.** Only `#9` (isolated M1 `unshare --net` benchmark + corpus decision) remains before generating the final combined `acceptance/evidence/release/evidence.json` (`#21`).
+- Active tickets: **`#9` (M1 CUDA reference), `#18` (M2 live desktop), M3 live overlay, and `#21` combined release gate are ALL verified PASS on `bong/spec-1` (`release_pass: true`).** Awaiting explicit owner instruction to close remaining GitHub issues (`#9`, `#21`) and merge `bong/spec-1` → `main`.
+- Current milestone / goal: **All V.O.L.D v1 acceptance gates PASS on the Void RTX 2050 host (`OQ-05`, `M1 6/6`, `M2 83/83`, `M3 5/5`, combined `#21` release gate `release_pass: true`).**
 
 ## Architecture Snapshot
 
@@ -19,6 +19,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Decision Log (ADRs)
 
+- 2026-12-19: M1 CUDA reference benchmark (`#9`, `12387e6`) verified PASS (`reference_pass: true`, `status: "verified"`, private bundle `.bong/handoffs/m1-final-12387e6/evidence.json` SHA-256 `ff1fab6ac056a3133b9946799016d7f5d407bad54bd026d7e8d9e5c8f81367d4`): golden `130/130` (`raw WER 4.1%`), completion `331/331` (`100%`), `AT-33`/`AT-34c` (`450 tok`)/`AT-43a`/`AT-49` (`3,953 ms`)/`AT-22a` (`0 pkt`) PASS, VRAM `2,796.6 MB`, all warm/cold/actual_idle latencies 4x–34x under target. Owner approved `OQ-03` for the 3 CUDA/warm-ASR RSS figures (`active 4,137.2 MB`, `idle daemon 49.9 MB`, `idle tree 1,620.1 MB`). M3 refreshed live on `12387e6` (`m3_pass: true`, `5/5`) and combined `#21` release bundle verified (`release_pass: true`).
 - 2026-12-19: Owner accepted `AT-41` measured Niri 26.04 / `wtype` floor (`8,128.0 ms`) under `OQ-03` / `Q-002` and approved M2 exit (`m2_pass: true`, `83/83`). Live M3 `VoldStatusBar` overlay (`Quickshell 0.3.2` + `Niri 26.04`) fixed a `parent.verticalCenter` null warning (`a6c79b9`), passed live `vold`, reconnect, and `VOLD_REDUCED_MOTION=1` runs with zero QML errors (`m3_pass: true`, `5/5`).
 - 2026-12-19: Live M2 acceptance (`#18`, `acceptance/evidence/m2/`) wired `DaemonPipeline::open_native` into `vold`, fixed `wtype` keymap race (`-s 50` + nonblocking `Event::Send` pumping), clipboard self-read deadlock (`snapshot_restorable` in-memory fast path + bounded `O_NONBLOCK` poll), clean `SIGTERM`/`SIGINT` worker teardown, `AT-44` staged cancel restore, and `AT-40` single-WARN guard. `AT-07b` passed `200/200` runs with `0` fallbacks (`2,665 / 4,096 MiB` VRAM). `AT-41` honestly recorded as `fail` (`8,128 ms` vs `5,000 ms`; `1x wtype 1,000 chars = 4,483 ms` floor on Niri 26.04) pending owner `OQ-03`/`Q-002` decision.
 - 2026-12-19: Stage 2 cleanup remediation (`3aaa09b`) landed (`128/130` clean, `95/130` saved Parakeet ASR, `98/130` co-resident Granite CUDA + `2,258 MiB` peak VRAM). Owner approved building agent-ready M2 code tickets (`#10`, `#12`–`#16`) now while keeping `#9` open for isolated hardware/corpus closure afterward, pausing only at human-only host/UI gates (`#11`, `#17`–`#19`).

@@ -1,6 +1,6 @@
 {
-  "digest": "203d392728627015997390afcca6cf32c4dc431f91fb9adaa134cc95f14fbab9",
-  "git_revision": "a6c79b93105ea77ceb3c72856ad9291cc968d23e",
+  "digest": "1f84a42a53fa981eb63473a51d0aa075321b0cb14d6c10eb4c1833e09d7fd836",
+  "git_revision": "12387e6920987f1f3e377d6eb2778d3aefaabc89",
   "host": {
     "dms": "dms v2.2.0 (Quickshell 0.3.2)",
     "niri": "niri 26.04 (unknown commit)",
