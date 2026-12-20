@@ -107,7 +107,10 @@ cleanup() {
         wait "$runsv_pid" >/dev/null 2>&1 || true
     fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 owns_runsv=1
 runsv "$service" 9>&- &
@@ -116,7 +119,7 @@ runsv_pid=$!
 attach_rc=0
 attach_session || attach_rc=$?
 
-if [ "$owns_runsv" -eq 0 ]; then
+if [ "$attach_rc" -ne 0 ] || [ "$owns_runsv" -eq 0 ]; then
     exit "$attach_rc"
 fi
 
