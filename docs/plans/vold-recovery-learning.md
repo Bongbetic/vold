@@ -16,7 +16,7 @@ Keep status, cancel and GUI responsive during faults. Recover without restarting
 ## Evidence and constraints
 On v1.1.3 status answered, doctor took about eight seconds, and vold and vold-asr were present. No crash reproduced. Control reads block the owner, GPU queries lack a deadline, failed native open leaves no pipeline, disconnected inference drops the receiver without restoring the pipeline, and shutdown waits on launch channels. Verify each with fault injection before attributing field incidents. Keep SRS deadlines, CUDA policy, privacy, literal snippets and R1–R8. Use existing approved UI states only.
 Run one worker at a time. Root temporary files, checkout-specific Cargo targets, cache writes and benchmark fixtures under /media/Toto/Documents/bongbetic/vold/target/recovery. Reuse dependencies offline, disable incremental compilation and debug info, avoid copying models, check free space before builds. Keep controller identity and existing records intact.
-Local branch only. No live restart, install or release. Before any later rollout the owner should verify a prior package and private DB backup, rehearse restoration, check doctor, reconnect, dictation and undo on a test session, and stop on any hang, leak or wrong replacement. Disable learning and restore prior package with compatible DB on regression.
+Track work in GitHub issues and deliver a draft pull request for human review. No live restart, install or release. Before any later rollout the owner should verify a prior package and private DB backup, rehearse restoration, check doctor, reconnect, dictation and undo on a test session, and stop on any hang, leak or wrong replacement. Disable learning and restore prior package with compatible DB on regression.
 
 ## Readiness
 
@@ -101,7 +101,7 @@ Local branch only. No live restart, install or release. Before any later rollout
     }
   },
   "omit": {
-    "release": "Local review branch only. No distributable or installed change requested."
+    "release": "Draft pull request only. No distributable or installed change requested."
   }
 }
 ```
@@ -117,11 +117,16 @@ Local branch only. No live restart, install or release. Before any later rollout
 - Review depth: standard
 
 **Scope**
-- Build offline Rust and Python test adapters with JUnit for selected files and exact JSON case sets for gates. Check adapter with Python unittest. Copy reviewed bench.py unchanged to the shared target path before comparisons. Measure five independent batches of 100 status round trips during partial clients against each checkout's own isolated daemon, fixed environment and workload, reporting p95 in ms. No live user socket.
+- Reuse the three listed files from local candidate 02ee5c863faa71971d064bca01497e3163bc3a73 in the assigned checkout. Preserve its 23 tests and add the timeout regression below. Run the full T1 verification against the new checkout. Prior results do not qualify this revision.
+- Keep offline Rust and Python selection, fresh JUnit reports, exact JSON gate cases, private fixtures, redaction and bounded child cleanup. Copy the reviewed bench.py unchanged to the workspace benchmark path before comparing revisions.
+- Use a private daemon for each batch, never a live user socket. The full performance comparison runs on the base and assembled candidate with the same workload and environment.
+
+**Out of Scope**
+- Production changes belong to T2–T6. T7 owns the combined soak and final suite wiring. Extra coverage suggestions alone are follow-ups unless required by the criteria or binding project rules. Report reproducible defects, false passes, unsafe behavior and rule violations as blockers.
 
 **Acceptance Criteria**
-- [ ] AC-1: Adapters reject empty, skipped, failed or incomplete results and propagate tool failures.
-- [ ] AC-2: Benchmark detects a deliberately blocked control loop and emits comparable finite samples.
+- [ ] AC-1: All 23 existing tests pass. Selected Rust and Python runs reject empty, skipped, failed, stale or incomplete results and propagate tool failures. Gate case sets match exactly.
+- [ ] AC-2: The serial fixture demonstrates blocking under partial-client load. The benchmark reports five finite p95 values, each from 100 status exchanges in an isolated batch. A new automated CLI test verifies that --timeout values 0, -1, nan and inf each produce an argument error before daemon startup.
 
 ### Ticket T2: Keep daemon controls responsive
 - Labels: ticket, ready-for-agent
