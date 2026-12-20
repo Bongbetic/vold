@@ -109,6 +109,19 @@ else
   fi
 fi
 
+if require_cmd xdotool; then
+  say "  [OK] Found xdotool (types dictated words into XWayland apps)"
+else
+  say "  [MISSING] xdotool (needed for XWayland typing fallback)"
+  if (( CHECK_ONLY == 0 )); then
+    if confirm "Install xdotool now using sudo xbps-install?"; then
+      sudo xbps-install -Sy xdotool
+    else
+      say "  Skipped xdotool. You can install it later with: sudo xbps-install -Sy xdotool"
+    fi
+  fi
+fi
+
 if (( CHECK_ONLY == 1 )); then
   say ""
   if (( ${#MISSING_TOOLS[@]} == 0 )); then
@@ -273,6 +286,11 @@ header "Step 5/6 — Background service, Niri shortcuts & Status Bar"
 
 if [[ -x "$HOME/.local/service/vold/run" ]]; then
   say "  [OK] Background service already installed at ~/.local/service/vold"
+  if [[ -f /usr/share/vold/sv/vold/run ]] && ! cmp -s /usr/share/vold/sv/vold/run "$HOME/.local/service/vold/run"; then
+    say "  [NOTE] Your ~/.local/service/vold/run differs from /usr/share/vold/sv/vold/run."
+    say "         To update (captures daemon stderr in svlogd), run:"
+    say "           install -m 0755 /usr/share/vold/sv/vold/run ~/.local/service/vold/run"
+  fi
 elif [[ -f /usr/share/vold/sv/vold/run ]]; then
   if confirm "Install the V.O.L.D. background service into ~/.local/service/vold?"; then
     install -d -m 0700 "$HOME/.local/service/vold/log"
@@ -284,6 +302,12 @@ fi
 
 if [[ -f "$HOME/.config/niri/vold.kdl" ]]; then
   say "  [OK] Niri shortcuts already copied to ~/.config/niri/vold.kdl"
+  if [[ -f /usr/share/vold/niri/vold.kdl ]] && ! cmp -s /usr/share/vold/niri/vold.kdl "$HOME/.config/niri/vold.kdl"; then
+    say "  [NOTE] Your ~/.config/niri/vold.kdl differs from /usr/share/vold/niri/vold.kdl."
+    say "         To update (uses vold-session at startup), run:"
+    say "           install -m 0644 /usr/share/vold/niri/vold.kdl ~/.config/niri/vold.kdl"
+    say "         Then reload Niri."
+  fi
 elif [[ -f /usr/share/vold/niri/vold.kdl ]]; then
   if confirm "Copy V.O.L.D. keyboard shortcuts to ~/.config/niri/vold.kdl?"; then
     install -d -m 0755 "$HOME/.config/niri"

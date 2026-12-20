@@ -31,6 +31,7 @@ install -Dm755 "${CARGO_TARGET_DIR}/release/voldctl" "${STAGE_DIR}/usr/bin/voldc
 install -Dm755 "${CARGO_TARGET_DIR}/release/vold-asr" "${STAGE_DIR}/usr/bin/vold-asr"
 install -Dm755 "${CARGO_TARGET_DIR}/release/vold-capture-helper" "${STAGE_DIR}/usr/bin/vold-capture-helper"
 install -Dm755 "${ROOT}/packaging/void/vold-dashboard" "${STAGE_DIR}/usr/bin/vold-dashboard"
+install -Dm755 "${ROOT}/packaging/void/vold-session" "${STAGE_DIR}/usr/bin/vold-session"
 
 install -Dm644 "${ROOT}/packaging/void/udev/99-vold-input.rules" \
     "${STAGE_DIR}/usr/lib/udev/rules.d/99-vold-input.rules"
@@ -81,7 +82,7 @@ echo "==> Creating ${OUT_DIR}/${PKG_FILE}..."
         -s "CUDA-first offline English voice dictation daemon for Void Linux" \
         -H "https://github.com/Bongbetic/vold" \
         -m "soubarna <soubarna@live.in>" \
-        -D "sqlite>=3.40_1 libpipewire>=1.0_1 zlib>=1.2_1 libgcc>=10_1 glibc>=2.36_1 wtype>=0.4_1" \
+        -D "sqlite>=3.40_1 libpipewire>=1.0_1 zlib>=1.2_1 libgcc>=10_1 glibc>=2.36_1 wtype>=0.4_1 xdotool>=3.0_1" \
         --shlib-requires "libsqlite3.so.0 libpipewire-0.3.so.0 libz.so.1 libgcc_s.so.1 libm.so.6 libc.so.6" \
         "$STAGE_DIR"
     xbps-rindex -a "${OUT_DIR}/${PKG_FILE}"

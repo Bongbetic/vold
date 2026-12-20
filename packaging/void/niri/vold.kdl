@@ -1,5 +1,5 @@
 // Reference Niri integration snippet matching SRS v3.6 §8.6.
-spawn-at-startup "voldctl" "attach-session"
+spawn-at-startup "vold-session"
 binds {
     Mod+Shift+V { spawn "voldctl" "toggle"; }
     Mod+Alt+V   { spawn "voldctl" "command" "--draft"; }

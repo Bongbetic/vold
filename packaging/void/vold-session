@@ -1,0 +1,97 @@
+#!/bin/sh
+set -eu
+
+umask 077
+
+export HOME="${HOME:-/home/$(id -un)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    printf 'vold-session: missing XDG_RUNTIME_DIR: %s\n' "$XDG_RUNTIME_DIR" >&2
+    exit 1
+fi
+
+lock_file="$XDG_RUNTIME_DIR/vold-session.lock"
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    exit 0
+fi
+
+service="$HOME/.local/service/vold"
+if [ ! -x "$service/run" ]; then
+    printf 'vold-session: missing or non-executable service script: %s/run\n' "$service" >&2
+    exit 1
+fi
+
+wait_for_session_env() {
+    attempt=0
+    max_attempts=60
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        if [ -n "${NIRI_SOCKET:-}" ] && [ -S "$NIRI_SOCKET" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.5
+    done
+    printf 'vold-session: timed out waiting for NIRI_SOCKET and WAYLAND_DISPLAY\n' >&2
+    return 1
+}
+
+is_externally_supervised() {
+    if [ -e "$service/supervise/ok" ] && sv status "$service" >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+attach_session() {
+    attempt=0
+    max_attempts=60
+    while [ "$attempt" -lt "$max_attempts" ]; do
+        if voldctl attach-session >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ ! -S "$NIRI_SOCKET" ]; then
+            return 1
+        fi
+        if [ -n "${runsv_pid:-}" ] && ! kill -0 "$runsv_pid" 2>/dev/null; then
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.5
+    done
+    printf 'vold-session: timed out waiting for voldctl attach-session\n' >&2
+    return 1
+}
+
+wait_for_session_env
+
+# If Turnstile/runsvdir already supervises ~/.local/service/vold, do not spawn
+# a second runsv and do not shut the external service down on exit.
+if is_externally_supervised; then
+    attach_session
+    exit $?
+fi
+
+runsv_pid=""
+cleanup() {
+    trap - EXIT INT TERM HUP
+    sv -w 5 down "$service" >/dev/null 2>&1 || true
+    if [ -n "$runsv_pid" ]; then
+        kill "$runsv_pid" >/dev/null 2>&1 || true
+        wait "$runsv_pid" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT INT TERM HUP
+
+runsv "$service" &
+runsv_pid=$!
+
+attach_session || true
+
+while [ -S "$NIRI_SOCKET" ] && kill -0 "$runsv_pid" 2>/dev/null; do
+    sleep 1
+done
