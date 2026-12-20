@@ -58,9 +58,6 @@ Item {
         parser: SplitParser {
             onRead: line => root.handleLine(line)
         }
-        onError: {
-            connected = false;
-        }
     }
 
     Timer {

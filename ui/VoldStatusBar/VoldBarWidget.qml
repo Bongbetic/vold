@@ -57,9 +57,6 @@ PluginComponent {
                 root.refreshTelemetry();
             }
         }
-        onError: {
-            connected = false;
-        }
     }
 
     Timer {

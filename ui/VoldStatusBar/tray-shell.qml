@@ -30,9 +30,6 @@ ShellRoot {
                 } catch (err) {}
             }
         }
-        onError: {
-            connected = false;
-        }
     }
 
     Timer {

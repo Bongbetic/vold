@@ -213,9 +213,6 @@ Rectangle {
         onConnectedChanged: {
             if (connected) root.refreshAll();
         }
-        onError: {
-            connected = false;
-        }
     }
 
     Timer {

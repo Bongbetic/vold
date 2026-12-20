@@ -124,17 +124,19 @@ class T3ReconnectTests(unittest.TestCase):
                 self.assertRegex(body, r'\brunning\s*:\s*!\s*eventsSocket\.connected\b',
                                  f'{rel}: reconnect Timer must run while socket is disconnected')
 
-    def test_ac9_socket_on_error_marks_disconnected_without_spin(self):
+    def test_ac9_socket_has_no_on_error_handler_writing_connected(self):
+        # Quickshell 0.3.2 segfaults when onError sets connected = false after
+        # PeerClosedError, and connected = true in onError is a spin loop. The
+        # repeating reconnect Timer alone provides continuous retry.
         import re
         for rel in QML_SOCKET_CLIENTS:
             with self.subTest(file=rel):
                 sock = _events_socket_block(self, self._src(rel), rel)
-                handlers = _qml_blocks(sock, r'\bonError\s*:')
-                self.assertEqual(len(handlers), 1, f'{rel}: eventsSocket needs an onError handler')
-                body = handlers[0]
-                self.assertRegex(body, r'\bconnected\s*=\s*false\b', f'{rel}: onError must set connected = false')
-                self.assertNotRegex(body, r'\bconnected\s*=\s*true\b',
-                                    f'{rel}: onError must not reconnect synchronously')
+                bodies = _qml_blocks(sock, r'\bonError\s*:')
+                bodies += re.findall(r'\bonError\s*:\s*([^{\n][^\n]*)', sock)
+                for body in bodies:
+                    self.assertNotRegex(body, r'\bconnected\s*=(?!=)',
+                                        f'{rel}: onError must not write connected')
 
     def test_ac10_widget_and_dashboard_refresh_on_reconnect(self):
         import re
