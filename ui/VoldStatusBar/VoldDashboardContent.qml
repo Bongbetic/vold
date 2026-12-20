@@ -211,11 +211,17 @@ Rectangle {
             }
         }
         onConnectedChanged: {
-            if (!connected) reconnectTimer.restart();
+            if (connected) root.refreshAll();
         }
     }
 
-    Timer { id: reconnectTimer; interval: 1500; onTriggered: { if (!eventsSocket.connected) eventsSocket.connected = true; } }
+    Timer {
+        id: reconnectTimer
+        interval: 1500
+        repeat: true
+        running: !eventsSocket.connected
+        onTriggered: { if (!eventsSocket.connected) eventsSocket.connected = true; }
+    }
 
     Timer {
         id: waveTimer

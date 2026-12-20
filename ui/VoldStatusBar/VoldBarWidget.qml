@@ -53,8 +53,8 @@ PluginComponent {
             onRead: line => root.handleLine(line)
         }
         onConnectedChanged: {
-            if (!connected) {
-                reconnectTimer.restart();
+            if (connected) {
+                root.refreshTelemetry();
             }
         }
     }
@@ -62,7 +62,8 @@ PluginComponent {
     Timer {
         id: reconnectTimer
         interval: 1500
-        repeat: false
+        repeat: true
+        running: !eventsSocket.connected
         onTriggered: {
             if (!eventsSocket.connected) {
                 eventsSocket.connected = true;

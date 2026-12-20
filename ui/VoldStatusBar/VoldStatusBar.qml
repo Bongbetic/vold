@@ -58,17 +58,13 @@ Item {
         parser: SplitParser {
             onRead: line => root.handleLine(line)
         }
-        onConnectedChanged: {
-            if (!connected) {
-                reconnectTimer.restart();
-            }
-        }
     }
 
     Timer {
         id: reconnectTimer
         interval: 1000
-        repeat: false
+        repeat: true
+        running: !eventsSocket.connected
         onTriggered: {
             if (!eventsSocket.connected) {
                 eventsSocket.connected = true;
