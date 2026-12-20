@@ -2508,3 +2508,342 @@ p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX)
     daemon.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+
+#[test]
+fn daemon_prewarm_starts_asr_without_notice_and_start_reuses_inflight_task() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, PipelineNotice, StageCancellation, StageOutcome, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source;
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let warmup_started = root.join("warmup-started");
+    let warmup_release = root.join("warmup-release");
+    let warmup_count = root.join("warmup-count");
+    let script = root.join("asr");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket,time
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock'
+s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0)
+q=json.loads(f.readline());assert q['op']=='warmup'
+with open({count:?},'a') as cf: cf.write('1\n')
+open({started:?},'w').close()
+while not os.path.exists({release:?}): time.sleep(0.01)
+f.write(b'{{"op":"warmup","status":"ready"}}\n')
+q=json.loads(f.readline());assert q['op']=='transcribe'
+f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'warmed','latency_ms':1}}).encode()+b'\n')
+f.readline()
+"##,
+        count = warmup_count.to_str().unwrap(),
+        started = warmup_started.to_str().unwrap(),
+        release = warmup_release.to_str().unwrap(),
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(3));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+
+    // Prewarm starts ASR non-blockingly with no active utterance and no spurious notice.
+    daemon.prewarm(deadline(), false).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while !warmup_started.exists() {
+        assert!(Instant::now() < until, "prewarm did not start ASR warmup");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(daemon.take_notices().is_empty());
+
+    // A trigger arriving mid-prewarm reuses the in-flight task and emits ColdWarmup.
+    assert!(matches!(
+        daemon.start(950, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    let start_notices = daemon.take_notices();
+    assert_eq!(start_notices, vec![PipelineNotice::ColdWarmup(950)]);
+
+    // Release the warmup and verify only one warmup ran and the utterance finishes cleanly.
+    std::fs::write(&warmup_release, b"go").unwrap();
+    assert!(matches!(
+        daemon
+            .finish_dictation(950, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    let finish_notices = daemon.take_notices();
+    assert!(finish_notices.contains(&PipelineNotice::Cleared(950)));
+    assert_eq!(
+        std::fs::read_to_string(&warmup_count)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_prewarm_transient_fault_does_not_poison_next_trigger() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StageOutcome, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source;
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fail_once = root.join("fail-once");
+    let script = root.join("asr");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock'
+s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0)
+q=json.loads(f.readline());assert q['op']=='warmup'
+if not os.path.exists({marker:?}):
+ open({marker:?},'w').close()
+ f.write(b'{{"op":"warmup","status":"error","code":"CUDA_OOM","message":"transient"}}\n')
+else:
+ f.write(b'{{"op":"warmup","status":"ready"}}\n')
+q=json.loads(f.readline())
+if q['op']=='warmup':
+ f.write(b'{{"op":"warmup","status":"ready"}}\n')
+ q=json.loads(f.readline())
+assert q['op']=='transcribe'
+f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'recovered','latency_ms':1}}).encode()+b'\n')
+f.readline()
+"##,
+        marker = fail_once.to_str().unwrap(),
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(3));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+
+    daemon.prewarm(deadline(), false).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while !fail_once.exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give poll_workers a moment to reap the failed idle prewarm task.
+    std::thread::sleep(Duration::from_millis(50));
+    daemon.poll().unwrap();
+    assert!(daemon.take_terminal().is_none());
+
+    // The next unrelated trigger must NOT be poisoned by the idle prewarm fault.
+    assert!(matches!(
+        daemon.start(951, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    let outcome = daemon
+        .finish_dictation(951, &StageCancellation::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, StageOutcome::Delivered { .. }),
+        "expected Delivered after transient idle prewarm fault"
+    );
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn daemon_idle_unload_builder_honors_custom_and_disabled_timeout() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StageOutcome},
+        supervision::Deadline,
+    };
+    struct Source;
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![1; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let unload_log = root.join("unloads");
+    let script = root.join("asr");
+    let code = format!(
+        r##"#!/usr/sbin/python3
+import json,os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock'
+s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0)
+while True:
+ line=f.readline()
+ if not line: break
+ q=json.loads(line)
+ if q['op']=='warmup': f.write(b'{{"op":"warmup","status":"ready"}}\n')
+ elif q['op']=='unload':
+  with open({log:?},'a') as lf: lf.write('unload\n')
+  f.write(b'{{"op":"unload","status":"ok"}}\n')
+ elif q['op']=='transcribe':
+  f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'ok','latency_ms':1}}).encode()+b'\n')
+ else:
+  break
+"##,
+        log = unload_log.to_str().unwrap(),
+    );
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+
+    // Disabled idle unload (`None`) does not unload even well past 600s.
+    let mut disabled = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap()
+    .with_idle_unload(None);
+    disabled.start(960, deadline()).unwrap();
+    assert!(matches!(
+        disabled
+            .finish_dictation(960, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    disabled
+        .tick(Instant::now() + Duration::from_secs(3600), deadline())
+        .unwrap();
+    assert!(!unload_log.exists(), "None idle_unload must not unload");
+    disabled.shutdown().unwrap();
+    drop(disabled);
+
+    // Custom short idle unload (`Some(5s)`) unloads once 6s have elapsed.
+    let mut custom = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source,
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap()
+    .with_idle_unload(Some(Duration::from_secs(5)));
+    custom.start(961, deadline()).unwrap();
+    assert!(matches!(
+        custom
+            .finish_dictation(961, &StageCancellation::default())
+            .unwrap(),
+        StageOutcome::Delivered { .. }
+    ));
+    custom
+        .tick(Instant::now() + Duration::from_secs(6), deadline())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&unload_log).unwrap().lines().count(),
+        1
+    );
+    custom.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn config_validate_rejects_zero_warmup_timeout_and_keeps_default() {
+    let mut cfg = vold::config::VoldConfig::default();
+    assert_eq!(cfg.asr.warmup_timeout_ms, 10_000);
+    assert!(cfg.validate().is_ok());
+    cfg.asr.warmup_timeout_ms = 0;
+    assert!(cfg.validate().is_err());
+}
