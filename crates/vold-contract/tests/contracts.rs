@@ -619,3 +619,38 @@ fn v11_control_requests_and_optional_response_data_roundtrip() {
     }
     let _ = ControlRequestWire::ConfigGet {};
 }
+
+#[test]
+fn attach_session_display_is_optional_and_backward_compatible() {
+    use vold_contract::{ControlRequest, ControlRequestWire};
+
+    let legacy = r#"{"cmd":"attach-session","wayland_display":"wayland-1","niri_socket":"/run/user/1000/niri.sock"}"#;
+    let decoded: ControlRequest = serde_json::from_str(legacy).unwrap();
+    match decoded.as_wire() {
+        ControlRequestWire::AttachSession {
+            wayland_display,
+            niri_socket,
+            display,
+        } => {
+            assert_eq!(wayland_display, "wayland-1");
+            assert_eq!(niri_socket, "/run/user/1000/niri.sock");
+            assert_eq!(*display, None);
+        }
+        _ => panic!("expected AttachSession"),
+    }
+    let reencoded = serde_json::to_string(&decoded).unwrap();
+    assert!(
+        !reencoded.contains("\"display\""),
+        "None display should be omitted: {reencoded}"
+    );
+
+    let with_display = r#"{"cmd":"attach-session","wayland_display":"wayland-1","niri_socket":"/run/user/1000/niri.sock","display":":0"}"#;
+    roundtrip::<ControlRequest>(with_display);
+    let decoded_disp: ControlRequest = serde_json::from_str(with_display).unwrap();
+    match decoded_disp.as_wire() {
+        ControlRequestWire::AttachSession { display, .. } => {
+            assert_eq!(display.as_deref(), Some(":0"));
+        }
+        _ => panic!("expected AttachSession"),
+    }
+}

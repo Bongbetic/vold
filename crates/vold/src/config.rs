@@ -297,6 +297,9 @@ impl VoldConfig {
         if !(0.0..=1.0).contains(&self.asr.vad_threshold) || !self.asr.vad_threshold.is_finite() {
             return Err("asr.vad_threshold must be between 0.0 and 1.0".into());
         }
+        if self.asr.warmup_timeout_ms == 0 {
+            return Err("asr.warmup_timeout_ms must be greater than 0".into());
+        }
         if !(0.0..=2.0).contains(&self.cleanup_llm.temperature)
             || !self.cleanup_llm.temperature.is_finite()
         {

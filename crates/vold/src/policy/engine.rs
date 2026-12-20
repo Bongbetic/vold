@@ -754,6 +754,7 @@ impl UtterancePolicy for PolicyEngine {
                 app_id,
                 output,
                 is_terminal,
+                is_xwayland: win.is_xwayland,
                 matched_code_title_regex,
             };
             let id = self.alloc_utterance_id();

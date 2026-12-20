@@ -5,7 +5,7 @@ revision=1
 build_style=cargo
 hostmakedepends="pkg-config"
 makedepends="sqlite-devel pipewire-devel zlib-devel"
-depends="wtype"
+depends="wtype xdotool"
 short_desc="CUDA-first offline English voice dictation daemon for Void Linux"
 maintainer="soubarna <soubarna@live.in>"
 license="custom:proprietary"
@@ -25,6 +25,7 @@ do_install() {
 	vbin "${outdir}/vold-asr"
 	vbin "${outdir}/vold-capture-helper"
 	vbin packaging/void/vold-dashboard
+	vbin packaging/void/vold-session
 
 	vinstall packaging/void/udev/99-vold-input.rules 644 usr/lib/udev/rules.d
 

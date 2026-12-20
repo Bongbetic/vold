@@ -82,10 +82,11 @@ DashCardComponent {
                 spacing: 8
                 Image {
                     source: Qt.resolvedUrl("assets/vold-symbol.svg")
-                    width: 18
-                    height: 18
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
                     sourceSize: Qt.size(36, 36)
                     smooth: true
+                    Layout.alignment: Qt.AlignVCenter
                 }
                 Text {
                     text: "V.O.L.D. Dictation"
@@ -94,6 +95,7 @@ DashCardComponent {
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                     Layout.fillWidth: true
+                    elide: Text.ElideRight
                 }
                 Rectangle {
                     color: "#161616"
@@ -118,46 +120,54 @@ DashCardComponent {
                 columnSpacing: 10
                 rowSpacing: 6
 
-                Column {
-                    Text { text: "MODEL"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans }
-                    Text { text: root.modelText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; elide: Text.ElideRight; width: 140 }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+                    Text { text: "MODEL"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { text: root.modelText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
                 }
-                Column {
-                    Text { text: "VRAM"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans }
-                    Text { text: root.vramText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+                    Text { text: "VRAM"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { text: root.vramText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
                 }
-                Column {
-                    Text { text: "DICT / SNIPPETS"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans }
-                    Text { text: root.countsText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+                    Text { text: "DICT / SNIPPETS"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { text: root.countsText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
                 }
-                Column {
-                    Text { text: "PTT KEY"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans }
-                    Text { text: root.pttText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+                    Text { text: "PTT KEY"; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
+                    Text { text: root.pttText; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
                 }
             }
 
-                Item { Layout.fillHeight: true }
+            Item { Layout.fillHeight: true }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Item { Layout.fillWidth: true }
-                    Image {
-                        source: Qt.resolvedUrl("assets/wordmark-dark.png")
-                        height: 11
-                        fillMode: Image.PreserveAspectFit
-                        smooth: true
-                        opacity: 0.75
-                    }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Image {
+                    source: Qt.resolvedUrl("assets/wordmark-dark.png")
+                    Layout.preferredHeight: 11
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                    opacity: 0.75
                 }
+            }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
 
                 Rectangle {
                     color: "#0f62fe"
-                    implicitWidth: 68
-                    implicitHeight: 28
+                    width: 68
+                    height: 28
                     Text { anchors.centerIn: parent; text: "Dictate"; color: "#fff"; font.pixelSize: 11 }
                     MouseArea { anchors.fill: parent; onClicked: Quickshell.execDetached(["voldctl", "toggle"]) }
                 }
@@ -165,18 +175,17 @@ DashCardComponent {
                     color: "#1f1f1f"
                     border.color: "#393939"
                     border.width: 1
-                    implicitWidth: 74
-                    implicitHeight: 28
+                    width: 74
+                    height: 28
                     Text { anchors.centerIn: parent; text: "Command"; color: "#f4f4f4"; font.pixelSize: 11 }
                     MouseArea { anchors.fill: parent; onClicked: Quickshell.execDetached(["voldctl", "command", "--draft"]) }
                 }
-                Item { Layout.fillWidth: true }
                 Rectangle {
                     color: "#1f1f1f"
                     border.color: "#4589ff"
                     border.width: 1
-                    implicitWidth: 88
-                    implicitHeight: 28
+                    width: 88
+                    height: 28
                     Text { anchors.centerIn: parent; text: "Dashboard →"; color: "#f4f4f4"; font.pixelSize: 11 }
                     MouseArea { anchors.fill: parent; onClicked: Quickshell.execDetached(["vold-dashboard"]) }
                 }

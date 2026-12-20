@@ -58,17 +58,13 @@ Item {
         parser: SplitParser {
             onRead: line => root.handleLine(line)
         }
-        onConnectedChanged: {
-            if (!connected) {
-                reconnectTimer.restart();
-            }
-        }
     }
 
     Timer {
         id: reconnectTimer
         interval: 1000
-        repeat: false
+        repeat: true
+        running: !eventsSocket.connected
         onTriggered: {
             if (!eventsSocket.connected) {
                 eventsSocket.connected = true;
@@ -204,6 +200,9 @@ Item {
 
                 Rectangle {
                     visible: root.model.show_waveform && root.reducedMotion
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 4
+                    Layout.alignment: Qt.AlignVCenter
                     width: 32
                     height: 4
                     color: Spec.TOKENS.border

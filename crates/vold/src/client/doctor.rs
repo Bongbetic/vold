@@ -26,6 +26,9 @@ pub trait DoctorEnvironment {
     fn cuda_ok(&self) -> bool;
     fn matching_ptt_devices(&self, cfg: &PttConfig) -> usize;
     fn direct_type_backend(&self) -> Option<DirectTypeBackend>;
+    fn xdotool_available(&self) -> bool {
+        false
+    }
     fn models_ok(&self, home: &Path) -> Result<(), String>;
     fn query_daemon_doctor(&self, ctl_socket: &Path) -> Result<bool, String>;
 }
@@ -92,6 +95,10 @@ impl DoctorEnvironment for SystemDoctorEnv {
 
     fn direct_type_backend(&self) -> Option<DirectTypeBackend> {
         SystemDirectTyper::detect_from_path().backend()
+    }
+
+    fn xdotool_available(&self) -> bool {
+        SystemDirectTyper::detect_from_path().has_xdotool()
     }
 
     fn models_ok(&self, home: &Path) -> Result<(), String> {
@@ -243,10 +250,15 @@ impl<E: DoctorEnvironment> DoctorProbe for LocalDoctor<E> {
 
         // 6. Direct typing backend (informational/capability).
         let typing_backend = self.env.direct_type_backend();
-        let typing_detail = match typing_backend {
-            Some(DirectTypeBackend::Wtype) => "wtype",
-            Some(DirectTypeBackend::Ydotool) => "ydotool",
-            None => "none",
+        let has_xdotool = self.env.xdotool_available();
+        let typing_detail = match (typing_backend, has_xdotool) {
+            (Some(DirectTypeBackend::Wtype), true) => "wtype (xdotool available)",
+            (Some(DirectTypeBackend::Ydotool), true) => "ydotool (xdotool available)",
+            (Some(DirectTypeBackend::Xdotool), _) => "xdotool",
+            (Some(DirectTypeBackend::Wtype), false) => "wtype",
+            (Some(DirectTypeBackend::Ydotool), false) => "ydotool",
+            (None, true) => "none (xdotool available)",
+            (None, false) => "none",
         };
         checks.push(CapabilityCheck {
             name: "direct_typing".into(),

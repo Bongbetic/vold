@@ -211,11 +211,17 @@ Rectangle {
             }
         }
         onConnectedChanged: {
-            if (!connected) reconnectTimer.restart();
+            if (connected) root.refreshAll();
         }
     }
 
-    Timer { id: reconnectTimer; interval: 1500; onTriggered: { if (!eventsSocket.connected) eventsSocket.connected = true; } }
+    Timer {
+        id: reconnectTimer
+        interval: 1500
+        repeat: true
+        running: !eventsSocket.connected
+        onTriggered: { if (!eventsSocket.connected) eventsSocket.connected = true; }
+    }
 
     Timer {
         id: waveTimer
@@ -440,12 +446,14 @@ Rectangle {
                     spacing: 10
                     Image {
                         source: Qt.resolvedUrl("assets/vold-symbol.svg")
-                        width: 28
-                        height: 28
+                        Layout.preferredWidth: 28
+                        Layout.preferredHeight: 28
                         sourceSize: Qt.size(56, 56)
                         smooth: true
+                        Layout.alignment: Qt.AlignVCenter
                     }
-                    Column {
+                    ColumnLayout {
+                        Layout.fillWidth: true
                         spacing: 2
                         Text {
                             text: "V.O.L.D. v1.1.2"
@@ -453,12 +461,16 @@ Rectangle {
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
                             font.weight: Font.Bold
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
                         }
                         Text {
                             text: "Void Oriented Linux Dictation"
                             color: "#8d8d8d"
                             font.family: Spec.TOKENS.fontMono
                             font.pixelSize: 10
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
                         }
                     }
                 }
@@ -519,11 +531,11 @@ Rectangle {
                     color: "#262626"
                     border.color: root.badge.dotColor
                     border.width: 1
-                    Row {
+                    RowLayout {
                         anchors.centerIn: parent
                         spacing: 6
-                        Rectangle { width: 8; height: 8; radius: 4; color: root.badge.dotColor; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: root.badge.label; color: "#f4f4f4"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
+                        Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: root.badge.dotColor; Layout.alignment: Qt.AlignVCenter }
+                        Text { text: root.badge.label; color: "#f4f4f4"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.alignment: Qt.AlignVCenter }
                     }
                 }
 
@@ -576,7 +588,7 @@ Rectangle {
                     anchors.rightMargin: 20
                     spacing: 10
 
-                    Column {
+                    ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 2
                         Text {
@@ -585,6 +597,8 @@ Rectangle {
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 16
                             font.weight: Font.DemiBold
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
                         }
                         Text {
                             text: root.activeTab === "overview" ? "Live daemon health, GPU VRAM, RMS input monitor & redacted outcomes"
@@ -597,6 +611,7 @@ Rectangle {
                             color: "#c6c6c6"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 11
+                            Layout.fillWidth: true
                             elide: Text.ElideRight
                         }
                     }
@@ -630,11 +645,19 @@ Rectangle {
                 clip: true
                 contentWidth: availableWidth
 
-                ColumnLayout {
-                    width: parent.width - 40
-                    x: 20
-                    y: 16
-                    spacing: 14
+                Item {
+                    width: parent.width
+                    implicitHeight: contentCol.implicitHeight + 32
+
+                    ColumnLayout {
+                        id: contentCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.leftMargin: 20
+                        anchors.rightMargin: 20
+                        anchors.topMargin: 16
+                        spacing: 14
 
                     // --- TAB 1: OVERVIEW ---
                     ColumnLayout {
@@ -644,7 +667,7 @@ Rectangle {
 
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: 4
+                            columns: root.width < 880 ? 2 : 4
                             columnSpacing: 10
                             rowSpacing: 10
 
@@ -661,15 +684,18 @@ Rectangle {
                                     color: "#262626"
                                     border.color: "#393939"
                                     border.width: 1
+                                    clip: true
                                     Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: modelData.accent }
-                                    Column {
+                                    ColumnLayout {
                                         anchors.fill: parent
                                         anchors.leftMargin: 14
+                                        anchors.rightMargin: 12
                                         anchors.topMargin: 12
+                                        anchors.bottomMargin: 12
                                         spacing: 4
-                                        Text { text: modelData.label; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans }
-                                        Text { text: modelData.value; color: "#f4f4f4"; font.pixelSize: 18; font.weight: Font.Bold; font.family: Spec.TOKENS.fontMono }
-                                        Text { text: modelData.sub; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; elide: Text.ElideRight; width: parent.width - 20 }
+                                        Text { text: modelData.label; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Text { text: modelData.value; color: "#f4f4f4"; font.pixelSize: 18; font.weight: Font.Bold; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Text { text: modelData.sub; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
                                     }
                                 }
                             }
@@ -695,39 +721,47 @@ Rectangle {
                                     Text { text: "Live Input Waveform Monitor"; color: "#f4f4f4"; font.weight: Font.DemiBold; font.pixelSize: 12; Layout.fillWidth: true }
                                     Text { text: "audio_level · 30 Hz"; color: "#4589ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
                                 }
-                                Row {
+                                RowLayout {
                                     Layout.fillWidth: true
                                     Layout.preferredHeight: 30
                                     spacing: 4
                                     Repeater {
                                         model: 18
                                         Rectangle {
-                                            width: 8
-                                            height: Math.max(4, Math.min(28, Math.round(4 + (root.model.rms * 24) * (0.55 + 0.45 * Math.abs(Math.sin(waveTimer.phase + index * 0.65))))))
+                                            Layout.preferredWidth: 8
+                                            Layout.preferredHeight: Math.max(4, Math.min(28, Math.round(4 + (root.model.rms * 24) * (0.55 + 0.45 * Math.abs(Math.sin(waveTimer.phase + index * 0.65))))))
                                             color: "#4589ff"
-                                            anchors.verticalCenter: parent.verticalCenter
+                                            Layout.alignment: Qt.AlignVCenter
                                         }
                                     }
+                                    Item { Layout.fillWidth: true }
                                 }
                             }
                         }
 
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: 2
+                            columns: root.width < 920 ? 1 : 2
                             columnSpacing: 12
+                            rowSpacing: 12
 
                             Rectangle {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 260
+                                Layout.minimumHeight: 200
+                                Layout.alignment: Qt.AlignTop
+                                implicitHeight: Math.max(200, docCol.implicitHeight + 28)
+                                clip: true
                                 color: "#262626"
                                 border.color: "#393939"
                                 border.width: 1
                                 ColumnLayout {
-                                    anchors.fill: parent
+                                    id: docCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
                                     anchors.margins: 14
                                     spacing: 6
-                                    Text { text: "DOCTOR HEALTH MATRIX"; color: "#8d8d8d"; font.pixelSize: 11 }
+                                    Text { text: "DOCTOR HEALTH MATRIX"; color: "#8d8d8d"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                                     Repeater {
                                         model: root.doctorChecks
                                         delegate: RowLayout {
@@ -736,38 +770,44 @@ Rectangle {
                                             Text { text: modelData.ok ? "OK" : "FAIL"; color: modelData.ok ? "#42be65" : "#fa4d56"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
                                         }
                                     }
-                                    Item { Layout.fillHeight: true }
                                 }
                             }
 
                             Rectangle {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 260
+                                Layout.minimumHeight: 200
+                                Layout.alignment: Qt.AlignTop
+                                implicitHeight: Math.max(200, outCol.implicitHeight + 28)
+                                clip: true
                                 color: "#262626"
                                 border.color: "#393939"
                                 border.width: 1
                                 ColumnLayout {
-                                    anchors.fill: parent
+                                    id: outCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
                                     anchors.margins: 14
                                     spacing: 6
-                                    Text { text: "RECENT OUTCOMES (REDACTED · R4)"; color: "#8d8d8d"; font.pixelSize: 11 }
+                                    Text { text: "RECENT OUTCOMES (REDACTED · R4)"; color: "#8d8d8d"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                                     Text {
                                         visible: root.outcomesList.length === 0
                                         text: "No recent utterances recorded in this daemon session."
                                         color: "#8d8d8d"
                                         font.pixelSize: 12
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
                                     }
                                     Repeater {
                                         model: root.outcomesList
                                         delegate: RowLayout {
                                             Layout.fillWidth: true
-                                            Text { text: "#" + (modelData.utterance_id || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 44 }
-                                            Text { text: String(modelData.mode || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 88; elide: Text.ElideRight }
+                                            Text { text: "#" + (modelData.utterance_id || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 40 }
+                                            Text { text: String(modelData.mode || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 72; elide: Text.ElideRight }
                                             Text { text: String(modelData.outcome || "—"); color: modelData.outcome === "PASTE_DISPATCHED" ? "#42be65" : "#f1c21b"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                                             Text { text: modelData.latency_ms !== null && modelData.latency_ms !== undefined ? (modelData.latency_ms + " ms") : "—"; color: "#8d8d8d"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
                                         }
                                     }
-                                    Item { Layout.fillHeight: true }
                                 }
                             }
                         }
@@ -777,8 +817,9 @@ Rectangle {
                     GridLayout {
                         visible: root.activeTab === "hotkeys" && root.cfg !== null
                         Layout.fillWidth: true
-                        columns: 2
+                        columns: root.width < 920 ? 1 : 2
                         columnSpacing: 12
+                        rowSpacing: 12
                         Rectangle {
                             Layout.fillWidth: true
                             implicitHeight: hkCol.implicitHeight + 28
@@ -813,7 +854,8 @@ Rectangle {
                                     }
                                 }
                                 Text { text: "KEYD TRIGGER PREVIEW"; color: "#8d8d8d"; font.pixelSize: 10 }
-                                Row {
+                                Flow {
+                                    Layout.fillWidth: true
                                     spacing: 6
                                     Repeater {
                                         model: ["rightalt", "capslock", "rightcontrol", "f13"]
@@ -831,21 +873,21 @@ Rectangle {
                                 anchors.fill: parent; anchors.margins: 14; spacing: 8
                                 Text { text: "GENERATED /etc/keyd/default.conf (READ-ONLY)"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 Rectangle {
-                                    Layout.fillWidth: true; implicitHeight: kdTxt.implicitHeight + 16; color: "#111"; border.color: "#393939"; border.width: 1
+                                    Layout.fillWidth: true; implicitHeight: kdTxt.implicitHeight + 16; color: "#111"; border.color: "#393939"; border.width: 1; clip: true
                                     Text {
-                                        id: kdTxt; anchors.fill: parent; anchors.margins: 8
+                                        id: kdTxt; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8
                                         text: "[ids]\n*\n\n[main]\n" + root.keydTrigger + " = f13"
-                                        color: "#d6e4ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11
+                                        color: "#d6e4ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere
                                     }
                                 }
-                                Text { text: "Apply keyd changes with: sudo sv restart keyd"; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono }
+                                Text { text: "Apply keyd changes with: sudo sv restart keyd"; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                                 Text { text: "NIRI BINDS (~/.config/niri/vold.kdl)"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 Rectangle {
-                                    Layout.fillWidth: true; implicitHeight: nrTxt.implicitHeight + 16; color: "#111"; border.color: "#393939"; border.width: 1
+                                    Layout.fillWidth: true; implicitHeight: nrTxt.implicitHeight + 16; color: "#111"; border.color: "#393939"; border.width: 1; clip: true
                                     Text {
-                                        id: nrTxt; anchors.fill: parent; anchors.margins: 8
+                                        id: nrTxt; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8
                                         text: "Mod+Shift+V { spawn \"voldctl\" \"toggle\"; }\nMod+Alt+V   { spawn \"voldctl\" \"command\" \"--draft\"; }\nMod+Alt+C   { spawn \"voldctl\" \"command\" \"--from-clipboard\"; }\nMod+Escape  { spawn \"voldctl\" \"cancel\"; }"
-                                        color: "#d6e4ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11
+                                        color: "#d6e4ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere
                                     }
                                 }
                             }
@@ -859,8 +901,8 @@ Rectangle {
                         spacing: 12
                         Rectangle {
                             visible: root.dictError.length > 0
-                            Layout.fillWidth: true; height: 34; color: "#2d1618"; border.color: "#fa4d56"; border.width: 1
-                            Text { anchors.verticalCenter: parent.verticalCenter; x: 12; text: root.dictError; color: "#ff8389"; font.pixelSize: 12 }
+                            Layout.fillWidth: true; implicitHeight: dictErrTxt.implicitHeight + 16; color: "#2d1618"; border.color: "#fa4d56"; border.width: 1
+                            Text { id: dictErrTxt; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8; text: root.dictError; color: "#ff8389"; font.pixelSize: 12; wrapMode: Text.WordWrap }
                         }
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: dAddCol.implicitHeight + 24; color: "#262626"; border.color: "#393939"; border.width: 1
@@ -879,14 +921,14 @@ Rectangle {
                                         }
                                     }
                                 }
-                                CheckBox { id: dictCiChk; checked: true; text: "Case-insensitive match"; contentItem: Text { text: parent.text; color: "#c6c6c6"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter } }
+                                CheckBox { id: dictCiChk; Layout.fillWidth: true; checked: true; text: "Case-insensitive match"; contentItem: Text { text: parent.text; color: "#c6c6c6"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap } }
                             }
                         }
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: dListCol.implicitHeight + 24; color: "#262626"; border.color: "#393939"; border.width: 1
                             ColumnLayout {
                                 id: dListCol; anchors.fill: parent; anchors.margins: 12; spacing: 8
-                                CarbonInput { Layout.preferredWidth: 280; placeholderText: "Filter dictionary…"; onTextChanged: root.dictFilter = text.toLowerCase() }
+                                CarbonInput { Layout.fillWidth: true; Layout.maximumWidth: 280; placeholderText: "Filter dictionary…"; onTextChanged: root.dictFilter = text.toLowerCase() }
                                 Text {
                                     visible: root.dictEntries.length === 0
                                     text: "No dictionary entries yet. Add a spoken phrase above."
@@ -917,8 +959,8 @@ Rectangle {
                         spacing: 12
                         Rectangle {
                             visible: root.snipError.length > 0
-                            Layout.fillWidth: true; height: 34; color: "#2d1618"; border.color: "#fa4d56"; border.width: 1
-                            Text { anchors.verticalCenter: parent.verticalCenter; x: 12; text: root.snipError; color: "#ff8389"; font.pixelSize: 12 }
+                            Layout.fillWidth: true; implicitHeight: snipErrTxt.implicitHeight + 16; color: "#2d1618"; border.color: "#fa4d56"; border.width: 1
+                            Text { id: snipErrTxt; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8; text: root.snipError; color: "#ff8389"; font.pixelSize: 12; wrapMode: Text.WordWrap }
                         }
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: sAddCol.implicitHeight + 24; color: "#262626"; border.color: "#393939"; border.width: 1
@@ -949,7 +991,7 @@ Rectangle {
                             Layout.fillWidth: true; implicitHeight: sListCol.implicitHeight + 24; color: "#262626"; border.color: "#393939"; border.width: 1
                             ColumnLayout {
                                 id: sListCol; anchors.fill: parent; anchors.margins: 12; spacing: 8
-                                CarbonInput { Layout.preferredWidth: 280; placeholderText: "Filter snippets…"; onTextChanged: root.snipFilter = text.toLowerCase() }
+                                CarbonInput { Layout.fillWidth: true; Layout.maximumWidth: 280; placeholderText: "Filter snippets…"; onTextChanged: root.snipFilter = text.toLowerCase() }
                                 Text {
                                     visible: root.snippetEntries.length === 0
                                     text: "No snippets configured yet. Create a literal trigger above."
@@ -977,7 +1019,8 @@ Rectangle {
                     ColumnLayout {
                         visible: root.activeTab === "profiles" && root.cfg !== null
                         Layout.fillWidth: true; spacing: 12
-                        Row {
+                        Flow {
+                            Layout.fillWidth: true
                             spacing: 6
                             Repeater {
                                 model: ["code", "prompt", "document", "default"]
@@ -985,7 +1028,7 @@ Rectangle {
                             }
                         }
                         GridLayout {
-                            Layout.fillWidth: true; columns: 2; columnSpacing: 12
+                            Layout.fillWidth: true; columns: root.width < 920 ? 1 : 2; columnSpacing: 12; rowSpacing: 12
                             Rectangle {
                                 Layout.fillWidth: true; implicitHeight: pmCol.implicitHeight + 28; color: "#262626"; border.color: "#393939"; border.width: 1
                                 ColumnLayout {
@@ -1025,10 +1068,11 @@ Rectangle {
                                             { k: "trailing_space", l: "Append trailing space" }
                                         ]
                                         delegate: CheckBox {
+                                            Layout.fillWidth: true
                                             text: modelData.l
                                             checked: root.cfg ? Boolean(root.cfg.profiles[root.selectedProfile][modelData.k]) : false
                                             onToggled: root.updateCfg(c => { c.profiles[root.selectedProfile][modelData.k] = checked; })
-                                            contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 8; verticalAlignment: Text.AlignVCenter }
+                                            contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 8; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
                                         }
                                     }
                                 }
@@ -1039,7 +1083,7 @@ Rectangle {
                     // --- TAB 6: AUDIO, LLM & PASTE ---
                     GridLayout {
                         visible: root.activeTab === "pipeline" && root.cfg !== null
-                        Layout.fillWidth: true; columns: 3; columnSpacing: 12
+                        Layout.fillWidth: true; columns: root.width < 980 ? 2 : 3; columnSpacing: 12; rowSpacing: 12
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: p1Col.implicitHeight + 28; color: "#262626"; border.color: "#393939"; border.width: 1
                             ColumnLayout {
@@ -1059,10 +1103,11 @@ Rectangle {
                                 id: p2Col; anchors.fill: parent; anchors.margins: 14; spacing: 8
                                 Text { text: "CLEANUP LLM (QWEN 1.5B)"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 CheckBox {
+                                    Layout.fillWidth: true
                                     text: "Enable LLM cleanup"
                                     checked: root.cfg ? Boolean(root.cfg.cleanup_llm.enabled) : true
                                     onToggled: root.updateCfg(c => { c.cleanup_llm.enabled = checked; })
-                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter }
+                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
                                 }
                                 Text { text: "Context (n_ctx)"; color: "#c6c6c6"; font.pixelSize: 11 }
                                 CarbonInput { Layout.fillWidth: true; text: root.cfg ? String(root.cfg.cleanup_llm.n_ctx) : "1024"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { c.cleanup_llm.n_ctx = n; }); } }
@@ -1075,7 +1120,8 @@ Rectangle {
                             ColumnLayout {
                                 id: p3Col; anchors.fill: parent; anchors.margins: 14; spacing: 8
                                 Text { text: "INJECTION & CLIPBOARD"; color: "#8d8d8d"; font.pixelSize: 10 }
-                                Row {
+                                Flow {
+                                    Layout.fillWidth: true
                                     spacing: 6
                                     Repeater {
                                         model: ["clipboard_paste", "direct_type"]
@@ -1089,10 +1135,11 @@ Rectangle {
                                     CarbonInput { Layout.fillWidth: true; text: root.cfg ? String(root.cfg.injection.restore_delay_ms) : "300"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { c.injection.restore_delay_ms = n; }); } }
                                 }
                                 CheckBox {
+                                    Layout.fillWidth: true
                                     text: "Allow rich clipboard overwrite"
                                     checked: root.cfg ? Boolean(root.cfg.injection.allow_rich_clipboard_overwrite) : false
                                     onToggled: root.updateCfg(c => { c.injection.allow_rich_clipboard_overwrite = checked; })
-                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 11; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter }
+                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 11; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
                                 }
                             }
                         }
@@ -1101,7 +1148,7 @@ Rectangle {
                     // --- TAB 7: PRIVACY & LAUNCHER ---
                     GridLayout {
                         visible: root.activeTab === "privacy" && root.cfg !== null
-                        Layout.fillWidth: true; columns: 2; columnSpacing: 12
+                        Layout.fillWidth: true; columns: root.width < 920 ? 1 : 2; columnSpacing: 12; rowSpacing: 12
                         Rectangle {
                             Layout.fillWidth: true; implicitHeight: pr1.implicitHeight + 28; color: "#262626"; border.color: "#393939"; border.width: 1
                             Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: "#f1c21b" }
@@ -1109,10 +1156,11 @@ Rectangle {
                                 id: pr1; anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 14; anchors.topMargin: 14; anchors.bottomMargin: 14; spacing: 8
                                 Text { text: "PRIVACY LATCHES (R3)"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 CheckBox {
+                                    Layout.fillWidth: true
                                     text: "Enable local history (off by default)"
                                     checked: root.cfg ? Boolean(root.cfg.general.history_enabled) : false
                                     onToggled: root.updateCfg(c => { c.general.history_enabled = checked; })
-                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter }
+                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
                                 }
                                 Text { text: "BLACKLIST_APP_IDS"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 CarbonInput { Layout.fillWidth: true; text: root.cfg ? root.joinCsv(root.cfg.privacy.blacklist_app_ids) : ""; onTextEdited: root.updateCfg(c => { c.privacy.blacklist_app_ids = root.splitCsv(text); }) }
@@ -1129,6 +1177,7 @@ Rectangle {
                                 id: pr2; anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 14; anchors.topMargin: 14; anchors.bottomMargin: 14; spacing: 8
                                 Text { text: "LAUNCHER & ACCESSIBILITY"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 CheckBox {
+                                    Layout.fillWidth: true
                                     text: "Allow dictation into DMS Launcher (dms:launcher, dms:spotlight)"
                                     checked: root.hasLauncherAllowlist()
                                     onToggled: root.setLauncherAllowlist(checked)
@@ -1139,16 +1188,17 @@ Rectangle {
                                 Text { text: "LAYER_IGNORE_NAMESPACES"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 CarbonInput { Layout.fillWidth: true; text: root.cfg ? root.joinCsv(root.cfg.privacy.layer_ignore_namespaces) : ""; onTextEdited: root.updateCfg(c => { c.privacy.layer_ignore_namespaces = root.splitCsv(text); }) }
                                 CheckBox {
+                                    Layout.fillWidth: true
                                     text: "ui.reduced_motion (static level bar)"
                                     checked: root.cfg ? Boolean(root.cfg.ui.reduced_motion) : false
                                     onToggled: { root.reducedMotion = checked; root.updateCfg(c => { c.ui.reduced_motion = checked; }); }
-                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter }
+                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
                                 }
                             }
                         }
                     }
 
-                    Item { Layout.preferredHeight: 16 }
+                    }
                 }
             }
 

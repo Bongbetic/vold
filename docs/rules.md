@@ -51,3 +51,4 @@ Optional: `applies` (none = every ticket), `check` (passes on exit 0). Max 30 ru
 - R5 [must] Enforce the socket and file permissions specified in the SRS.
 - R6 [must] Consult the advisor before finalizing consequential architectural decisions.
 - R7 [must] Prioritize CUDA for GPU acceleration; allow Vulkan as an alternative build backend while preserving SRS runtime failure behavior.
+- R8 [must] Keep UI elements inside containers with no overlapping or out-of-bounds boxes at supported sizes and scales. | applies: ui/**
