@@ -475,3 +475,212 @@ fn xwayland_routing_keeps_wayland_backend_pure_and_restores_on_paste_error() {
     assert_eq!(fail.chunks_typed, 2);
     assert_eq!(fail.chars_typed, 8);
 }
+
+#[test]
+fn system_direct_typer_routes_xwayland_and_verifies_window_class_with_timeout() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_stub(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        let mut perms = fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+    }
+
+    let dir = std::env::temp_dir().join(format!("vold-deliv-stubs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create stub dir");
+    let _dir_guard = DirGuard(dir.clone());
+    let log_file = dir.join("calls.log");
+
+    let _path_guard = EnvGuard {
+        key: "PATH",
+        prev: std::env::var_os("PATH"),
+    };
+    let _display_guard = EnvGuard {
+        key: "DISPLAY",
+        prev: std::env::var_os("DISPLAY"),
+    };
+
+    let new_path = match std::env::var_os("PATH") {
+        Some(orig) => format!("{}:{}", dir.display(), orig.to_string_lossy()),
+        None => dir.display().to_string(),
+    };
+    std::env::set_var("PATH", &new_path);
+
+    let xw_target = PasteTarget {
+        app_id: Some("wine".into()),
+        is_xwayland: true,
+    };
+    let native_target = PasteTarget {
+        app_id: Some("foot".into()),
+        is_xwayland: false,
+    };
+    let xdotool_only = SystemDirectTyper::from_available_with_xdotool(false, false, true);
+
+    // supports_target requires non-empty DISPLAY for xdotool-only routing.
+    std::env::remove_var("DISPLAY");
+    assert!(!xdotool_only.supports_target(&xw_target));
+    assert!(!xdotool_only.supports_target(&native_target));
+
+    std::env::set_var("DISPLAY", "");
+    assert!(!xdotool_only.supports_target(&xw_target));
+    assert!(!xdotool_only.supports_target(&native_target));
+
+    std::env::set_var("DISPLAY", ":0");
+    assert!(xdotool_only.supports_target(&xw_target));
+    assert!(!xdotool_only.supports_target(&native_target));
+
+    // Stub wtype, ydotool, xdotool to log invocations.
+    write_stub(
+        &dir,
+        "wtype",
+        &format!("printf 'wtype:%s\\n' \"$*\" >> '{}'", log_file.display()),
+    );
+    write_stub(
+        &dir,
+        "ydotool",
+        &format!("printf 'ydotool:%s\\n' \"$*\" >> '{}'", log_file.display()),
+    );
+    write_stub(
+        &dir,
+        "xdotool",
+        &format!(
+            "printf 'xdotool:%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"getwindowfocus\" ]; then printf 'Wine\\n'; fi",
+            log_file.display()
+        ),
+    );
+
+    // Native Wayland keeps wtype > ydotool priority even with xdotool installed and DISPLAY set.
+    let mut both = SystemDirectTyper::from_available_with_xdotool(true, true, true);
+    both.type_chunk_for_target("hi", &native_target).unwrap();
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(log.lines().collect::<Vec<_>>(), vec!["wtype:-- hi"]);
+
+    fs::write(&log_file, "").unwrap();
+    let mut ydo = SystemDirectTyper::from_available_with_xdotool(false, true, true);
+    ydo.type_chunk_for_target("hi", &native_target).unwrap();
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec!["ydotool:type --key-delay 0 -- hi"]
+    );
+
+    // XWayland routes to xdotool, verifies class case-insensitively, and passes -- before -rf.
+    fs::write(&log_file, "").unwrap();
+    let mut xdo = SystemDirectTyper::from_available_with_xdotool(true, true, true);
+    xdo.type_chunk_for_target("-rf", &xw_target).unwrap();
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec![
+            "xdotool:getwindowfocus getwindowclassname",
+            "xdotool:type --delay 0 -- -rf"
+        ]
+    );
+
+    // Mismatch fails closed without invoking xdotool type.
+    fs::write(&log_file, "").unwrap();
+    let wrong_target = PasteTarget {
+        app_id: Some("steam".into()),
+        is_xwayland: true,
+    };
+    assert_eq!(
+        xdo.type_chunk_for_target("abc", &wrong_target),
+        Err(DeliveryError::TargetMismatch)
+    );
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec!["xdotool:getwindowfocus getwindowclassname"]
+    );
+
+    // Empty / whitespace / None app_id fails closed without spawning xdotool.
+    for bad_app_id in [None, Some(String::new()), Some("   ".into())] {
+        fs::write(&log_file, "").unwrap();
+        let bad_target = PasteTarget {
+            app_id: bad_app_id,
+            is_xwayland: true,
+        };
+        assert_eq!(
+            xdo.type_chunk_for_target("abc", &bad_target),
+            Err(DeliveryError::TargetMismatch)
+        );
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "");
+    }
+
+    // Empty class output fails closed without typing.
+    write_stub(
+        &dir,
+        "xdotool",
+        &format!(
+            "printf 'xdotool:%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"getwindowfocus\" ]; then printf '   \\n'; fi",
+            log_file.display()
+        ),
+    );
+    fs::write(&log_file, "").unwrap();
+    assert_eq!(
+        xdo.type_chunk_for_target("abc", &xw_target),
+        Err(DeliveryError::TargetMismatch)
+    );
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec!["xdotool:getwindowfocus getwindowclassname"]
+    );
+
+    // Non-zero exit fails closed without typing.
+    write_stub(
+        &dir,
+        "xdotool",
+        &format!(
+            "printf 'xdotool:%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"getwindowfocus\" ]; then exit 1; fi",
+            log_file.display()
+        ),
+    );
+    fs::write(&log_file, "").unwrap();
+    assert_eq!(
+        xdo.type_chunk_for_target("abc", &xw_target),
+        Err(DeliveryError::TargetMismatch)
+    );
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        vec!["xdotool:getwindowfocus getwindowclassname"]
+    );
+
+    // Hung xdotool times out and fails closed with TargetMismatch in bounded time.
+    write_stub(&dir, "xdotool", "exec sleep 5");
+    let start = Instant::now();
+    assert_eq!(
+        xdo.type_chunk_for_target("abc", &xw_target),
+        Err(DeliveryError::TargetMismatch)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "verify_x11_window_class took too long: {:?}",
+        start.elapsed()
+    );
+}

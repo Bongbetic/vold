@@ -1,9 +1,10 @@
 //! Chunked direct typing controller with per-chunk cached gate checks (`REQ-INJ-03`, `R4`).
 use super::{DeliveryError, DirectTypeBackend, DirectTyper, PasteShortcut, PasteTarget};
 use crate::policy::ChunkGateDecision;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use vold_contract::Outcome;
 
 pub const MAX_DIRECT_TYPE_CHUNK_CHARS: usize = 4;
@@ -177,20 +178,44 @@ pub fn xdotool_type_args(chunk: &str) -> [&str; 5] {
     ["type", "--delay", "0", "--", chunk]
 }
 
+const XDOTOOL_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Fail closed unless `expected_app_id` is non-empty and matches the focused X11 window class.
 pub(crate) fn verify_x11_window_class(expected_app_id: Option<&str>) -> Result<(), DeliveryError> {
     let expected = expected_app_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(DeliveryError::TargetMismatch)?;
-    let output = Command::new("xdotool")
+    let mut child = Command::new("xdotool")
         .args(["getwindowfocus", "getwindowclassname"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|_| DeliveryError::TargetMismatch)?;
-    if !output.status.success() {
+    let deadline = Instant::now() + XDOTOOL_VERIFY_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| DeliveryError::TargetMismatch)?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DeliveryError::TargetMismatch);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !status.success() {
         return Err(DeliveryError::TargetMismatch);
     }
-    let actual = String::from_utf8_lossy(&output.stdout);
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_end(&mut stdout)
+            .map_err(|_| DeliveryError::TargetMismatch)?;
+    }
+    let actual = String::from_utf8_lossy(&stdout);
     let actual = actual.trim();
     if actual.is_empty() || !actual.eq_ignore_ascii_case(expected) {
         return Err(DeliveryError::TargetMismatch);

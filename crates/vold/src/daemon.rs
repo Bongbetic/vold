@@ -745,10 +745,10 @@ where
                         let _ = policy.handle_cancel();
                         if fail.chunks_typed > 0 {
                             Outcome::PartialTypingAborted
-                        } else if fail.error == DeliveryError::TargetMismatch {
-                            Outcome::TargetLostDiscarded
-                        } else {
+                        } else if fail.error == DeliveryError::BackendUnavailable {
                             Outcome::PrivacyNoDirectBackend
+                        } else {
+                            Outcome::TargetLostDiscarded
                         }
                     }
                 };

@@ -8,7 +8,7 @@ use vold::config::VoldConfig;
 use vold::daemon::{DesktopDaemon, ProcessedUtterance};
 use vold::delivery::{
     ClipboardPayload, DeliveryError, DirectTypeBackend, DirectTyper, MockClipboardAdapter,
-    PasteShortcut,
+    PasteShortcut, PasteTarget,
 };
 use vold::ipc::{ControlHandler, ControlServer, EventBroadcaster, EventSink, IpcError};
 use vold::policy::PolicyConfig;
@@ -740,6 +740,7 @@ fn telemetry_reports_redacted_active_target() {
 
 struct FailingEmitClipboard {
     inner: MockClipboardAdapter,
+    last_target: Option<PasteTarget>,
 }
 
 impl vold::delivery::ClipboardAdapter for FailingEmitClipboard {
@@ -778,28 +779,70 @@ impl vold::delivery::ClipboardAdapter for FailingEmitClipboard {
     fn emit_paste(&mut self, _shortcut: PasteShortcut) -> Result<(), DeliveryError> {
         Err(DeliveryError::TargetMismatch)
     }
+    fn emit_paste_for_target(
+        &mut self,
+        _shortcut: PasteShortcut,
+        target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        self.last_target = Some(target.clone());
+        Err(DeliveryError::TargetMismatch)
+    }
 }
 
 struct FailMidTypingTyper {
     fail_after: usize,
+    fail_err: DeliveryError,
     chunks: Vec<String>,
     supports: bool,
+    xdotool_only: bool,
+    seen_targets: Vec<PasteTarget>,
+    supported_targets: std::cell::RefCell<Vec<PasteTarget>>,
+}
+
+impl FailMidTypingTyper {
+    fn new(fail_after: usize, fail_err: DeliveryError, supports: bool) -> Self {
+        Self {
+            fail_after,
+            fail_err,
+            chunks: Vec::new(),
+            supports,
+            xdotool_only: false,
+            seen_targets: Vec::new(),
+            supported_targets: std::cell::RefCell::new(Vec::new()),
+        }
+    }
 }
 
 impl DirectTyper for FailMidTypingTyper {
     fn backend(&self) -> Option<DirectTypeBackend> {
-        if self.supports {
-            Some(DirectTypeBackend::Wtype)
-        } else {
+        if self.xdotool_only || !self.supports {
             None
+        } else {
+            Some(DirectTypeBackend::Wtype)
+        }
+    }
+    fn supports_target(&self, target: &PasteTarget) -> bool {
+        self.supported_targets.borrow_mut().push(target.clone());
+        if self.xdotool_only {
+            target.is_xwayland && self.supports
+        } else {
+            self.supports
         }
     }
     fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
         if self.chunks.len() >= self.fail_after {
-            return Err(DeliveryError::TargetMismatch);
+            return Err(self.fail_err.clone());
         }
         self.chunks.push(chunk.to_string());
         Ok(())
+    }
+    fn type_chunk_for_target(
+        &mut self,
+        chunk: &str,
+        target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        self.seen_targets.push(target.clone());
+        self.type_chunk(chunk)
     }
 }
 
@@ -820,13 +863,18 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
         focused_layer: None,
         popup_focus_identifiable: false,
     };
+    let expected_target = PasteTarget {
+        app_id: Some("Wine".into()),
+        is_xwayland: true,
+    };
 
-    // Paste failure restores clipboard and emits TargetLostDiscarded (never PasteDispatched).
+    // Paste failure restores clipboard, forwards PasteTarget, and emits TargetLostDiscarded.
     let mut d = DesktopDaemon::new(
         config.clone(),
         SessionCache::from_snapshot(xw_snap.clone()),
         FailingEmitClipboard {
             inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            last_target: None,
         },
         RecordingTyper::wtype(),
         MemoryEvents::default(),
@@ -841,22 +889,19 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
     assert!(d.stage_or_deliver(sample_processed("staged")));
     let outcome = d.finish_pre_paste(Instant::now());
     assert_eq!(outcome, Some(Outcome::TargetLostDiscarded));
+    assert_eq!(d.clipboard.last_target.as_ref(), Some(&expected_target));
     assert_eq!(last_outcome(&d.events), Some(Outcome::TargetLostDiscarded));
     assert_eq!(
         d.clipboard.inner.current_payload("text/plain;charset=utf-8"),
         Some(&b"KEEP_ORIG"[..])
     );
 
-    // Mid-typing target mismatch after 1 chunk emits PartialTypingAborted.
+    // Mid-typing target mismatch after 1 chunk emits PartialTypingAborted and forwards target.
     let mut d_partial = DesktopDaemon::new(
         config.clone(),
         SessionCache::from_snapshot(xw_snap.clone()),
         MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
-        FailMidTypingTyper {
-            fail_after: 1,
-            chunks: Vec::new(),
-            supports: true,
-        },
+        FailMidTypingTyper::new(1, DeliveryError::TargetMismatch, true),
         MemoryEvents::default(),
         SqliteStore::open_in_memory().unwrap(),
     )
@@ -873,17 +918,24 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
         last_outcome(&d_partial.events),
         Some(Outcome::PartialTypingAborted)
     );
+    assert!(d_partial
+        .typer
+        .supported_targets
+        .borrow()
+        .iter()
+        .all(|t| t == &expected_target));
+    assert!(!d_partial.typer.supported_targets.borrow().is_empty());
+    assert_eq!(
+        d_partial.typer.seen_targets,
+        vec![expected_target.clone(), expected_target.clone()]
+    );
 
     // Target mismatch before first chunk (0 chunks typed) emits TargetLostDiscarded.
     let mut d_zero = DesktopDaemon::new(
-        config,
-        SessionCache::from_snapshot(xw_snap),
+        config.clone(),
+        SessionCache::from_snapshot(xw_snap.clone()),
         MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
-        FailMidTypingTyper {
-            fail_after: 0,
-            chunks: Vec::new(),
-            supports: true,
-        },
+        FailMidTypingTyper::new(0, DeliveryError::TargetMismatch, true),
         MemoryEvents::default(),
         SqliteStore::open_in_memory().unwrap(),
     )
@@ -899,6 +951,86 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
     assert_eq!(
         last_outcome(&d_zero.events),
         Some(Outcome::TargetLostDiscarded)
+    );
+    assert_eq!(d_zero.typer.seen_targets, vec![expected_target.clone()]);
+
+    // Non-BackendUnavailable 0-chunk error (DeliveryError::Io) emits TargetLostDiscarded,
+    // not PrivacyNoDirectBackend.
+    let mut d_io = DesktopDaemon::new(
+        config.clone(),
+        SessionCache::from_snapshot(xw_snap.clone()),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        FailMidTypingTyper::new(0, DeliveryError::Io("exit 1".into()), true),
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d_io.clipboard
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        }]);
+    d_io.trigger_ptt_press();
+    assert!(!d_io.stage_or_deliver(sample_processed("abcdefghijkl")));
+    assert_eq!(
+        last_outcome(&d_io.events),
+        Some(Outcome::TargetLostDiscarded)
+    );
+
+    // BackendUnavailable at chunk 0 emits PrivacyNoDirectBackend.
+    let mut d_unavail = DesktopDaemon::new(
+        config.clone(),
+        SessionCache::from_snapshot(xw_snap.clone()),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        FailMidTypingTyper::new(0, DeliveryError::BackendUnavailable, true),
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d_unavail
+        .clipboard
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        }]);
+    d_unavail.trigger_ptt_press();
+    assert!(!d_unavail.stage_or_deliver(sample_processed("abcdefghijkl")));
+    assert_eq!(
+        last_outcome(&d_unavail.events),
+        Some(Outcome::PrivacyNoDirectBackend)
+    );
+
+    // Sensitive XWayland with xdotool-only typer (backend() == None) types directly with
+    // zero clipboard writes and emits PartialTypingAborted on mid-typing focus loss.
+    let mut xdo_typer = FailMidTypingTyper::new(1, DeliveryError::TargetMismatch, true);
+    xdo_typer.xdotool_only = true;
+    assert_eq!(xdo_typer.backend(), None);
+    let mut d_xdo_sens = DesktopDaemon::new(
+        config,
+        SessionCache::from_snapshot(xw_snap),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        xdo_typer,
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d_xdo_sens
+        .clipboard
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "x-kde-passwordManagerHint".into(),
+            bytes: b"secret".to_vec(),
+        }]);
+    let writes_before = d_xdo_sens.clipboard.write_count;
+    d_xdo_sens.trigger_ptt_press();
+    assert!(!d_xdo_sens.stage_or_deliver(sample_processed("abcdefghijkl")));
+    assert_eq!(d_xdo_sens.clipboard.write_count, writes_before);
+    assert_eq!(
+        last_outcome(&d_xdo_sens.events),
+        Some(Outcome::PartialTypingAborted)
+    );
+    assert_eq!(
+        d_xdo_sens.typer.seen_targets,
+        vec![expected_target.clone(), expected_target]
     );
 
     // AttachSession forwards optional DISPLAY.
