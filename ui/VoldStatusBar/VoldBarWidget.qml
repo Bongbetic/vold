@@ -88,29 +88,29 @@ PluginComponent {
     }
 
     horizontalBarPill: Component {
-        Row {
+        RowLayout {
             spacing: 6
             Image {
                 source: Qt.resolvedUrl("assets/vold-symbol.svg")
-                width: 15
-                height: 15
+                Layout.preferredWidth: 15
+                Layout.preferredHeight: 15
                 sourceSize: Qt.size(30, 30)
                 smooth: true
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
             }
             Rectangle {
-                width: 8
-                height: 8
+                Layout.preferredWidth: 8
+                Layout.preferredHeight: 8
                 radius: 4
                 color: root.badge.dotColor
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
             }
             Text {
                 text: root.badge.label
                 color: "#f4f4f4"
                 font.family: Spec.TOKENS.fontMono
                 font.pixelSize: 11
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
             }
         }
     }
@@ -246,6 +246,7 @@ PluginComponent {
                         font.family: Spec.TOKENS.fontMono
                         font.pixelSize: 11
                         Layout.fillWidth: true
+                        elide: Text.ElideRight
                     }
                     Text {
                         text: root.badge.chip
@@ -305,7 +306,7 @@ PluginComponent {
                     color: "#393939"
                 }
 
-                Row {
+                RowLayout {
                     anchors.horizontalCenter: parent.horizontalCenter
                     spacing: 5
                     Text {
@@ -313,15 +314,15 @@ PluginComponent {
                         color: "#8d8d8d"
                         font.family: Spec.TOKENS.fontSans
                         font.pixelSize: 10
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.alignment: Qt.AlignVCenter
                     }
                     Image {
                         source: Qt.resolvedUrl("assets/wordmark-dark.png")
-                        height: 13
+                        Layout.preferredHeight: 13
                         fillMode: Image.PreserveAspectFit
                         smooth: true
                         opacity: 0.8
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.alignment: Qt.AlignVCenter
                     }
                 }
             }

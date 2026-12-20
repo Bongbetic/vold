@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -71,26 +72,26 @@ ShellRoot {
             border.color: root.badge.dotColor
             border.width: 1
 
-            Row {
+            RowLayout {
                 id: pillRow
                 anchors.centerIn: parent
                 spacing: 6
 
                 Image {
                     source: Qt.resolvedUrl("assets/vold-symbol.svg")
-                    width: 15
-                    height: 15
+                    Layout.preferredWidth: 15
+                    Layout.preferredHeight: 15
                     sourceSize: Qt.size(30, 30)
                     smooth: true
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.alignment: Qt.AlignVCenter
                 }
 
                 Rectangle {
-                    width: 8
-                    height: 8
+                    Layout.preferredWidth: 8
+                    Layout.preferredHeight: 8
                     radius: 4
                     color: root.badge.dotColor
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.alignment: Qt.AlignVCenter
                 }
 
                 Text {
@@ -98,7 +99,7 @@ ShellRoot {
                     color: "#f4f4f4"
                     font.family: Spec.TOKENS.fontMono
                     font.pixelSize: 11
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.alignment: Qt.AlignVCenter
                 }
             }
 
