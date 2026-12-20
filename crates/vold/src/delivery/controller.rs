@@ -1,5 +1,7 @@
 //! Pending restore scheduling and `REQ-INJ-05` pre-paste action execution.
-use super::{ClipboardAdapter, ClipboardSnapshot, DeliveryError, PasteShortcut, SourceOwnership};
+use super::{
+    ClipboardAdapter, ClipboardSnapshot, DeliveryError, PasteShortcut, PasteTarget, SourceOwnership,
+};
 use std::time::{Duration, Instant};
 use vold_contract::{ClipboardAction, PrePasteDecision};
 
@@ -88,6 +90,35 @@ pub fn execute_pre_paste_action<A: ClipboardAdapter>(
     now: Instant,
     restore_delay: Duration,
 ) -> Result<(), DeliveryError> {
+    execute_pre_paste_action_for_target(
+        adapter,
+        decision,
+        source_id,
+        snapshot,
+        recovery_text,
+        shortcut,
+        &PasteTarget::default(),
+        pending_restore,
+        now,
+        restore_delay,
+    )
+}
+
+/// Target-aware Pre-Paste Gate action execution (`REQ-INJ-04/05`).
+/// If emitting the paste keystroke fails, the owned clipboard source is immediately restored/cleared.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_pre_paste_action_for_target<A: ClipboardAdapter>(
+    adapter: &mut A,
+    decision: PrePasteDecision,
+    source_id: u64,
+    snapshot: &ClipboardSnapshot,
+    recovery_text: &str,
+    shortcut: PasteShortcut,
+    target: &PasteTarget,
+    pending_restore: &mut PendingRestoreManager,
+    now: Instant,
+    restore_delay: Duration,
+) -> Result<(), DeliveryError> {
     match decision.action {
         ClipboardAction::None => Ok(()),
         ClipboardAction::RestorePrevious => match adapter.restore(source_id, snapshot) {
@@ -113,7 +144,14 @@ pub fn execute_pre_paste_action<A: ClipboardAdapter>(
         }
         ClipboardAction::EmitPasteAndPendingRestore => {
             if decision.emit_paste_keystroke {
-                adapter.emit_paste(shortcut)?;
+                if let Err(err) = adapter.emit_paste_for_target(shortcut, target) {
+                    let _ = if snapshot.payloads.is_empty() {
+                        adapter.clear_if_owned(source_id)
+                    } else {
+                        adapter.restore(source_id, snapshot)
+                    };
+                    return Err(err);
+                }
             }
             pending_restore.schedule(source_id, snapshot.clone(), now, restore_delay);
             Ok(())

@@ -136,6 +136,7 @@ pub enum TargetDestination {
         app_id: String,
         output: String,
         is_terminal: bool,
+        is_xwayland: bool,
         matched_code_title_regex: Option<String>,
     },
     AllowlistedPopup {

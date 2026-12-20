@@ -77,6 +77,8 @@ fn win_snap(id: u64, app_id: &str, title: &str, output: &str) -> SessionSnapshot
             app_id: Some(app_id.into()),
             title: Some(title.into()),
             output: Some(output.into()),
+            pid: None,
+            is_xwayland: false,
         }),
         focused_output: output.into(),
         mapped_layers: Vec::new(),
@@ -191,6 +193,8 @@ fn at01_at03_at04_at09_at14_at23_at24_at48_lifecycle_and_races() {
         app_id: Some("foot".into()),
         title: Some("zsh".into()),
         output: Some("eDP-1".into()),
+        pid: None,
+        is_xwayland: false,
     }));
     d.on_session_update(SessionUpdate::WindowFocusChanged(Some(2)));
     d.on_session_update(SessionUpdate::WindowFocusChanged(Some(1)));
@@ -238,6 +242,8 @@ fn at01_at03_at04_at09_at14_at23_at24_at48_lifecycle_and_races() {
         app_id: Some("obsidian".into()),
         title: Some("Incognito Vault".into()),
         output: Some("eDP-1".into()),
+        pid: None,
+        is_xwayland: false,
     }));
     assert_eq!(
         d.finish_pre_paste(Instant::now()),
@@ -730,4 +736,179 @@ fn telemetry_reports_redacted_active_target() {
         }
         _ => panic!("expected telemetry success with data"),
     }
+}
+
+struct FailingEmitClipboard {
+    inner: MockClipboardAdapter,
+}
+
+impl vold::delivery::ClipboardAdapter for FailingEmitClipboard {
+    fn protocol(&self) -> DataControlProtocol {
+        self.inner.protocol()
+    }
+    fn inspect_offer(&mut self) -> Result<vold::delivery::ClipboardOffer, DeliveryError> {
+        self.inner.inspect_offer()
+    }
+    fn snapshot_restorable(
+        &mut self,
+        restorable_mimes: &[String],
+        max_bytes: usize,
+    ) -> Result<vold::delivery::ClipboardSnapshot, DeliveryError> {
+        self.inner.snapshot_restorable(restorable_mimes, max_bytes)
+    }
+    fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError> {
+        self.inner.stage_secret(text)
+    }
+    fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError> {
+        self.inner.publish_recovery(text)
+    }
+    fn ownership(&self, source_id: u64) -> vold::delivery::SourceOwnership {
+        self.inner.ownership(source_id)
+    }
+    fn restore(
+        &mut self,
+        source_id: u64,
+        snapshot: &vold::delivery::ClipboardSnapshot,
+    ) -> Result<(), DeliveryError> {
+        self.inner.restore(source_id, snapshot)
+    }
+    fn clear_if_owned(&mut self, source_id: u64) -> Result<(), DeliveryError> {
+        self.inner.clear_if_owned(source_id)
+    }
+    fn emit_paste(&mut self, _shortcut: PasteShortcut) -> Result<(), DeliveryError> {
+        Err(DeliveryError::TargetMismatch)
+    }
+}
+
+struct FailMidTypingTyper {
+    fail_after: usize,
+    chunks: Vec<String>,
+    supports: bool,
+}
+
+impl DirectTyper for FailMidTypingTyper {
+    fn backend(&self) -> Option<DirectTypeBackend> {
+        if self.supports {
+            Some(DirectTypeBackend::Wtype)
+        } else {
+            None
+        }
+    }
+    fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
+        if self.chunks.len() >= self.fail_after {
+            return Err(DeliveryError::TargetMismatch);
+        }
+        self.chunks.push(chunk.to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted() {
+    let config = VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap();
+    let xw_snap = SessionSnapshot {
+        focused_window: Some(WindowInfo {
+            id: 50,
+            app_id: Some("Wine".into()),
+            title: Some("WinApp".into()),
+            output: Some("eDP-1".into()),
+            pid: Some(999),
+            is_xwayland: true,
+        }),
+        focused_output: "eDP-1".into(),
+        mapped_layers: Vec::new(),
+        focused_layer: None,
+        popup_focus_identifiable: false,
+    };
+
+    // Paste failure restores clipboard and emits TargetLostDiscarded (never PasteDispatched).
+    let mut d = DesktopDaemon::new(
+        config.clone(),
+        SessionCache::from_snapshot(xw_snap.clone()),
+        FailingEmitClipboard {
+            inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        },
+        RecordingTyper::wtype(),
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d.clipboard.inner.simulate_external_copy(vec![ClipboardPayload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes: b"KEEP_ORIG".to_vec(),
+    }]);
+    d.trigger_ptt_press();
+    assert!(d.stage_or_deliver(sample_processed("staged")));
+    let outcome = d.finish_pre_paste(Instant::now());
+    assert_eq!(outcome, Some(Outcome::TargetLostDiscarded));
+    assert_eq!(last_outcome(&d.events), Some(Outcome::TargetLostDiscarded));
+    assert_eq!(
+        d.clipboard.inner.current_payload("text/plain;charset=utf-8"),
+        Some(&b"KEEP_ORIG"[..])
+    );
+
+    // Mid-typing target mismatch after 1 chunk emits PartialTypingAborted.
+    let mut d_partial = DesktopDaemon::new(
+        config.clone(),
+        SessionCache::from_snapshot(xw_snap.clone()),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        FailMidTypingTyper {
+            fail_after: 1,
+            chunks: Vec::new(),
+            supports: true,
+        },
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d_partial
+        .clipboard
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        }]);
+    d_partial.trigger_ptt_press();
+    assert!(!d_partial.stage_or_deliver(sample_processed("abcdefghijkl")));
+    assert_eq!(
+        last_outcome(&d_partial.events),
+        Some(Outcome::PartialTypingAborted)
+    );
+
+    // Target mismatch before first chunk (0 chunks typed) emits TargetLostDiscarded.
+    let mut d_zero = DesktopDaemon::new(
+        config,
+        SessionCache::from_snapshot(xw_snap),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        FailMidTypingTyper {
+            fail_after: 0,
+            chunks: Vec::new(),
+            supports: true,
+        },
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d_zero
+        .clipboard
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        }]);
+    d_zero.trigger_ptt_press();
+    assert!(!d_zero.stage_or_deliver(sample_processed("abcdefghijkl")));
+    assert_eq!(
+        last_outcome(&d_zero.events),
+        Some(Outcome::TargetLostDiscarded)
+    );
+
+    // AttachSession forwards optional DISPLAY.
+    d_zero.handle_request(req(ControlRequestWire::AttachSession {
+        wayland_display: "wayland-1".into(),
+        niri_socket: "/tmp/niri.sock".into(),
+        display: Some(":0".into()),
+    }));
+    assert_eq!(
+        d_zero.take_pending_attach(),
+        Some(("wayland-1".into(), "/tmp/niri.sock".into(), Some(":0".into())))
+    );
 }

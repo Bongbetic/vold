@@ -555,3 +555,104 @@ fn niri_client_emits_windows_changed_and_self_heals_unknown_focus_id() {
         Some("code")
     );
 }
+
+#[test]
+fn niri_client_preserves_positive_pid_and_classifies_xwayland_purely() {
+    let my_pid = std::process::id() as i32;
+    let server = MockNiriServer::start(
+        "xwayland-detect",
+        json!([{ "id": 1, "output": "eDP-1", "is_focused": true }]),
+        json!([
+            {
+                "id": 1,
+                "app_id": "foot",
+                "title": "native",
+                "workspace_id": 1,
+                "pid": my_pid,
+                "is_focused": false
+            },
+            {
+                "id": 2,
+                "app_id": "steam_app_123",
+                "title": "Game",
+                "workspace_id": 1,
+                "pid": my_pid,
+                "is_xwayland": true,
+                "is_focused": true
+            },
+            {
+                "id": 3,
+                "app_id": "neg-pid",
+                "title": "Negative",
+                "workspace_id": 1,
+                "pid": -42,
+                "is_focused": false
+            }
+        ]),
+        json!({
+            "id": 2,
+            "app_id": "steam_app_123",
+            "title": "Game",
+            "workspace_id": 1,
+            "pid": my_pid,
+            "is_xwayland": true,
+            "is_focused": true
+        }),
+        json!({ "name": "eDP-1" }),
+        json!([]),
+    );
+
+    let mut cfg = NiriClientConfig::new(server.path.clone());
+    cfg.layer_poll_interval = None;
+    let mut client = NiriSessionClient::connect(cfg).expect("connect mock niri");
+    let snap = client.snapshot().unwrap();
+    let focused = snap.focused_window.unwrap();
+    assert_eq!(focused.pid, Some(my_pid as u32));
+    assert!(focused.is_xwayland);
+
+    // Native Wayland window has is_xwayland == false even if DISPLAY were set.
+    server.push_event(json!({ "WindowFocusChanged": { "id": 1 } }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if client.next_update().unwrap().is_some()
+            && client
+                .snapshot()
+                .unwrap()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.id == 1)
+        {
+            break;
+        }
+    }
+    let native = client.snapshot().unwrap().focused_window.unwrap();
+    assert_eq!(native.pid, Some(my_pid as u32));
+    assert!(!native.is_xwayland);
+
+    // Negative PID is converted to None.
+    server.push_event(json!({ "WindowFocusChanged": { "id": 3 } }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if client.next_update().unwrap().is_some()
+            && client
+                .snapshot()
+                .unwrap()
+                .focused_window
+                .as_ref()
+                .is_some_and(|w| w.id == 3)
+        {
+            break;
+        }
+    }
+    let neg = client.snapshot().unwrap().focused_window.unwrap();
+    assert_eq!(neg.pid, None);
+    assert!(!neg.is_xwayland);
+
+    // Pure classification helper recognizes xwayland-satellite and Xwayland basenames.
+    assert!(vold::session::niri::is_xwayland_basename(
+        "xwayland-satellite"
+    ));
+    assert!(vold::session::niri::is_xwayland_basename("Xwayland"));
+    assert!(!vold::session::niri::is_xwayland_basename("foot"));
+    assert!(!vold::session::niri::is_xwayland_basename("code"));
+}

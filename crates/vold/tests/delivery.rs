@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 use vold::delivery::{
-    chunk_text, classify_offer, execute_pre_paste_action, has_text_mime, is_secret_offer,
-    select_data_control_protocol, ClipboardAdapter, ClipboardClass, ClipboardOffer,
-    ClipboardPayload, ClipboardSnapshot, DeliveryError, DirectTypeBackend, DirectTypeController,
-    DirectTyper, MockClipboardAdapter, PasteShortcut, PendingRestoreManager, SourceOwnership,
-    SystemDirectTyper, DEFAULT_RESTORE_DELAY, DEFAULT_TYPE_CHUNK_DELAY,
-    MAX_DIRECT_TYPE_CHUNK_CHARS, SECRET_CLIPBOARD_MIME, SECRET_CLIPBOARD_VALUE,
+    chunk_text, classify_offer, execute_pre_paste_action, execute_pre_paste_action_for_target,
+    has_text_mime, is_secret_offer, select_data_control_protocol, ClipboardAdapter, ClipboardClass,
+    ClipboardOffer, ClipboardPayload, ClipboardSnapshot, DeliveryError, DirectTypeBackend,
+    DirectTypeController, DirectTyper, MockClipboardAdapter, PasteShortcut, PasteTarget,
+    PendingRestoreManager, SourceOwnership, SystemDirectTyper, DEFAULT_RESTORE_DELAY,
+    DEFAULT_TYPE_CHUNK_DELAY, MAX_DIRECT_TYPE_CHUNK_CHARS, SECRET_CLIPBOARD_MIME,
+    SECRET_CLIPBOARD_VALUE,
 };
 use vold::policy::{ChunkGateDecision, PolicyConfig};
 use vold_contract::{
@@ -308,4 +309,169 @@ fn direct_typing_priority_chunking_flattening_and_abort() {
     assert_eq!(abort_report.chunks_typed, 2);
     assert_eq!(typer2.chunks, vec!["abcd", "efgh"]);
     assert_eq!(abort_report.aborted.unwrap().exit_code, 6);
+}
+
+struct FailingPasteAdapter {
+    inner: MockClipboardAdapter,
+    fail_err: DeliveryError,
+}
+
+impl ClipboardAdapter for FailingPasteAdapter {
+    fn protocol(&self) -> DataControlProtocol {
+        self.inner.protocol()
+    }
+    fn inspect_offer(&mut self) -> Result<ClipboardOffer, DeliveryError> {
+        self.inner.inspect_offer()
+    }
+    fn snapshot_restorable(
+        &mut self,
+        restorable_mimes: &[String],
+        max_bytes: usize,
+    ) -> Result<ClipboardSnapshot, DeliveryError> {
+        self.inner.snapshot_restorable(restorable_mimes, max_bytes)
+    }
+    fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError> {
+        self.inner.stage_secret(text)
+    }
+    fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError> {
+        self.inner.publish_recovery(text)
+    }
+    fn ownership(&self, source_id: u64) -> SourceOwnership {
+        self.inner.ownership(source_id)
+    }
+    fn restore(
+        &mut self,
+        source_id: u64,
+        snapshot: &ClipboardSnapshot,
+    ) -> Result<(), DeliveryError> {
+        self.inner.restore(source_id, snapshot)
+    }
+    fn clear_if_owned(&mut self, source_id: u64) -> Result<(), DeliveryError> {
+        self.inner.clear_if_owned(source_id)
+    }
+    fn emit_paste(&mut self, _shortcut: PasteShortcut) -> Result<(), DeliveryError> {
+        Err(self.fail_err.clone())
+    }
+}
+
+struct FailAfterNTargetTyper {
+    fail_after: usize,
+    chunks: Vec<String>,
+}
+
+impl DirectTyper for FailAfterNTargetTyper {
+    fn backend(&self) -> Option<DirectTypeBackend> {
+        Some(DirectTypeBackend::Xdotool)
+    }
+    fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
+        if self.chunks.len() >= self.fail_after {
+            return Err(DeliveryError::TargetMismatch);
+        }
+        self.chunks.push(chunk.to_string());
+        Ok(())
+    }
+}
+
+#[test]
+fn xwayland_routing_keeps_wayland_backend_pure_and_restores_on_paste_error() {
+    // SystemDirectTyper::backend() remains Wayland-only even when xdotool is available.
+    let xdotool_only = SystemDirectTyper::from_available_with_xdotool(false, false, true);
+    assert_eq!(xdotool_only.backend(), None);
+    assert!(xdotool_only.has_xdotool());
+
+    // Xdotool args prevent leading-hyphen flag parsing and enforce clearmodifiers/delay.
+    assert_eq!(
+        vold::delivery::typing::xdotool_paste_args(PasteShortcut::CtrlV),
+        &["key", "--clearmodifiers", "--delay", "35", "ctrl+v"]
+    );
+    assert_eq!(
+        vold::delivery::typing::xdotool_paste_args(PasteShortcut::CtrlShiftV),
+        &["key", "--clearmodifiers", "--delay", "35", "ctrl+shift+v"]
+    );
+    assert_eq!(
+        vold::delivery::typing::xdotool_type_args("-n"),
+        ["type", "--delay", "0", "--", "-n"]
+    );
+
+    // Paste error immediately restores previous clipboard instead of scheduling pending restore.
+    let orig = ClipboardSnapshot {
+        payloads: vec![ClipboardPayload {
+            mime: "text/plain;charset=utf-8".into(),
+            bytes: b"ORIGINAL".to_vec(),
+        }],
+        total_bytes: 8,
+    };
+    let mut adapter = FailingPasteAdapter {
+        inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        fail_err: DeliveryError::TargetMismatch,
+    };
+    let sid = adapter.stage_secret("dictated").unwrap();
+    let mut pending = PendingRestoreManager::new();
+    let decision = resolve_pre_paste_gate(PrePasteInput {
+        ownership_lost: false,
+        cancel_requested: false,
+        target_lost: false,
+        sensitive: false,
+        focus_invalidated: false,
+    });
+    let target = PasteTarget {
+        app_id: Some("Wine".into()),
+        is_xwayland: true,
+    };
+    let err = execute_pre_paste_action_for_target(
+        &mut adapter,
+        decision,
+        sid,
+        &orig,
+        "dictated",
+        PasteShortcut::CtrlV,
+        &target,
+        &mut pending,
+        Instant::now(),
+        DEFAULT_RESTORE_DELAY,
+    )
+    .unwrap_err();
+    assert_eq!(err, DeliveryError::TargetMismatch);
+    assert!(!pending.is_pending());
+    assert_eq!(
+        adapter.inner.current_payload("text/plain;charset=utf-8"),
+        Some(&b"ORIGINAL"[..])
+    );
+
+    // When original clipboard was empty, paste error clears owned source.
+    let sid2 = adapter.stage_secret("secret").unwrap();
+    let err2 = execute_pre_paste_action_for_target(
+        &mut adapter,
+        decision,
+        sid2,
+        &ClipboardSnapshot::default(),
+        "secret",
+        PasteShortcut::CtrlV,
+        &target,
+        &mut pending,
+        Instant::now(),
+        DEFAULT_RESTORE_DELAY,
+    )
+    .unwrap_err();
+    assert_eq!(err2, DeliveryError::TargetMismatch);
+    assert!(adapter.inner.current_mimes().is_empty());
+
+    // type_text_for_target preserves chunks_typed on mid-stream error.
+    let mut typer = FailAfterNTargetTyper {
+        fail_after: 2,
+        chunks: Vec::new(),
+    };
+    let fail = DirectTypeController::type_text_for_target(
+        &mut typer,
+        "abcdefghijkl",
+        &target,
+        false,
+        Duration::ZERO,
+        |_| ChunkGateDecision::Continue,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(fail.error, DeliveryError::TargetMismatch);
+    assert_eq!(fail.chunks_typed, 2);
+    assert_eq!(fail.chars_typed, 8);
 }

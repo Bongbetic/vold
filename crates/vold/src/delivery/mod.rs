@@ -8,10 +8,13 @@ pub use classify::{
     classify_offer, has_text_mime, is_secret_offer, select_data_control_protocol,
     SECRET_CLIPBOARD_MIME, SECRET_CLIPBOARD_VALUE,
 };
-pub use controller::{execute_pre_paste_action, PendingRestoreManager, DEFAULT_RESTORE_DELAY};
+pub use controller::{
+    execute_pre_paste_action, execute_pre_paste_action_for_target, PendingRestoreManager,
+    DEFAULT_RESTORE_DELAY,
+};
 pub use typing::{
-    chunk_text, DirectTypeAbort, DirectTypeController, DirectTypeReport, SystemDirectTyper,
-    DEFAULT_TYPE_CHUNK_DELAY, MAX_DIRECT_TYPE_CHUNK_CHARS,
+    chunk_text, DirectTypeAbort, DirectTypeController, DirectTypeFailure, DirectTypeReport,
+    SystemDirectTyper, DEFAULT_TYPE_CHUNK_DELAY, MAX_DIRECT_TYPE_CHUNK_CHARS,
 };
 use vold_contract::DataControlProtocol;
 pub use wayland::{probe_data_control_protocols, MockClipboardAdapter, WaylandClipboardAdapter};
@@ -61,10 +64,17 @@ pub enum PasteShortcut {
     CtrlShiftV,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PasteTarget {
+    pub app_id: Option<String>,
+    pub is_xwayland: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectTypeBackend {
     Wtype,
     Ydotool,
+    Xdotool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +83,7 @@ pub enum DeliveryError {
     OfferTooLarge,
     OwnershipLost,
     BackendUnavailable,
+    TargetMismatch,
     Cancelled,
     Io(String),
 }
@@ -84,6 +95,7 @@ impl std::fmt::Display for DeliveryError {
             Self::OfferTooLarge => f.write_str("clipboard offer exceeds snapshot byte limit"),
             Self::OwnershipLost => f.write_str("clipboard source ownership lost"),
             Self::BackendUnavailable => f.write_str("direct-typing backend unavailable"),
+            Self::TargetMismatch => f.write_str("target window identity mismatch"),
             Self::Cancelled => f.write_str("delivery cancelled"),
             Self::Io(msg) => write!(f, "delivery I/O error: {msg}"),
         }
@@ -113,9 +125,26 @@ pub trait ClipboardAdapter {
     ) -> Result<(), DeliveryError>;
     fn clear_if_owned(&mut self, source_id: u64) -> Result<(), DeliveryError>;
     fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError>;
+    fn emit_paste_for_target(
+        &mut self,
+        shortcut: PasteShortcut,
+        _target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        self.emit_paste(shortcut)
+    }
 }
 
 pub trait DirectTyper {
     fn backend(&self) -> Option<DirectTypeBackend>;
     fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError>;
+    fn supports_target(&self, _target: &PasteTarget) -> bool {
+        self.backend().is_some()
+    }
+    fn type_chunk_for_target(
+        &mut self,
+        chunk: &str,
+        _target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        self.type_chunk(chunk)
+    }
 }

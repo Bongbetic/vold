@@ -1,5 +1,5 @@
 //! Chunked direct typing controller with per-chunk cached gate checks (`REQ-INJ-03`, `R4`).
-use super::{DeliveryError, DirectTypeBackend, DirectTyper};
+use super::{DeliveryError, DirectTypeBackend, DirectTyper, PasteShortcut, PasteTarget};
 use crate::policy::ChunkGateDecision;
 use std::path::Path;
 use std::process::Command;
@@ -42,6 +42,14 @@ pub struct DirectTypeReport {
     pub aborted: Option<DirectTypeAbort>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectTypeFailure {
+    pub error: DeliveryError,
+    pub chunks_typed: usize,
+    pub total_chunks: usize,
+    pub chars_typed: usize,
+}
+
 pub struct DirectTypeController;
 
 impl DirectTypeController {
@@ -50,16 +58,47 @@ impl DirectTypeController {
         text: &str,
         flatten_newlines: bool,
         chunk_delay: Duration,
-        mut gate_check: G,
-        mut sleep_fn: S,
+        gate_check: G,
+        sleep_fn: S,
     ) -> Result<DirectTypeReport, DeliveryError>
     where
         T: DirectTyper,
         G: FnMut(usize) -> ChunkGateDecision,
         S: FnMut(Duration),
     {
-        if typer.backend().is_none() {
-            return Err(DeliveryError::BackendUnavailable);
+        Self::type_text_for_target(
+            typer,
+            text,
+            &PasteTarget::default(),
+            flatten_newlines,
+            chunk_delay,
+            gate_check,
+            sleep_fn,
+        )
+        .map_err(|f| f.error)
+    }
+
+    pub fn type_text_for_target<T, G, S>(
+        typer: &mut T,
+        text: &str,
+        target: &PasteTarget,
+        flatten_newlines: bool,
+        chunk_delay: Duration,
+        mut gate_check: G,
+        mut sleep_fn: S,
+    ) -> Result<DirectTypeReport, DirectTypeFailure>
+    where
+        T: DirectTyper,
+        G: FnMut(usize) -> ChunkGateDecision,
+        S: FnMut(Duration),
+    {
+        if !typer.supports_target(target) {
+            return Err(DirectTypeFailure {
+                error: DeliveryError::BackendUnavailable,
+                chunks_typed: 0,
+                total_chunks: 0,
+                chars_typed: 0,
+            });
         }
         let chunks = chunk_text(text, MAX_DIRECT_TYPE_CHUNK_CHARS, flatten_newlines);
         let total_chunks = chunks.len();
@@ -75,7 +114,14 @@ impl DirectTypeController {
                     aborted: Some(DirectTypeAbort { outcome, exit_code }),
                 });
             }
-            typer.type_chunk(chunk)?;
+            if let Err(error) = typer.type_chunk_for_target(chunk, target) {
+                return Err(DirectTypeFailure {
+                    error,
+                    chunks_typed,
+                    total_chunks,
+                    chars_typed,
+                });
+            }
             chunks_typed += 1;
             chars_typed += chunk.chars().count();
             if idx + 1 < total_chunks && !chunk_delay.is_zero() {
@@ -92,7 +138,7 @@ impl DirectTypeController {
     }
 }
 
-fn find_in_path(binary: &str) -> bool {
+pub(crate) fn find_in_path(binary: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -108,14 +154,68 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
 
-/// System direct typer selecting `wtype` first, then `ydotool` fallback.
+pub(crate) fn display_is_available() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn xdotool_route_active(
+    target: &PasteTarget,
+    has_xdotool: bool,
+    display_present: bool,
+) -> bool {
+    target.is_xwayland && has_xdotool && display_present
+}
+
+pub fn xdotool_paste_args(shortcut: PasteShortcut) -> &'static [&'static str] {
+    match shortcut {
+        PasteShortcut::CtrlV => &["key", "--clearmodifiers", "--delay", "35", "ctrl+v"],
+        PasteShortcut::CtrlShiftV => &["key", "--clearmodifiers", "--delay", "35", "ctrl+shift+v"],
+    }
+}
+
+pub fn xdotool_type_args(chunk: &str) -> [&str; 5] {
+    ["type", "--delay", "0", "--", chunk]
+}
+
+/// Fail closed unless `expected_app_id` is non-empty and matches the focused X11 window class.
+pub(crate) fn verify_x11_window_class(expected_app_id: Option<&str>) -> Result<(), DeliveryError> {
+    let expected = expected_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(DeliveryError::TargetMismatch)?;
+    let output = Command::new("xdotool")
+        .args(["getwindowfocus", "getwindowclassname"])
+        .output()
+        .map_err(|_| DeliveryError::TargetMismatch)?;
+    if !output.status.success() {
+        return Err(DeliveryError::TargetMismatch);
+    }
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let actual = actual.trim();
+    if actual.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+        return Err(DeliveryError::TargetMismatch);
+    }
+    Ok(())
+}
+
+/// System direct typer selecting `wtype` first, then `ydotool` fallback for Wayland.
+/// Tracks `xdotool` separately so `backend()` remains Wayland-only (`REQ-PRV-02`).
 #[derive(Clone, Copy, Debug)]
 pub struct SystemDirectTyper {
     backend: Option<DirectTypeBackend>,
+    has_xdotool: bool,
 }
 
 impl SystemDirectTyper {
     pub fn from_available(has_wtype: bool, has_ydotool: bool) -> Self {
+        Self::from_available_with_xdotool(has_wtype, has_ydotool, false)
+    }
+
+    pub fn from_available_with_xdotool(
+        has_wtype: bool,
+        has_ydotool: bool,
+        has_xdotool: bool,
+    ) -> Self {
         let backend = if has_wtype {
             Some(DirectTypeBackend::Wtype)
         } else if has_ydotool {
@@ -123,17 +223,36 @@ impl SystemDirectTyper {
         } else {
             None
         };
-        Self { backend }
+        Self {
+            backend,
+            has_xdotool,
+        }
+    }
+
+    pub fn has_xdotool(&self) -> bool {
+        self.has_xdotool
     }
 
     pub fn detect_from_path() -> Self {
-        Self::from_available(find_in_path("wtype"), find_in_path("ydotool"))
+        Self::from_available_with_xdotool(
+            find_in_path("wtype"),
+            find_in_path("ydotool"),
+            find_in_path("xdotool"),
+        )
     }
 }
 
 impl DirectTyper for SystemDirectTyper {
     fn backend(&self) -> Option<DirectTypeBackend> {
         self.backend
+    }
+
+    fn supports_target(&self, target: &PasteTarget) -> bool {
+        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
+            true
+        } else {
+            self.backend.is_some()
+        }
     }
 
     fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
@@ -146,6 +265,10 @@ impl DirectTyper for SystemDirectTyper {
                 .args(["type", "--key-delay", "0", "--", chunk])
                 .status()
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
+            Some(DirectTypeBackend::Xdotool) => Command::new("xdotool")
+                .args(xdotool_type_args(chunk))
+                .status()
+                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
             None => return Err(DeliveryError::BackendUnavailable),
         };
         if !status.success() {
@@ -154,5 +277,26 @@ impl DirectTyper for SystemDirectTyper {
             ));
         }
         Ok(())
+    }
+
+    fn type_chunk_for_target(
+        &mut self,
+        chunk: &str,
+        target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
+            verify_x11_window_class(target.app_id.as_deref())?;
+            let status = Command::new("xdotool")
+                .args(xdotool_type_args(chunk))
+                .status()
+                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?;
+            if !status.success() {
+                return Err(DeliveryError::Io(
+                    "direct-typing backend exited non-zero".into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.type_chunk(chunk)
     }
 }

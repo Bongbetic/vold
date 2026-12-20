@@ -17,6 +17,8 @@ pub enum ControlRequestWire {
     AttachSession {
         wayland_display: String,
         niri_socket: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
     },
     #[serde(rename = "doctor")]
     Doctor {},
