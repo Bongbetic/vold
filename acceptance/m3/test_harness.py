@@ -176,5 +176,107 @@ class T3ReconnectTests(unittest.TestCase):
         self.assertEqual(out['badge'], 'V.O.L.D. · REC')
 
 
+QML_UI_FILES = QML_SOCKET_CLIENTS + ('ui/VoldStatusBar/VoldDashCard.qml',)
+
+
+class T5LayoutTests(unittest.TestCase):
+    def _src(self, rel):
+        return (harness.ROOT / rel).read_text()
+
+    def test_ac14_no_vertical_center_inside_row(self):
+        import re
+        for rel in QML_UI_FILES:
+            with self.subTest(file=rel):
+                src = self._src(rel)
+                for row_body in _qml_blocks(src, r'\bRow'):
+                    self.assertNotRegex(
+                        row_body,
+                        r'\banchors\.verticalCenter\b',
+                        f'{rel}: Row must not contain anchors.verticalCenter (use RowLayout + Layout.alignment)',
+                    )
+
+    def test_ac14_reduced_motion_bar_uses_layout_sizing(self):
+        import re
+        rel = 'ui/VoldStatusBar/VoldStatusBar.qml'
+        src = self._src(rel)
+        matches = [
+            b for b in _qml_blocks(src, r'\bRectangle')
+            if re.search(r'visible\s*:\s*root\.model\.show_waveform\s*&&\s*root\.reducedMotion', b)
+        ]
+        self.assertTrue(matches, f'{rel}: missing reducedMotion level bar Rectangle')
+        bar = min(matches, key=len)
+        self.assertRegex(bar, r'\bLayout\.preferredWidth\s*:\s*32\b',
+                         f'{rel}: reducedMotion bar must set Layout.preferredWidth: 32')
+        self.assertRegex(bar, r'\bLayout\.preferredHeight\s*:\s*4\b',
+                         f'{rel}: reducedMotion bar must set Layout.preferredHeight: 4')
+
+    def test_ac14_scrollview_has_no_y_offset_clipping(self):
+        import re
+        rel = 'ui/VoldStatusBar/VoldDashboardContent.qml'
+        src = self._src(rel)
+        scrolls = _qml_blocks(src, r'\bScrollView')
+        self.assertEqual(len(scrolls), 1, f'{rel}: expected one ScrollView')
+        sv = scrolls[0]
+        self.assertRegex(sv, r'\bcontentWidth\s*:\s*availableWidth\b')
+        self.assertNotRegex(
+            sv,
+            re.compile(r'^\s*y\s*:\s*16\s*$', re.M),
+            f'{rel}: ScrollView content must use wrapper padding instead of y: 16 offset',
+        )
+
+    def test_ac14_container_elision_and_header_constraints(self):
+        import re
+        dash_rel = 'ui/VoldStatusBar/VoldDashboardContent.qml'
+        dash = self._src(dash_rel)
+        sub_texts = [b for b in _qml_blocks(dash, r'\bText') if 'Void Oriented Linux Dictation' in b]
+        self.assertEqual(len(sub_texts), 1)
+        self.assertRegex(sub_texts[0], r'\b(?:elide|wrapMode)\s*:',
+                         f'{dash_rel}: left rail subtitle must elide or wrap')
+        hdr_texts = [b for b in _qml_blocks(dash, r'\bText') if 'Live daemon health, GPU VRAM' in b]
+        self.assertEqual(len(hdr_texts), 1)
+        self.assertRegex(hdr_texts[0], r'\bLayout\.fillWidth\s*:\s*true\b',
+                         f'{dash_rel}: header subtitle must set Layout.fillWidth: true')
+
+        card_rel = 'ui/VoldStatusBar/VoldDashCard.qml'
+        card = self._src(card_rel)
+        grids = [b for b in _qml_blocks(card, r'\bGridLayout') if '"VRAM"' in b]
+        self.assertEqual(len(grids), 1)
+        self.assertRegex(grids[0], r'\bLayout\.fillWidth\s*:\s*true\b',
+                         f'{card_rel}: GridLayout children must set Layout.fillWidth: true')
+        self.assertRegex(grids[0], r'root\.vramText[^}]*\belide\s*:\s*Text\.ElideRight\b',
+                         f'{card_rel}: VRAM text must elide')
+
+        widget_rel = 'ui/VoldStatusBar/VoldBarWidget.qml'
+        widget = self._src(widget_rel)
+        vram_texts = [b for b in _qml_blocks(widget, r'\bText') if 'root.vramText' in b]
+        self.assertEqual(len(vram_texts), 1)
+        self.assertRegex(vram_texts[0], r'\belide\s*:\s*Text\.ElideRight\b',
+                         f'{widget_rel}: VRAM label must elide inside 292px popout')
+
+    def test_ac15_dashboard_cards_avoid_fixed_260_overflow_and_r8_present(self):
+        import re
+        rel = 'ui/VoldStatusBar/VoldDashboardContent.qml'
+        src = self._src(rel)
+        self.assertNotRegex(
+            src,
+            r'\bLayout\.preferredHeight\s*:\s*260\b',
+            f'{rel}: Doctor/Outcomes cards must not use fixed Layout.preferredHeight: 260',
+        )
+        for marker in ('root.keydTrigger', 'root.selectedProfile', 'c.injection.strategy'):
+            bad_rows = [b for b in _qml_blocks(src, r'\bRow') if marker in b]
+            self.assertEqual(
+                bad_rows, [],
+                f'{rel}: button strip for {marker} must use Flow instead of Row',
+            )
+        for txt_id in ('kdTxt', 'nrTxt'):
+            matches = [b for b in _qml_blocks(src, r'\bRectangle') if f'id: {txt_id}' in b]
+            self.assertTrue(matches, f'{rel}: missing Rectangle enclosing {txt_id}')
+            box = min(matches, key=len)
+            self.assertRegex(box, r'\bclip\s*:\s*true\b',
+                             f'{rel}: {txt_id} snippet box must set clip: true')
+        rules = (harness.ROOT / 'docs/rules.md').read_text()
+        self.assertRegex(rules, re.compile(r'^- R8 \[must\]', re.M), 'docs/rules.md must define rule R8')
+
+
 if __name__ == '__main__':
     unittest.main()
