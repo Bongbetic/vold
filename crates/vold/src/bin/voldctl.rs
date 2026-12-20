@@ -269,10 +269,12 @@ fn main() {
         ["attach-session"] => ControlRequestWire::AttachSession {
             wayland_display: std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
             niri_socket: std::env::var("NIRI_SOCKET").unwrap_or_default(),
+            display: std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()),
         },
         ["attach-session", wayland_display, niri_socket] => ControlRequestWire::AttachSession {
             wayland_display: (*wayland_display).to_string(),
             niri_socket: (*niri_socket).to_string(),
+            display: std::env::var("DISPLAY").ok().filter(|s| !s.is_empty()),
         },
         ["dict", "add", spoken, canonical] => ControlRequestWire::Dict {
             action: DictAction::Add,

@@ -1,9 +1,13 @@
 //! Wayland data-control clipboard adapter (`ext-data-control-v1` > `zwlr_data_control_v1`)
 //! and deterministic `MockClipboardAdapter` for race/ownership testing.
 use super::classify::{SECRET_CLIPBOARD_MIME, SECRET_CLIPBOARD_VALUE};
+use super::typing::{
+    display_is_available, find_in_path, verify_x11_window_class, xdotool_paste_args,
+    xdotool_route_active,
+};
 use super::{
     ClipboardAdapter, ClipboardOffer, ClipboardPayload, ClipboardSnapshot, DeliveryError,
-    DirectTyper, PasteShortcut, SourceOwnership, SystemDirectTyper,
+    DirectTyper, PasteShortcut, PasteTarget, SourceOwnership, SystemDirectTyper,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -113,9 +117,27 @@ fn spawn_paste_command(shortcut: PasteShortcut) -> Result<std::process::Child, D
                 .spawn()
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
         }
+        (Some(super::DirectTypeBackend::Xdotool), shortcut) => Command::new("xdotool")
+            .args(xdotool_paste_args(shortcut))
+            .spawn()
+            .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (None, _) => return Err(DeliveryError::BackendUnavailable),
     };
     Ok(child)
+}
+
+fn spawn_paste_command_for_target(
+    shortcut: PasteShortcut,
+    target: &PasteTarget,
+) -> Result<std::process::Child, DeliveryError> {
+    if xdotool_route_active(target, find_in_path("xdotool"), display_is_available()) {
+        verify_x11_window_class(target.app_id.as_deref())?;
+        return Command::new("xdotool")
+            .args(xdotool_paste_args(shortcut))
+            .spawn()
+            .map_err(|e| DeliveryError::Io(e.kind().to_string()));
+    }
+    spawn_paste_command(shortcut)
 }
 
 enum ProtocolDevice {
@@ -780,7 +802,15 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
     }
 
     fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> {
-        let mut child = spawn_paste_command(shortcut)?;
+        self.emit_paste_for_target(shortcut, &PasteTarget::default())
+    }
+
+    fn emit_paste_for_target(
+        &mut self,
+        shortcut: PasteShortcut,
+        target: &PasteTarget,
+    ) -> Result<(), DeliveryError> {
+        let mut child = spawn_paste_command_for_target(shortcut, target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let status = loop {
             let _ = self.pump_nonblocking();

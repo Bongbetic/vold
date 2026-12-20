@@ -2,9 +2,9 @@
 use crate::cleanup::Profile;
 use crate::config::VoldConfig;
 use crate::delivery::{
-    classify_offer, execute_pre_paste_action, has_text_mime, is_secret_offer, ClipboardAdapter,
-    ClipboardClass, ClipboardSnapshot, DeliveryError, DirectTypeController, DirectTyper,
-    PasteShortcut, PendingRestoreManager, SourceOwnership,
+    classify_offer, execute_pre_paste_action_for_target, has_text_mime, is_secret_offer,
+    ClipboardAdapter, ClipboardClass, ClipboardSnapshot, DeliveryError, DirectTypeController,
+    DirectTyper, PasteShortcut, PasteTarget, PendingRestoreManager, SourceOwnership,
 };
 use crate::ipc::{ControlHandler, EventSink};
 use crate::policy::{
@@ -41,6 +41,7 @@ struct StagedDispatch {
     mode: Mode,
     profile: Profile,
     app_id: Option<String>,
+    is_xwayland: bool,
     sensitive: bool,
     source_id: u64,
     snapshot: ClipboardSnapshot,
@@ -181,7 +182,7 @@ pub struct DesktopDaemon<C, T, E> {
     pub pending_restore: PendingRestoreManager,
     staged: Option<StagedDispatch>,
     cmd_clip: Option<CommandClipSession>,
-    attached_session: Option<(String, String)>,
+    attached_session: Option<(String, String, Option<String>)>,
     attach_dirty: bool,
     breaker_resets: u64,
     breaker_reset_dirty: bool,
@@ -260,11 +261,11 @@ where
         dirty
     }
 
-    pub fn attached_session(&self) -> Option<&(String, String)> {
+    pub fn attached_session(&self) -> Option<&(String, String, Option<String>)> {
         self.attached_session.as_ref()
     }
 
-    pub fn take_pending_attach(&mut self) -> Option<(String, String)> {
+    pub fn take_pending_attach(&mut self) -> Option<(String, String, Option<String>)> {
         if self.attach_dirty {
             self.attach_dirty = false;
             self.attached_session.clone()
@@ -586,6 +587,24 @@ where
         }
     }
 
+    fn active_paste_target(&self) -> PasteTarget {
+        match self.policy.active_destination() {
+            Some(TargetDestination::Window {
+                app_id,
+                is_xwayland,
+                ..
+            }) => PasteTarget {
+                app_id: if app_id.is_empty() {
+                    None
+                } else {
+                    Some(app_id.clone())
+                },
+                is_xwayland: *is_xwayland,
+            },
+            _ => PasteTarget::default(),
+        }
+    }
+
     /// Run pre-staging and delivery (or stage for paste-settle window).
     /// Returns `true` if staged awaiting `finish_pre_paste`.
     pub fn stage_or_deliver(&mut self, result: ProcessedUtterance) -> bool {
@@ -641,9 +660,10 @@ where
             false
         };
 
+        let target = self.active_paste_target();
         let ctx = PreStagingContext {
             clipboard_class,
-            direct_type_available: self.typer.backend().is_some(),
+            direct_type_available: self.typer.supports_target(&target),
             text_has_newlines: result.final_text.contains('\n') || result.final_text.contains('\r'),
             live_snapshot: Some(self.session.snapshot()),
             command_clipboard_changed,
@@ -662,6 +682,7 @@ where
                         mode,
                         profile,
                         app_id,
+                        is_xwayland: target.is_xwayland,
                         sensitive,
                         source_id,
                         snapshot,
@@ -708,9 +729,10 @@ where
                     &mut self.policy,
                     PolicyEngine::new(self.config.to_policy_config()).expect("valid policy"),
                 );
-                let report = DirectTypeController::type_text(
+                let report = DirectTypeController::type_text_for_target(
                     &mut self.typer,
                     &result.final_text,
+                    &target,
                     flatten_newlines,
                     Duration::from_millis(self.config.injection.type_chunk_delay_ms),
                     |typed| policy.evaluate_next_chunk(typed),
@@ -719,9 +741,15 @@ where
                 let outcome = match report {
                     Ok(r) if r.aborted.is_some() => r.aborted.unwrap().outcome,
                     Ok(_) => policy.complete_direct_typing(),
-                    Err(_) => {
+                    Err(fail) => {
                         let _ = policy.handle_cancel();
-                        Outcome::PrivacyNoDirectBackend
+                        if fail.chunks_typed > 0 {
+                            Outcome::PartialTypingAborted
+                        } else if fail.error == DeliveryError::BackendUnavailable {
+                            Outcome::PrivacyNoDirectBackend
+                        } else {
+                            Outcome::TargetLostDiscarded
+                        }
                     }
                 };
                 self.policy = policy;
@@ -812,17 +840,27 @@ where
         let ownership_lost = self.clipboard.ownership(staged.source_id) != SourceOwnership::Owned;
         let decision = self.policy.evaluate_pre_paste_live(ownership_lost);
         let delay = Duration::from_millis(self.config.injection.restore_delay_ms);
-        let _ = execute_pre_paste_action(
+        let target = PasteTarget {
+            app_id: staged.app_id.clone(),
+            is_xwayland: staged.is_xwayland,
+        };
+        let action_res = execute_pre_paste_action_for_target(
             &mut self.clipboard,
             decision,
             staged.source_id,
             &staged.snapshot,
             &staged.text,
             staged.shortcut,
+            &target,
             &mut self.pending_restore,
             now,
             delay,
         );
+        let outcome = if action_res.is_err() && decision.emit_paste_keystroke {
+            Outcome::TargetLostDiscarded
+        } else {
+            decision.outcome
+        };
         self.policy
             .set_pending_restore(self.pending_restore.is_pending());
         self.record_history_if_allowed(
@@ -839,18 +877,18 @@ where
                 fallback_chunks: staged.fallback_chunks,
                 total_chunks: staged.total_chunks,
             },
-            decision.outcome,
+            outcome,
         );
         self.emit_completed(
             Some(staged.utterance_id),
-            decision.outcome,
+            outcome,
             staged.fallback_used,
             staged.fallback_reason,
             staged.fallback_chunks,
             staged.total_chunks,
         );
         self.emit_state_changed(None, None, None, None, false);
-        Some(decision.outcome)
+        Some(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -984,8 +1022,13 @@ where
             ControlRequestWire::AttachSession {
                 wayland_display,
                 niri_socket,
+                display,
             } => {
-                self.attached_session = Some((wayland_display.clone(), niri_socket.clone()));
+                self.attached_session = Some((
+                    wayland_display.clone(),
+                    niri_socket.clone(),
+                    display.clone(),
+                ));
                 self.attach_dirty = true;
                 ok_response(self.policy.state(), self.policy.active_utterance_id())
             }

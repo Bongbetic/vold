@@ -400,7 +400,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         let _ = daemon.clipboard.pump_nonblocking();
         let _ = daemon.events.accept_subscribers();
         let _ = ctl_server.poll_once(&mut daemon);
-        if let Some((wl_display, niri_sock)) = daemon.take_pending_attach() {
+        if let Some((wl_display, niri_sock, x11_display)) = daemon.take_pending_attach() {
+            if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
+                std::env::set_var("DISPLAY", &disp);
+            }
             if !wl_display.is_empty() {
                 std::env::set_var("WAYLAND_DISPLAY", &wl_display);
                 if let Ok(new_clip) = WaylandClipboardAdapter::connect() {

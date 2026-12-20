@@ -17,6 +17,8 @@ pub struct WindowInfo {
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub output: Option<String>,
+    pub pid: Option<u32>,
+    pub is_xwayland: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

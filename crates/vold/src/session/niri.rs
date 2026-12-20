@@ -87,6 +87,10 @@ struct NiriWindow {
     output: Option<String>,
     #[serde(default)]
     is_focused: Option<bool>,
+    #[serde(default)]
+    pid: Option<i32>,
+    #[serde(default)]
+    is_xwayland: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -118,16 +122,46 @@ fn to_layer_surface(layer: NiriLayer) -> LayerSurfaceInfo {
     }
 }
 
+/// Pure check for whether a process exe/argv0 basename identifies XWayland.
+pub fn is_xwayland_basename(name: &str) -> bool {
+    matches!(name, "xwayland-satellite" | "Xwayland")
+}
+
+fn proc_is_xwayland(pid: u32) -> bool {
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+            if is_xwayland_basename(name) {
+                return true;
+            }
+        }
+    }
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let arg0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+        if let Ok(arg0_str) = std::str::from_utf8(arg0) {
+            if let Some(name) = Path::new(arg0_str).file_name().and_then(|s| s.to_str()) {
+                if is_xwayland_basename(name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn to_window_info(win: NiriWindow, workspace_outputs: &HashMap<u64, String>) -> WindowInfo {
     let output = win.output.filter(|s| !s.is_empty()).or_else(|| {
         win.workspace_id
             .and_then(|ws| workspace_outputs.get(&ws).cloned())
     });
+    let pid = win.pid.and_then(|p| u32::try_from(p).ok().filter(|&v| v > 0));
+    let is_xwayland = win.is_xwayland == Some(true) || pid.is_some_and(proc_is_xwayland);
     WindowInfo {
         id: win.id,
         app_id: win.app_id,
         title: win.title,
         output,
+        pid,
+        is_xwayland,
     }
 }
 

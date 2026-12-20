@@ -14,6 +14,8 @@ fn window_snap(id: u64, app_id: &str, title: &str, output: &str) -> SessionSnaps
             app_id: Some(app_id.into()),
             title: Some(title.into()),
             output: Some(output.into()),
+            pid: None,
+            is_xwayland: false,
         }),
         focused_output: output.into(),
         mapped_layers: Vec::new(),
@@ -532,6 +534,8 @@ fn v11_launcher_dictation_allows_sole_mapped_launcher_and_blocks_password_or_loc
         app_id: Some("code".into()),
         title: Some("main.rs".into()),
         output: Some("eDP-1".into()),
+        pid: None,
+        is_xwayland: false,
     };
     let launcher_snap = SessionSnapshot {
         focused_window: Some(bg_win.clone()),
@@ -653,4 +657,41 @@ fn reverse_dns_terminal_app_id_uses_ctrl_shift_v() {
             ..
         }
     ));
+}
+
+#[test]
+fn target_destination_carries_xwayland_flag() {
+    let config = PolicyConfig::reference_default();
+    let mut engine = PolicyEngine::new(config).unwrap();
+    let xw_snap = SessionSnapshot {
+        focused_window: Some(WindowInfo {
+            id: 77,
+            app_id: Some("Wine".into()),
+            title: Some("App".into()),
+            output: Some("eDP-1".into()),
+            pid: Some(1234),
+            is_xwayland: true,
+        }),
+        focused_output: "eDP-1".into(),
+        mapped_layers: Vec::new(),
+        focused_layer: None,
+        popup_focus_identifiable: false,
+    };
+    match engine.evaluate_trigger(Mode::Ptt, &xw_snap) {
+        AuthorizedEffect::StartCapture {
+            destination: TargetDestination::Window { is_xwayland, .. },
+            ..
+        } => assert!(is_xwayland),
+        other => panic!("unexpected {other:?}"),
+    }
+    engine.handle_cancel();
+
+    let wl_snap = window_snap(78, "foot", "zsh", "eDP-1");
+    match engine.evaluate_trigger(Mode::Ptt, &wl_snap) {
+        AuthorizedEffect::StartCapture {
+            destination: TargetDestination::Window { is_xwayland, .. },
+            ..
+        } => assert!(!is_xwayland),
+        other => panic!("unexpected {other:?}"),
+    }
 }
