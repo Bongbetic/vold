@@ -293,6 +293,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     }
 
     let config = VoldConfig::load_or_default(&config_path)?;
+    config.validate()?;
     ensure_private_dir(&runtime_dir).map_err(|e| e.to_string())?;
     ensure_private_dir(&data_dir).map_err(|e| e.to_string())?;
 
@@ -357,8 +358,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         let capture_helper = resolve_helper_binary("vold-capture-helper");
         match (home, runtime_root, asr_exe, capture_helper) {
             (Some(h), Some(rr), Some(asr), Some(helper)) => {
-                let deadline =
-                    vold::supervision::Deadline(Instant::now() + vold::supervision::WARMUP_TIMEOUT);
+                let warmup_timeout = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
+                let idle_unload = (daemon.config.general.idle_unload_sec > 0)
+                    .then(|| Duration::from_secs(daemon.config.general.idle_unload_sec));
+                let deadline = vold::supervision::Deadline(Instant::now() + warmup_timeout);
                 match vold::pipeline::DaemonPipeline::open_native(
                     &h,
                     &rr,
@@ -368,7 +371,16 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     Vec::new(),
                     deadline,
                 ) {
-                    Ok(p) => Some(p),
+                    Ok(p) => {
+                        let mut p = p.with_idle_unload(idle_unload);
+                        if let Err(err) = p.prewarm(
+                            vold::supervision::Deadline(Instant::now() + warmup_timeout),
+                            daemon.config.cleanup_llm.enabled,
+                        ) {
+                            eprintln!("WARN: PREWARM_FAILED ({})", err.kind());
+                        }
+                        Some(p)
+                    }
                     Err(err) => {
                         eprintln!("WARN: PIPELINE_UNAVAILABLE ({})", err.kind());
                         None
@@ -462,7 +474,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         #[cfg(feature = "native-capture")]
         {
             use vold::pipeline::{PipelineNotice, StageOutcome, StartOutcome};
-            use vold::supervision::{Deadline, WARMUP_TIMEOUT};
+            use vold::supervision::Deadline;
             use vold_contract::{Mode, State};
 
             if daemon.take_breaker_reset() {
@@ -501,7 +513,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 if let Some(uid) = cur_uid {
                     if active_capture_uid != Some(uid) {
                         if let Some(p) = pipeline_slot.as_mut() {
-                            let dl = Deadline(Instant::now() + WARMUP_TIMEOUT);
+                            let dl = Deadline(
+                                Instant::now()
+                                    + Duration::from_millis(daemon.config.asr.warmup_timeout_ms),
+                            );
                             match p.start(uid, dl) {
                                 Ok(StartOutcome::Recording) => {
                                     for notice in p.take_notices() {
@@ -678,7 +693,9 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_tick) >= Duration::from_secs(1) {
                     last_tick = now;
-                    let _ = p.tick(now, Deadline(now + WARMUP_TIMEOUT));
+                    let warmup_timeout =
+                        Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
+                    let _ = p.tick(now, Deadline(now + warmup_timeout));
                 }
             }
         }

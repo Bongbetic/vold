@@ -59,6 +59,7 @@ pub struct DaemonPipeline<S, V> {
     asr_failures: u32,
     asr_retry: Option<Instant>,
     last_activity: Instant,
+    idle_unload: Option<Duration>,
     _vad_generation: Option<crate::models::VerifiedGeneration>,
 }
 impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
@@ -135,8 +136,16 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             asr_failures: 0,
             asr_retry: None,
             last_activity: Instant::now(),
+            idle_unload: Some(Duration::from_secs(600)),
             _vad_generation: None,
         })
+    }
+    pub fn with_idle_unload(mut self, idle_unload: Option<Duration>) -> Self {
+        self.idle_unload = idle_unload;
+        self
+    }
+    pub fn llama_desired(&self) -> bool {
+        self.llama_desired
     }
     pub fn source_mut(&mut self) -> &mut S {
         self.capture.as_mut().expect("capture owner").source_mut()
@@ -197,8 +206,15 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                         self.asr_warm = true;
                         self.asr_retry = None;
                         self.asr_fault = None;
+                        if self.active.is_none() {
+                            self.last_activity = Instant::now();
+                        }
                     } else {
-                        self.asr_fault = Some(status);
+                        if self.active.is_some() {
+                            self.asr_fault = Some(status);
+                        } else {
+                            self.asr_fault = None;
+                        }
                         if matches!(status, AsrControl::Timeout | AsrControl::Crashed) {
                             self.crash();
                         }
@@ -206,7 +222,11 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.asr_task = None;
-                    self.asr_fault = Some(AsrControl::Crashed);
+                    if self.active.is_some() {
+                        self.asr_fault = Some(AsrControl::Crashed);
+                    } else {
+                        self.asr_fault = None;
+                    }
                     self.crash();
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -216,7 +236,12 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             match receiver.try_recv() {
                 Ok(result) => {
                     match result {
-                        Ok(worker) => self.llama = Some(worker),
+                        Ok(worker) => {
+                            self.llama = Some(worker);
+                            if self.active.is_none() {
+                                self.last_activity = Instant::now();
+                            }
+                        }
                         Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
                             self.llama_recovery.record_crash(Instant::now())
                         }
@@ -307,6 +332,18 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     }
     pub fn reset_llama_breaker(&mut self) {
         self.llama_recovery.reset();
+    }
+    pub fn prewarm(&mut self, deadline: Deadline, enable_llm: bool) -> io::Result<()> {
+        self.poll_workers();
+        if self.active.is_some() || self.terminal.is_some() || self.asr_breaker.is_open() {
+            return Ok(());
+        }
+        self.last_activity = Instant::now();
+        if enable_llm {
+            self.llama_desired = true;
+            self.schedule_llama(deadline);
+        }
+        self.schedule_asr(0, deadline)
     }
     pub fn start(&mut self, id: u64, deadline: Deadline) -> io::Result<StartOutcome> {
         self.poll_workers();
@@ -506,7 +543,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         if self.active.is_none()
             && self.asr_task.is_none()
             && (self.asr_warm || self.llama.is_some())
-            && now.saturating_duration_since(self.last_activity) >= Duration::from_secs(600)
+            && self
+                .idle_unload
+                .is_some_and(|timeout| now.saturating_duration_since(self.last_activity) >= timeout)
         {
             self.idle_unload(deadline)?;
             self.last_activity = now;
