@@ -30,15 +30,16 @@ ShellRoot {
                 } catch (err) {}
             }
         }
-        onConnectedChanged: {
-            if (!connected) reconnectTimer.restart();
+        onError: {
+            connected = false;
         }
     }
 
     Timer {
         id: reconnectTimer
         interval: 1500
-        repeat: false
+        repeat: true
+        running: !eventsSocket.connected
         onTriggered: {
             if (!eventsSocket.connected) eventsSocket.connected = true;
         }
