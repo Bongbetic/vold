@@ -144,6 +144,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         self.idle_unload = idle_unload;
         self
     }
+    pub fn llama_desired(&self) -> bool {
+        self.llama_desired
+    }
     pub fn source_mut(&mut self) -> &mut S {
         self.capture.as_mut().expect("capture owner").source_mut()
     }
