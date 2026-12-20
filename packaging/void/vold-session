@@ -34,14 +34,14 @@ wait_for_session_env() {
             return 0
         fi
         attempt=$((attempt + 1))
-        sleep 0.5
+        sleep 0.5 9>&-
     done
     printf 'vold-session: timed out waiting for NIRI_SOCKET and WAYLAND_DISPLAY\n' >&2
     return 1
 }
 
 is_externally_supervised() {
-    if [ -e "$service/supervise/ok" ] && sv status "$service" >/dev/null 2>&1; then
+    if [ -e "$service/supervise/ok" ] && sv status "$service" 9>&- >/dev/null 2>&1; then
         return 0
     fi
     return 1
@@ -51,21 +51,32 @@ attach_session() {
     attempt=0
     max_attempts=60
     while [ "$attempt" -lt "$max_attempts" ]; do
-        if voldctl attach-session >/dev/null 2>&1; then
+        if voldctl attach-session 9>&- >/dev/null 2>&1; then
             return 0
         fi
         if [ ! -S "$NIRI_SOCKET" ]; then
             return 1
         fi
-        if [ -n "${runsv_pid:-}" ] && ! kill -0 "$runsv_pid" 2>/dev/null; then
+        if [ "$owns_runsv" -eq 1 ] && [ -n "${runsv_pid:-}" ] && ! kill -0 "$runsv_pid" 2>/dev/null; then
+            wait "$runsv_pid" >/dev/null 2>&1 || true
+            runsv_pid=""
+            owns_runsv=0
+            if is_externally_supervised; then
+                attempt=$((attempt + 1))
+                sleep 0.5 9>&-
+                continue
+            fi
             return 1
         fi
         attempt=$((attempt + 1))
-        sleep 0.5
+        sleep 0.5 9>&-
     done
     printf 'vold-session: timed out waiting for voldctl attach-session\n' >&2
     return 1
 }
+
+runsv_pid=""
+owns_runsv=0
 
 wait_for_session_env
 
@@ -76,22 +87,39 @@ if is_externally_supervised; then
     exit $?
 fi
 
-runsv_pid=""
 cleanup() {
     trap - EXIT INT TERM HUP
-    sv -w 5 down "$service" >/dev/null 2>&1 || true
-    if [ -n "$runsv_pid" ]; then
-        kill "$runsv_pid" >/dev/null 2>&1 || true
+    if [ "$owns_runsv" -eq 1 ] && [ -n "$runsv_pid" ]; then
+        if kill -0 "$runsv_pid" 2>/dev/null; then
+            if ! sv -w 5 down "$service" 9>&- >/dev/null 2>&1; then
+                sv -w 1 force-stop "$service" 9>&- >/dev/null 2>&1 || true
+            fi
+            kill "$runsv_pid" >/dev/null 2>&1 || true
+            wait_tries=0
+            while [ "$wait_tries" -lt 20 ] && kill -0 "$runsv_pid" 2>/dev/null; do
+                sleep 0.1 9>&-
+                wait_tries=$((wait_tries + 1))
+            done
+            if kill -0 "$runsv_pid" 2>/dev/null; then
+                kill -KILL "$runsv_pid" >/dev/null 2>&1 || true
+            fi
+        fi
         wait "$runsv_pid" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT INT TERM HUP
 
-runsv "$service" &
+owns_runsv=1
+runsv "$service" 9>&- &
 runsv_pid=$!
 
-attach_session || true
+attach_rc=0
+attach_session || attach_rc=$?
+
+if [ "$owns_runsv" -eq 0 ]; then
+    exit "$attach_rc"
+fi
 
 while [ -S "$NIRI_SOCKET" ] && kill -0 "$runsv_pid" 2>/dev/null; do
-    sleep 1
+    sleep 1 9>&-
 done
