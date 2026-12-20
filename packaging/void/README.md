@@ -1,8 +1,8 @@
 # V.O.L.D. Void Linux Package & Host Setup
 
-## XBPS Package Installation (`v1.1.2`)
+## XBPS Package Installation (`v1.1.3`)
 
-Install from a local XBPS repository directory containing `vold-1.1.2_1.x86_64.xbps` and `x86_64-repodata`:
+Install from a local XBPS repository directory containing `vold-1.1.3_1.x86_64.xbps` and `x86_64-repodata`:
 
 ```sh
 sudo xbps-install -R /path/to/repo -y vold

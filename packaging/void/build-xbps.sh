@@ -2,7 +2,7 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PKGVER="${PKGVER:-1.1.2_1}"
+PKGVER="${PKGVER:-1.1.3_1}"
 ARCH="${ARCH:-$(xbps-uhelper arch)}"
 OUT_DIR="${OUT_DIR:-/tmp/vold-release-v1.0.0}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/vold-release-target}"

@@ -456,7 +456,7 @@ Rectangle {
                         Layout.fillWidth: true
                         spacing: 2
                         Text {
-                            text: "V.O.L.D. v1.1.2"
+                            text: "V.O.L.D. v1.1.3"
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
