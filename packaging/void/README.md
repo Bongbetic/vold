@@ -1,12 +1,22 @@
 # V.O.L.D. Void Linux Package & Host Setup
 
-## XBPS Package Installation (`v1.1.3`)
+## XBPS Package Installation (`v1.2.0`)
 
-Install from a local XBPS repository directory containing `vold-1.1.3_1.x86_64.xbps` and `x86_64-repodata`:
+Use a local XBPS repository directory containing `vold-1.2.0_1.x86_64.xbps`, `x86_64-repodata` and `SHA256SUMS`. Verify the files with `sha256sum -c SHA256SUMS` in that directory. Before an upgrade, stop V.O.L.D. only when idle, make an owner-only SQLite online backup including WAL state, preserve configuration and service files, and verify integrity on a private restore. Keep the existing models and user settings.
+
+Set `REPO` to the absolute path of the verified repository and inspect the proposed transaction:
 
 ```sh
-sudo xbps-install -R /path/to/repo -y vold
+xbps-install -n -i -R "$REPO" vold-1.2.0_1
 ```
+
+Proceed only if the dry run upgrades the intended package alone. The operator can then install it with the required privilege:
+
+```sh
+xbps-install -i -R "$REPO" vold-1.2.0_1
+```
+
+Restore service supervision and session attachment, then check `xbps-query -p pkgver vold`, `xbps-pkgdb --checks files vold`, `voldctl doctor` and `voldctl status` and verify normal operation.
 
 Installed layout:
 - Binaries: `/usr/bin/{vold,voldctl,vold-asr,vold-capture-helper,vold-dashboard,vold-session}`
@@ -24,6 +34,8 @@ To build the `.xbps` package locally from source:
 ```
 
 Environment overrides: `PKGVER`, `ARCH`, `OUT_DIR`, `CARGO_TARGET_DIR`. An `xbps-src` template is also provided at `packaging/void/xbps/template`.
+
+For downgrade, first rehearse the Void downgrade tool with the verified prior package and a matching consistent database and configuration on disposable state. A separately approved rollback preserves newer state, restores the matching backup and package, and repeats integrity and service checks. Do not restore a stale database over newer data without reconciliation. The separate xbps-src source checksum is unqualified and is not evidence for this binary release.
 
 ## Post-Install / Manual Host Setup (`#17`)
 

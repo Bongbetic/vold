@@ -1,0 +1,158 @@
+"""Release contracts, using a small genuine XBPS repository fixture."""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+ROOT = Path(__file__).resolve().parents[2]
+ENTRY = ROOT / 'acceptance/release/package.py'
+ASSETS = ('vold-1.2.0_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
+
+
+def module(test):
+    test.assertTrue(ENTRY.is_file(), 'release adapter and builder are missing')
+    spec = importlib.util.spec_from_file_location('release_package', ENTRY)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+class ReleaseAcceptance(unittest.TestCase):
+    def test_ac1_release_metadata_and_documents(self):
+        template = (ROOT / 'packaging/void/xbps/template').read_text()
+        self.assertIn('\nversion=1.2.0\n', '\n' + template)
+        self.assertIn('\nrevision=1\n', '\n' + template)
+        notes = ROOT / 'docs/releases/v1.2.0.md'
+        self.assertTrue(notes.is_file(), 'release notes missing')
+        text = notes.read_text().lower()
+        for term in ('opt-in', 'undo', 'backup', 'upgrade', *ASSETS):
+            self.assertIn(term.lower(), text)
+
+    def test_ac1_all_app_surfaces_and_model_links(self):
+        readme = (ROOT / 'README.md').read_text()
+        for asset in ASSETS:
+            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.2.0/' + asset, readme)
+        for asset in ('MODELS-SHA256SUMS', 'vold-models-asr-vad-v1.0.0.tar.zst',
+                      'vold-models-llm-cuda-v1.0.0.tar.zst',
+                      'vold-runtime-ort-cuda12-v1.0.0.tar.zst',
+                      'vold-runtime-cudnn9-v1.0.0.tar.zst'):
+            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.0.0/' + asset, readme)
+        setup = (ROOT / 'scripts/setup-vold.sh').read_text()
+        self.assertIn('VOLD_VERSION="1.2.0"', setup)
+        self.assertIn('VOLD_PKGVER="1.2.0_1"', setup)
+        self.assertIn('MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"', setup)
+        self.assertEqual(json.loads((ROOT / 'ui/VoldStatusBar/plugin.json').read_text())['version'], '1.2.0')
+        self.assertIn('V.O.L.D. v1.2.0', (ROOT / 'ui/VoldStatusBar/VoldDashboardContent.qml').read_text())
+        self.assertIn('1.2.0_1', (ROOT / 'packaging/void/build-xbps.sh').read_text())
+        packaging = (ROOT / 'packaging/void/README.md').read_text()
+        for term in ('1.2.0', '1.2.0_1', 'backup', 'upgrade'):
+            self.assertIn(term, packaging.lower())
+
+    def fixture(self, root):
+        stage = root / 'stage'
+        repo = root / 'repo'
+        (stage / 'usr/bin').mkdir(parents=True)
+        repo.mkdir()
+        binary = stage / 'usr/bin/vold'
+        binary.write_bytes(b'fixture binary\n')
+        binary.chmod(0o755)
+        subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.0_1',
+                        '-s', 'fixture', str(stage)], cwd=repo, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(['xbps-rindex', '-a', str(repo / ASSETS[0])], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (repo / ASSETS[2]).write_text(''.join(
+            hashlib.sha256((repo / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+            for name in ASSETS[:2]))
+        return stage, repo
+
+    def test_ac2_real_fixture_repeatable_and_exact(self):
+        pkg = module(self)
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            stage, repo = self.fixture(Path(tmp))
+            first = pkg.verified_bundle_bytes(repo, stage)
+            second = pkg.verified_bundle_bytes(repo, stage)
+            self.assertEqual(first, second)
+            with tarfile.open(fileobj=io.BytesIO(first)) as tar:
+                self.assertEqual(set(tar.getnames()), set(ASSETS))
+                for name in ASSETS:
+                    self.assertEqual(tar.extractfile(name).read(), (repo / name).read_bytes())
+
+    def test_ac2_rejects_corruption_missing_and_extra(self):
+        pkg = module(self)
+        for damage in ('package', 'index', 'missing', 'extra', 'payload'):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+                stage, repo = self.fixture(Path(tmp))
+                if damage in ('package', 'index'):
+                    target = repo / ASSETS[0 if damage == 'package' else 1]
+                    target.write_bytes(target.read_bytes() + b'corrupt')
+                elif damage == 'missing':
+                    (repo / ASSETS[1]).unlink()
+                elif damage == 'extra':
+                    (repo / 'private-data').write_bytes(b'extra')
+                else:
+                    (stage / 'usr/bin/vold').write_bytes(b'wrong')
+                with self.assertRaises((ValueError, OSError)):
+                    pkg.verified_bundle_bytes(repo, stage)
+
+    def test_ac2_rejects_stale_index_and_payload_inventory(self):
+        pkg = module(self)
+        for damage in ('permissions', 'extra_payload', 'stale_index', 'bad_index'):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+                stage, repo = self.fixture(Path(tmp))
+                if damage == 'permissions':
+                    (stage / 'usr/bin/vold').chmod(0o644)
+                elif damage == 'extra_payload':
+                    (stage / 'usr/bin/unlisted').write_bytes(b'extra')
+                    (repo / ASSETS[0]).unlink()
+                    subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.0_1',
+                                    '-s', 'fixture', str(stage)], cwd=repo, check=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    (stage / 'usr/bin/unlisted').unlink()
+                elif damage == 'stale_index':
+                    (repo / ASSETS[0]).write_bytes((repo / ASSETS[0]).read_bytes() + b'changed')
+                else:
+                    (repo / ASSETS[1]).write_bytes(b'invalid index')
+                (repo / ASSETS[2]).write_text(''.join(
+                    hashlib.sha256((repo / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+                    for name in ASSETS[:2]))
+                with self.assertRaises((ValueError, OSError)):
+                    pkg.verified_bundle_bytes(repo, stage)
+
+    def test_ac3_exact_results_and_fail_closed(self):
+        pkg = module(self)
+        good_workspace = {'complete': True, 'cases': {'adapter': 'pass', 'workspace': 'pass'}}
+        good_package = {'one': 'pass'}
+        expected = {'complete': True, 'cases': {'adapter': 'pass', 'workspace': 'pass', 'package': 'pass'}}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pkg.emit_regression(good_workspace, good_package)
+        self.assertEqual(json.loads(out.getvalue()), expected)
+        for workspace, package in [({}, good_package),
+                ({'complete': False, 'cases': good_workspace['cases']}, good_package),
+                ({'complete': True, 'cases': {'adapter': 'pass'}}, good_package),
+                ({'complete': True, 'cases': {'adapter': 'pass', 'workspace': 'skip'}}, good_package),
+                ({'complete': True, 'cases': {'adapter': 'pass', 'workspace': 'pass', 'extra': 'pass'}}, good_package),
+                (good_workspace, {}), (good_workspace, {'one': 'fail'}),
+                (good_workspace, {'one': 'skip'})]:
+            with self.subTest(workspace=workspace, package=package):
+                out = io.StringIO()
+                with redirect_stdout(out), self.assertRaises((ValueError, TypeError)):
+                    pkg.emit_regression(workspace, package)
+                self.assertEqual(out.getvalue(), '')
+
+    def test_ac3_timeout_propagates_without_success_output(self):
+        pkg = module(self)
+        def timeout(*args, **kwargs):
+            raise subprocess.TimeoutExpired('fixture', 1)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(subprocess.TimeoutExpired):
+            pkg.run_regression(runner=timeout)
+        self.assertEqual(out.getvalue(), '')
