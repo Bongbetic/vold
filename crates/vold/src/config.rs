@@ -373,6 +373,7 @@ impl VoldConfig {
             self.general.idle_unload_sec,
             self.general.history_enabled,
         ));
+        s.push_str(&format!("[learning]\nenabled = {}\n\n", self.learning.enabled));
         s.push_str(&format!(
             "[hardware]\ncuda_device = {}\n\n",
             esc(&self.hardware.cuda_device),
@@ -556,6 +557,27 @@ pub fn parse_ptt_key(name: &str) -> Option<u16> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn learning_configuration_survives_atomic_updates() {
+        let dir = std::env::temp_dir().join(format!("vold-learning-config-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut cfg = VoldConfig::default();
+        assert!(!VoldConfig::from_toml_str("[general]\n").unwrap().learning.enabled);
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        cfg.learning.enabled = true;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        cfg.general.idle_unload_sec = 123;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        cfg.learning.enabled = false;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn save_atomic_enforces_0600_roundtrips_and_rejects_bad_regex() {

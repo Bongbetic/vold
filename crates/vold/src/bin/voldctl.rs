@@ -257,6 +257,7 @@ fn main() {
 
     let wire = match str_args.as_slice() {
         ["learn"] => ControlRequestWire::Learn {},
+        ["learn", "--undo"] => ControlRequestWire::LearnUndo {},
         ["toggle"] => ControlRequestWire::Toggle {},
         ["stop"] => ControlRequestWire::Stop {},
         ["cancel"] => ControlRequestWire::Cancel {},

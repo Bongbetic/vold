@@ -439,6 +439,17 @@ fn correction_phrase(original: &str, selected: &str) -> Option<(String, String)>
         || new.iter().filter(|&&word| word == right).count() != 1 { return None; }
     let spoken = a.join(" ");
     let replacement = b.join(" ");
+    let bounds = |s: &str| -> Option<(usize, usize)> {
+        let core = |c: char| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c);
+        let start = s.char_indices().find(|(_, c)| core(*c))?.0;
+        let (end, ch) = s.char_indices().rev().find(|(_, c)| core(*c))?;
+        Some((start, end + ch.len_utf8()))
+    };
+    let (sa, sb) = bounds(&spoken)?;
+    let (ra, rb) = bounds(&replacement)?;
+    if spoken[..sa] != replacement[..ra] || spoken[sb..] != replacement[rb..] { return None; }
+    let spoken = spoken[sa..sb].to_owned();
+    let replacement = replacement[ra..rb].to_owned();
     if spoken.len() > 128 || replacement.len() > 128 { return None; }
     Some((spoken, replacement))
 }
@@ -453,6 +464,8 @@ pub struct DesktopDaemon<C, T, E> {
     pub store: SqliteStore,
     pub pending_restore: PendingRestoreManager,
     learning_candidate: Option<LearningCandidate>,
+    learned_snapshot: std::cell::Cell<Option<u64>>,
+    learned_revoked: std::cell::Cell<Option<u64>>,
     staged: Option<StagedDispatch>,
     cmd_clip: Option<CommandClipSession>,
     attached_session: Option<(String, String, Option<String>)>,
@@ -493,6 +506,8 @@ where
             store,
             pending_restore: PendingRestoreManager::new(),
             learning_candidate: None,
+            learned_snapshot: std::cell::Cell::new(None),
+            learned_revoked: std::cell::Cell::new(None),
             staged: None,
             cmd_clip: None,
             attached_session: None,
@@ -555,29 +570,70 @@ where
         std::str::from_utf8(bytes).ok().map(str::to_string)
     }
 
-    pub fn load_rule_entries(&self) -> Vec<crate::cleanup::Entry> {
+    fn load_manual_entries(&self) -> Option<Vec<crate::cleanup::Entry>> {
         let mut entries = Vec::new();
-        if let Ok(dict) = self.store.dict_list() {
-            for r in dict {
-                entries.push(crate::cleanup::Entry::replacement(
-                    &r.spoken_norm,
-                    &r.canonical,
-                ));
+        for r in self.store.dict_list().ok()? {
+            entries.push(crate::cleanup::Entry::replacement(&r.spoken_norm, &r.canonical));
+        }
+        for snippet in self.store.snippet_list().ok()? {
+            if snippet.enabled {
+                entries.push(crate::cleanup::Entry::snippet(&snippet.trigger_norm, &snippet.body));
             }
         }
-        if let Ok(snippets) = self.store.snippet_list() {
-            for s in snippets {
-                if s.enabled {
-                    entries.push(crate::cleanup::Entry::snippet(&s.trigger_norm, &s.body));
+        Some(entries)
+    }
+
+    fn manual_recovery(&self, raw: &str, profile: Profile) -> Option<String> {
+        crate::cleanup::PreparedText::new(raw, profile, &self.load_manual_entries()?).ok()?.fallback().ok()
+    }
+
+    pub fn load_rule_entries(&self) -> Vec<crate::cleanup::Entry> {
+        let dictionary = self.store.dict_list();
+        let snippets = self.store.snippet_list();
+        let manual_complete = dictionary.is_ok() && snippets.is_ok();
+        let mut entries = Vec::new();
+        if let Ok(records) = dictionary {
+            entries.extend(records.into_iter().map(|r| crate::cleanup::Entry::replacement(&r.spoken_norm, &r.canonical)));
+        }
+        if let Ok(records) = snippets {
+            entries.extend(records.into_iter().filter(|r| r.enabled).map(|r| crate::cleanup::Entry::snippet(&r.trigger_norm, &r.body)));
+        }
+        let eligible = manual_complete && self.config.learning.enabled
+            && matches!(self.policy.active_mode(), Some(Mode::Ptt | Mode::Toggle))
+            && self.policy.latches().is_some_and(|l| !l.sensitive)
+            && self.session.snapshot().focused_window.as_ref().is_some_and(|w| self.learning_window_eligible(w));
+        if eligible {
+            if let Ok(learned) = self.store.learned_phrases() {
+                if !learned.is_empty() {
+                    if let Some(uid) = self.policy.active_utterance_id() {
+                        if self.learned_snapshot.get() != Some(uid) {
+                            self.learned_snapshot.set(Some(uid));
+                            self.learned_revoked.set(None);
+                        }
+                    }
                 }
+                entries.extend(learned.into_iter().map(|(spoken, replacement)| crate::cleanup::Entry::learned(&spoken, &replacement)));
             }
         }
         entries
     }
 
+    fn learned_delivery_revoked(&self, uid: u64) -> bool {
+        if self.learned_snapshot.get() != Some(uid) { return false; }
+        self.learned_revoked.get() == Some(uid)
+            || !self.config.learning.enabled
+            || !matches!(self.policy.active_mode(), Some(Mode::Ptt | Mode::Toggle))
+            || !self.policy.latches().is_some_and(|l| !l.sensitive && !l.focus_invalidated)
+            || !self.session.snapshot().focused_window.as_ref().is_some_and(|window| self.learning_window_eligible(window))
+    }
+
     pub fn abort_from_pipeline(&mut self, utterance_id: u64, outcome: Outcome) {
         if !self.policy.abort_active(utterance_id) {
             return;
+        }
+        if self.learned_snapshot.get() == Some(utterance_id) {
+            self.learned_snapshot.set(None);
+            self.learned_revoked.set(None);
         }
         self.staged = None;
         self.cmd_clip = None;
@@ -635,6 +691,7 @@ where
         let Some((spoken, replacement)) = correction_phrase(&candidate.text, selection) else { return failed(); };
         if Instant::now() >= deadline || Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) { return failed(); }
         if self.store.learn_phrase(&spoken, &replacement).is_err() { return failed(); }
+        self.learned_revoked.set(self.policy.active_utterance_id());
         ok_response(self.policy.state(), None)
     }
 
@@ -943,10 +1000,23 @@ where
 
     /// Run pre-staging and delivery (or stage for paste-settle window).
     /// Returns `true` if staged awaiting `finish_pre_paste`.
-    pub fn stage_or_deliver(&mut self, result: ProcessedUtterance) -> bool {
+    pub fn stage_or_deliver(&mut self, mut result: ProcessedUtterance) -> bool {
         let Some(uid) = self.policy.active_utterance_id() else {
             return false;
         };
+        if self.learned_delivery_revoked(uid) {
+            if self.policy.latches().is_some_and(|l| l.focus_invalidated && !l.sensitive) {
+                let profile = self.policy.active_profile().unwrap_or(Profile::Default);
+                let Some(recovery) = self.manual_recovery(&result.raw_asr, profile) else {
+                    self.abort_from_pipeline(uid, Outcome::PrivacyBlocked);
+                    return false;
+                };
+                result.final_text = recovery;
+            } else {
+                self.abort_from_pipeline(uid, Outcome::PrivacyBlocked);
+                return false;
+            }
+        }
         let mode = self.policy.active_mode().unwrap_or(Mode::Ptt);
         let profile = self.policy.active_profile().unwrap_or(Profile::Default);
         let app_id = self.active_app_id();
@@ -1007,6 +1077,10 @@ where
         let effect = self.policy.evaluate_pre_staging_with_context(&ctx);
         let sensitive = initial_sensitive || self.policy.latches().is_some_and(|l| l.sensitive);
 
+        if !matches!(effect, AuthorizedEffect::StageAndPaste { .. }) {
+            self.learned_snapshot.set(None);
+            self.learned_revoked.set(None);
+        }
         match effect {
             AuthorizedEffect::StageAndPaste {
                 utterance_id,
@@ -1039,6 +1113,8 @@ where
                     );
                     return true;
                 }
+                self.learned_snapshot.set(None);
+                self.learned_revoked.set(None);
                 self.policy.evaluate_pre_paste_live(true);
                 self.emit_completed(
                     Some(utterance_id),
@@ -1171,7 +1247,38 @@ where
 
     /// Execute the Pre-Paste Gate (`REQ-INJ-05`) for a staged utterance after `paste_settle_ms`.
     pub fn finish_pre_paste(&mut self, now: Instant) -> Option<Outcome> {
-        let staged = self.staged.take()?;
+        let mut staged = self.staged.take()?;
+        let recovery = self.policy.latches().is_some_and(|l| l.focus_invalidated && !l.sensitive);
+        let cancelled = self.policy.latches().is_some_and(|l| l.cancel_requested);
+        if self.learned_delivery_revoked(staged.utterance_id) && recovery {
+            if let Some(text) = self.manual_recovery(&staged.raw_asr, staged.profile) {
+                staged.text = text;
+            } else {
+                let _ = self.clipboard.sync();
+                if self.clipboard.ownership(staged.source_id) == SourceOwnership::Owned {
+                    if staged.snapshot.payloads.is_empty() {
+                        let _ = self.clipboard.clear_if_owned(staged.source_id);
+                    } else if self.clipboard.restore(staged.source_id, &staged.snapshot).is_err() {
+                        let _ = self.clipboard.clear_if_owned(staged.source_id);
+                    }
+                }
+                self.abort_from_pipeline(staged.utterance_id, Outcome::PrivacyBlocked);
+                return Some(Outcome::PrivacyBlocked);
+            }
+        } else if self.learned_delivery_revoked(staged.utterance_id) && !cancelled {
+            let _ = self.clipboard.sync();
+            if self.clipboard.ownership(staged.source_id) == SourceOwnership::Owned {
+                if staged.snapshot.payloads.is_empty() {
+                    let _ = self.clipboard.clear_if_owned(staged.source_id);
+                } else if self.clipboard.restore(staged.source_id, &staged.snapshot).is_err() {
+                    let _ = self.clipboard.clear_if_owned(staged.source_id);
+                }
+            }
+            self.abort_from_pipeline(staged.utterance_id, Outcome::PrivacyBlocked);
+            return Some(Outcome::PrivacyBlocked);
+        }
+        self.learned_snapshot.set(None);
+        self.learned_revoked.set(None);
         let _ = self.clipboard.sync();
         let ownership_lost = self.clipboard.ownership(staged.source_id) != SourceOwnership::Owned;
         let decision = self.policy.evaluate_pre_paste_live(ownership_lost);
@@ -1282,6 +1389,8 @@ where
     }
 
     pub fn cancel_active_direct_type(&mut self) -> (Outcome, u8) {
+        self.learned_snapshot.set(None);
+        self.learned_revoked.set(None);
         let (_, _, exit) = self.policy.handle_cancel();
         let outcome = if exit == ExitCode::PartialTypingCancelled as u8 {
             Outcome::PartialTypingCancelled
@@ -1305,6 +1414,14 @@ where
     fn handle_request(&mut self, request: ControlRequest) -> ControlResponse {
         match request.as_wire() {
             ControlRequestWire::Learn {} => self.learn_with_focus(|_, _| false),
+            ControlRequestWire::LearnUndo {} => {
+                self.learned_revoked.set(self.policy.active_utterance_id());
+                self.clear_learning();
+                match self.store.undo_learned_phrase() {
+                    Ok(undone) => ok_data_response(self.policy.state(), None, Some(serde_json::json!({"undone": undone}))),
+                    Err(_) => err_response("LEARNING_UNDO_FAILED", ExitCode::General, "Unable to undo learning"),
+                }
+            },
             ControlRequestWire::Toggle {} => {
                 if self.policy.state() == State::ListeningToggle {
                     if let Some(uid) = self.policy.handle_stop() {
@@ -1348,6 +1465,8 @@ where
                     self.finish_pre_paste(Instant::now());
                     return ok_response(self.policy.state(), self.policy.active_utterance_id());
                 }
+                self.learned_snapshot.set(None);
+                self.learned_revoked.set(None);
                 if let Some(AuthorizedEffect::AbortNoSideEffects {
                     utterance_id,
                     outcome,
@@ -1619,6 +1738,8 @@ where
                 if let Err(msg) = parsed.save_atomic(&path) {
                     return err_response("CONFIG_SAVE_FAILED", ExitCode::General, &msg);
                 }
+                self.learned_revoked.set(self.policy.active_utterance_id());
+                self.clear_learning();
                 self.config = parsed;
                 ok_data_response(
                     self.policy.state(),
@@ -1718,6 +1839,8 @@ mod correction_phrase_tests {
 
     #[test]
     fn extracts_only_bounded_unambiguous_substitutions() {
+        assert_eq!(correction_phrase("a cafe\u{301}, pie", "a Cafe\u{301}, pie"), Some(("cafe\u{301}".into(), "Cafe\u{301}".into())));
+        assert_eq!(correction_phrase("a blue berry, pie", "a BlueBerry, pie"), Some(("blue berry".into(), "BlueBerry".into())));
         assert_eq!(correction_phrase("a blue berry pie", "a blueberry pie"), Some(("blue berry".into(), "blueberry".into())));
         for (a, b) in [("blue berry pie", "blueberry pie"), ("a blue berry", "a blueberry"), ("a blue berry pie", "a blue berry pie"), ("a x a y z", "a q a r z"), ("a x q x z", "a y q y z"), ("a x a z", "a y a z")] {
             assert_eq!(correction_phrase(a, b), None, "{a:?} -> {b:?}");
@@ -1745,6 +1868,7 @@ mod learning_integration_tests {
         delay_read: bool,
         change_during_read: bool,
         regular_reads: usize,
+        pastes: usize,
     }
     impl ClipboardAdapter for Clip {
         fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> { Ok(self.offer.clone()) }
@@ -1762,7 +1886,7 @@ mod learning_integration_tests {
         fn ownership(&self, id: u64) -> SourceOwnership { self.inner.ownership(id) }
         fn restore(&mut self, id: u64, snapshot: &ClipboardSnapshot) -> Result<(), DeliveryError> { self.inner.restore(id,snapshot) }
         fn clear_if_owned(&mut self, id: u64) -> Result<(), DeliveryError> { self.inner.clear_if_owned(id) }
-        fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> { self.inner.emit_paste(shortcut) }
+        fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> { self.pastes += 1; self.inner.emit_paste(shortcut) }
     }
     struct Typer;
     impl DirectTyper for Typer {
@@ -1780,19 +1904,289 @@ mod learning_integration_tests {
         config.learning.enabled = true;
         let window = WindowInfo { id: 1, app_id: Some("obsidian".into()), title: Some("Notes".into()), output: Some("test".into()), pid: None, is_xwayland: false };
         let session = SessionCache::from_snapshot(SessionSnapshot { focused_window: Some(window), focused_output: "test".into(), mapped_layers: vec![], focused_layer: None, popup_focus_identifiable: false });
-        let clipboard = Clip { inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), offer: PrimaryOffer { connection_id: 1, generation: 1, mimes: vec!["text/plain".into()] }, selection: b"a blueberry pie".to_vec(), read_failure: false, ignore_max: false, delay_read: false, change_during_read: false, regular_reads: 0 };
+        let clipboard = Clip { inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), offer: PrimaryOffer { connection_id: 1, generation: 1, mimes: vec!["text/plain".into()] }, selection: b"a blueberry pie".to_vec(), read_failure: false, ignore_max: false, delay_read: false, change_during_read: false, regular_reads: 0, pastes: 0 };
         DesktopDaemon::new(config, session, clipboard, Typer, Events::default(), store).unwrap()
     }
     fn request(wire: ControlRequestWire) -> ControlRequest { ControlRequest::try_from(wire).unwrap() }
-    fn dispatched(d: &mut Daemon) {
+    fn dispatched(d: &mut Daemon) { dispatched_text(d, "a blue berry pie"); }
+    fn dispatched_text(d: &mut Daemon, text: &str) {
         d.handle_request(request(ControlRequestWire::Toggle {}));
         d.handle_request(request(ControlRequestWire::Stop {}));
-        assert!(d.stage_or_deliver(ProcessedUtterance { raw_asr: "a blue berry pie".into(), final_text: "a blue berry pie".into(), fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 }));
+        assert!(d.stage_or_deliver(ProcessedUtterance { raw_asr: text.into(), final_text: text.into(), fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 }));
         assert_eq!(d.finish_pre_paste(Instant::now()), Some(Outcome::PasteDispatched));
         assert!(d.learning_candidate.is_some());
         d.clipboard.offer.generation += 1;
     }
     fn ok(r: ControlResponse) -> bool { matches!(r.as_wire(), ControlResponseWire::Success { .. }) }
+    fn output(d: &Daemon, input: &str) -> (String, String) {
+        let p = crate::cleanup::PreparedText::new(input, crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        (p.finish(p.input(), "stop").unwrap(), p.fallback().unwrap())
+    }
+
+    #[test]
+    fn regression_manual_lookup_failure_suppresses_learning_and_preserves_readable_entries() {
+        let dir = std::env::temp_dir().join(format!("vold-read-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.dict_add("green apple", "ManualApple").unwrap();
+        store.snippet_add("red berry", "SnippetBerry").unwrap();
+        store.learn_phrase("blue berry", "BlueBerry").unwrap();
+        let mut d = make(store);
+        assert!(ok(d.handle_request(request(ControlRequestWire::Toggle {}))));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for (table, input, expected) in [("dictionary", "red berry", "SnippetBerry"), ("snippets", "green apple", "ManualApple")] {
+            db.execute_batch(&format!("ALTER TABLE {table} RENAME TO unavailable")).unwrap();
+            assert_eq!(output(&d, input), (expected.into(), expected.into()));
+            assert_eq!(output(&d, "blue berry"), ("blue berry".into(), "blue berry".into()));
+            db.execute_batch(&format!("ALTER TABLE unavailable RENAME TO {table}")).unwrap();
+        }
+        assert_eq!(output(&d, "blue berry"), ("BlueBerry".into(), "BlueBerry".into()));
+        drop(db); drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teach_restart_apply_undo_and_manual_independence() {
+        let dir = std::env::temp_dir().join(format!("vold-journey-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        {
+            let mut d = make(SqliteStore::open(&path).unwrap());
+            d.store.dict_add("green apple", "ManualApple").unwrap();
+            dispatched(&mut d);
+            assert!(ok(d.learn_with_focus(|_, _| true)));
+        }
+        {
+            let mut d = make(SqliteStore::open(&path).unwrap());
+            assert_eq!(output(&d, "blue berry"), ("blue berry".into(), "blue berry".into()));
+            assert!(ok(d.handle_request(request(ControlRequestWire::Toggle {}))));
+            assert_eq!(output(&d, "(blue berry)!"), ("(blueberry)!".into(), "(blueberry)!".into()));
+            assert_eq!(output(&d, "green apple"), ("ManualApple".into(), "ManualApple".into()));
+            d.config.learning.enabled = false;
+            assert_eq!(output(&d, "blue berry"), ("blue berry".into(), "blue berry".into()));
+            d.config.learning.enabled = true;
+            assert!(ok(d.handle_request(request(ControlRequestWire::LearnUndo {}))));
+            assert_eq!(output(&d, "blue berry"), ("blue berry".into(), "blue berry".into()));
+            assert_eq!(output(&d, "green apple"), ("ManualApple".into(), "ManualApple".into()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teach_punctuation_survives_restart_and_both_cleanup_paths() {
+        let dir = std::env::temp_dir().join(format!("vold-punctuation-journey-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        {
+            let mut d = make(SqliteStore::open(&path).unwrap());
+            d.clipboard.selection = b"please BlueBerry, now".to_vec();
+            dispatched_text(&mut d, "please blue berry, now");
+            assert!(ok(d.learn_with_focus(|_, _| true)));
+        }
+        {
+            let mut d = make(SqliteStore::open(&path).unwrap());
+            assert!(ok(d.handle_request(request(ControlRequestWire::Toggle {}))));
+            assert_eq!(output(&d, "please blue berry, now"), ("please BlueBerry, now".into(), "please BlueBerry, now".into()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn learning_application_fails_closed_for_ineligible_states() {
+        for case in 0..8 {
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            store.learn_phrase("blue berry", "BlueBerry").unwrap();
+            let mut d = make(store);
+            match case {
+                0 => d.config.learning.enabled = false,
+                1 => { d.handle_request(request(ControlRequestWire::Command { mode: CommandMode::Draft })); },
+                2 | 3 => {
+                    let mut w = d.session.snapshot().focused_window.unwrap();
+                    if case == 2 { w.app_id = Some("foot".into()); } else { w.app_id = Some("bitwarden".into()); }
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                    d.handle_request(request(ControlRequestWire::Toggle {}));
+                },
+                5 => {
+                    let original = d.session.snapshot().focused_window.unwrap();
+                    d.handle_request(request(ControlRequestWire::Toggle {}));
+                    let mut sensitive = original.clone();
+                    sensitive.app_id = Some("bitwarden".into());
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(sensitive));
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(original));
+                    assert!(d.policy.latches().is_some_and(|l| l.sensitive));
+                },
+                6 => {
+                    d.handle_request(request(ControlRequestWire::Toggle {}));
+                    d.config.privacy.blacklist_title_regex = vec!["[".into()];
+                },
+                7 => {
+                    d.handle_request(request(ControlRequestWire::Toggle {}));
+                    let mut w = d.session.snapshot().focused_window.unwrap();
+                    w.app_id = None;
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                },
+                _ => { /* no active utterance */ },
+            }
+            if case == 0 { d.handle_request(request(ControlRequestWire::Toggle {})); }
+            assert_eq!(output(&d, "blue berry"), ("blue berry".into(), "blue berry".into()), "case {case}");
+        }
+    }
+
+    #[test]
+    fn sensitive_transition_after_loading_learned_rules_blocks_direct_delivery() {
+        struct RecordingTyper(Vec<String>);
+        impl DirectTyper for RecordingTyper {
+            fn backend(&self) -> Option<DirectTypeBackend> { Some(DirectTypeBackend::Wtype) }
+            fn type_chunk(&mut self, text: &str) -> Result<(), DeliveryError> { self.0.push(text.into()); Ok(()) }
+        }
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let d = make(store);
+        let mut d = DesktopDaemon::new(d.config, d.session, d.clipboard, RecordingTyper(vec![]), d.events, d.store).unwrap();
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry", crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        let text = p.fallback().unwrap();
+        assert_eq!(text, "Alpha");
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.app_id = Some("bitwarden".into());
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        assert!(d.policy.latches().is_some_and(|l| l.sensitive));
+        d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry".into(), final_text: text, fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 });
+        assert!(d.typer.0.is_empty());
+    }
+
+    #[test]
+    fn staged_learned_text_is_not_pasted_after_sensitive_transition() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let mut d = make(store);
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry", crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        let text = p.fallback().unwrap();
+        assert_eq!(text, "Alpha");
+        assert!(d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry".into(), final_text: text, fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 }));
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.app_id = Some("bitwarden".into());
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        assert_eq!(d.finish_pre_paste(Instant::now()), Some(Outcome::PrivacyBlocked));
+        assert_eq!(d.clipboard.pastes, 0);
+        assert_eq!(d.policy.state(), State::Idle);
+    }
+
+    #[test]
+    fn focus_change_recovers_raw_text_without_learned_output() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        store.dict_add("hello", "Manual").unwrap();
+        let mut d = make(store);
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry hello", crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        let text = p.fallback().unwrap();
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.id = 2;
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        d.on_session_update(SessionUpdate::WindowFocusChanged(Some(2)));
+        assert!(d.policy.latches().is_some_and(|l| l.focus_invalidated && !l.sensitive));
+        d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry hello".into(), final_text: text, fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 });
+        assert_eq!(d.clipboard.inner.recovery_published.len(), 1);
+        assert_eq!(d.clipboard.inner.current_payload("text/plain"), Some(b"blue berry Manual ".as_slice()));
+    }
+
+    #[test]
+    fn stale_abort_preserves_active_learned_tracking() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let mut d = make(store);
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let uid = d.policy.active_utterance_id().unwrap();
+        d.load_rule_entries();
+        d.abort_from_pipeline(uid + 1, Outcome::PrivacyBlocked);
+        assert_eq!(d.learned_snapshot.get(), Some(uid));
+        assert_eq!(d.policy.active_utterance_id(), Some(uid));
+    }
+
+    #[test]
+    fn staged_revocation_preserves_external_clipboard() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let mut d = make(store);
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry", Profile::Prompt, &d.load_rule_entries()).unwrap();
+        assert!(d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry".into(), final_text: p.fallback().unwrap(), fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 }));
+        d.clipboard.inner.simulate_external_copy(vec![crate::delivery::ClipboardPayload { mime: "text/plain".into(), bytes: b"external".to_vec() }]);
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.app_id = Some("bitwarden".into());
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        assert_eq!(d.finish_pre_paste(Instant::now()), Some(Outcome::PrivacyBlocked));
+        assert_eq!(d.clipboard.inner.current_payload("text/plain"), Some(b"external".as_slice()));
+        assert_eq!(d.clipboard.pastes, 0);
+    }
+
+    #[test]
+    fn undo_revokes_loaded_learned_text_even_if_relearned() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let mut d = make(store);
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry", crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        let text = p.fallback().unwrap();
+        d.handle_request(request(ControlRequestWire::LearnUndo {}));
+        d.store.learn_phrase("blue berry", "Alpha").unwrap();
+        d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry".into(), final_text: text, fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 });
+        assert!(!d.has_staged());
+        assert_eq!(d.policy.state(), State::Idle);
+        assert_eq!(d.clipboard.inner.write_count, 0);
+    }
+
+    #[test]
+    fn disable_then_enable_revokes_loaded_learned_text() {
+        let dir = std::env::temp_dir().join(format!("vold-revoke-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.learn_phrase("blue berry", "Alpha").unwrap();
+        let mut d = make(store);
+        d.set_config_path(dir.join("config.toml"));
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        let p = crate::cleanup::PreparedText::new("blue berry", crate::cleanup::Profile::Prompt, &d.load_rule_entries()).unwrap();
+        let text = p.fallback().unwrap();
+        let mut config = d.config.clone();
+        config.learning.enabled = false;
+        assert!(ok(d.handle_request(request(ControlRequestWire::ConfigSet { config: serde_json::to_value(&config).unwrap() }))));
+        config.learning.enabled = true;
+        assert!(ok(d.handle_request(request(ControlRequestWire::ConfigSet { config: serde_json::to_value(&config).unwrap() }))));
+        d.stage_or_deliver(ProcessedUtterance { raw_asr: "blue berry".into(), final_text: text, fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 });
+        assert!(!d.has_staged());
+        assert_eq!(d.policy.state(), State::Idle);
+        assert_eq!(d.clipboard.inner.write_count, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn configuration_change_invalidates_pending_teaching() {
+        let dir = std::env::temp_dir().join(format!("vold-config-learning-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.set_config_path(dir.join("config.toml"));
+        dispatched(&mut d);
+        let mut config = d.config.clone();
+        config.learning.enabled = false;
+        assert!(ok(d.handle_request(request(ControlRequestWire::ConfigSet { config: serde_json::to_value(&config).unwrap() }))));
+        config.learning.enabled = true;
+        assert!(ok(d.handle_request(request(ControlRequestWire::ConfigSet { config: serde_json::to_value(&config).unwrap() }))));
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.store.learned_phrases().unwrap().is_empty());
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn selection_byte_limit_accepts_eligible_boundary_only() {
         for (size, accepted) in [(65536, true), (65537, false)] {

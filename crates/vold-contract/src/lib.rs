@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub enum ControlRequestWire {
     #[serde(rename = "learn")]
     Learn {},
+    #[serde(rename = "learn_undo")]
+    LearnUndo {},
     #[serde(rename = "toggle")]
     Toggle {},
     #[serde(rename = "stop")]
