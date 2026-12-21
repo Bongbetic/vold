@@ -137,11 +137,22 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 - Review depth: deep (security, data, api)
 
 **Scope**
-- Bound peers, bytes, total deadlines and per-turn work for nonblocking control and event I/O. Keep policy single-owner. Cache single-flight GPU telemetry off-loop, time out and reap probes, expire stale samples.
+- Use preserved local candidate cafae6e1f81af0398488eeffdf3851c3bb4569c7 as a reference within Touches. First run regression tests against the plan branch and observe genuine failures for AC-3 and AC-4. Reuse verified fixes only after the failing-test gate. Retain existing coverage and verify the complete new candidate.
+- Bound peers, bytes and work per turn. Use nonblocking control and event I/O with a monotonic deadline for each connect and each complete exchange. Partial progress must never restart the clock. Keep policy single-owner and dispatch at most one control request per poll so pending session changes apply before the next request.
+- Cache GPU telemetry off the daemon loop. Expire stale samples. Allow one probe at a time, bound output collection and terminate and reap timed-out probes even when another process holds the output pipe open.
+
+**Required verification**
+- Use isolated local fixtures. Exercise event connect against a full queue and a 100 ms event read receiving a byte every 30 ms for 600 ms. Check deadline expiry with bounded scheduling tolerance and a normal complete-event control. After a mid-frame timeout, close the connection or preserve framing so a suffix cannot become a new event.
+- Queue attach then toggle and two consecutive attachments. Verify each successful attachment takes effect in order before dispatching the next request.
+- Test a valid JSON request padded to the frame limit and one byte beyond. Exceed both peer and per-turn admission limits, exercise readers that stop consuming control replies and events until writes would block, and check descriptor counts recover after repeated cycles.
+- Use a fake GPU probe that outlasts its deadline. Observe process starts, peak concurrency, exit and reaping during repeated telemetry requests. Verify a later probe can run and expired results are discarded.
+
+**Out of Scope**
+- Model supervision, GUI behavior and learning remain in T3–T7. Additional test ideas are follow-ups unless they demonstrate a defect, a missing required check or a project rule violation.
 
 **Acceptance Criteria**
-- [ ] AC-3: Partial frames, stalled readers and a hung GPU probe cannot prevent status or cancel within 250 ms on a local fixture.
-- [ ] AC-4: Overlong requests and saturated connections fail within deadlines without descriptor growth or losing later healthy clients.
+- [ ] AC-3: Status and cancel each respond within 250 ms under partial frames, stalled readers and a hung GPU probe. Probe concurrency never exceeds one, timed-out probes are reaped, and queued session changes take effect in order.
+- [ ] AC-4: Control and event connects and exchanges honor total deadlines even with partial progress. Overlong frames and excess connections fail within bounds. Valid boundary requests and later healthy clients succeed without descriptor growth.
 
 ### Ticket T3: Recover native pipeline and model failures
 - Labels: ticket, ready-for-agent
