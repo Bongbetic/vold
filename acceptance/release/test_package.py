@@ -252,15 +252,20 @@ class ReleaseAcceptance(unittest.TestCase):
                 with tarfile.open(fileobj=extra, mode='w') as tar:
                     info = tarfile.TarInfo('hidden'); info.size = 1
                     tar.addfile(info, io.BytesIO(b'x'))
+                with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as parsed:
+                    list(parsed)
+                    end = parsed.offset
+                write_raw(raw[:end] + bytes(512))
+                with self.assertRaises(ValueError):
+                    pkg.verified_bundle_bytes(repo, stage)
                 write_raw(raw + extra.getvalue())
                 with self.assertRaises(ValueError):
                     pkg.verified_bundle_bytes(repo, stage)
 
     def test_ac5_timeout_reaps_owned_nested_sessions(self):
-        import signal
         import time
         pkg = module(self)
-        for inherited in (False, True):
+        for inherited in (False, True, "early_exit"):
             with self.subTest(inherited=inherited), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
                 marker = Path(tmp) / 'pid'
                 child = ("import os,time; open(%r,'w').write(str(os.getpid())); "
@@ -268,7 +273,10 @@ class ReleaseAcceptance(unittest.TestCase):
                 outer = ("import sys; sys.path.insert(0,%r); import check; "
                          "check.gate_command([sys.executable,'-c',%r], timeout=20)" %
                          (str(ROOT / 'acceptance/recovery'), child))
-                if inherited:
+                if inherited == "early_exit":
+                    outer = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r], start_new_session=True); "
+                             "time.sleep(0.3)" % child)
+                elif inherited:
                     outer = ("import subprocess,sys; subprocess.Popen([sys.executable,'-c',%r], start_new_session=True); "
                              "import time; time.sleep(30)" % outer)
                 unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
@@ -282,10 +290,4 @@ class ReleaseAcceptance(unittest.TestCase):
                     self.assertFalse(Path('/proc', str(pid)).exists(), 'owned child remains after timeout')
                     self.assertIsNone(unrelated.poll())
                 finally:
-                    if marker.exists():
-                        pid = int(marker.read_text())
-                        try:
-                            os.kill(pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
                     unrelated.kill(); unrelated.wait(timeout=2)

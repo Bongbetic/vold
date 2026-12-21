@@ -130,8 +130,18 @@ def _supervise(command, timeout):
         raise OSError(ctypes.get_errno(), 'cannot enable child subreaper')
     with tempfile.TemporaryFile(mode='w+t') as out, tempfile.TemporaryFile(mode='w+t') as err:
         proc = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True)
+        deadline = time.monotonic() + timeout
         try:
-            proc.wait(timeout=timeout)
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not pid:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
