@@ -170,6 +170,15 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 **Scope**
 - Inject missing helpers, failed open, hung launch, worker exit during inference and idle unload. Reconstruct lost pipeline off-loop, settle active policy once, propagate tick failures, preserve configured breakers, fallback and retry budgets. Cancel and reap launchers and late children. Record redacted stage, exit category and timing only.
 
+**Required verification**
+- Preserve the existing T3 regression coverage from local candidate 5cdac8544214e665f6559bcec884b6f179191c3c. Run the public tests against the plan baseline first and verify genuine failures for AC-5 through AC-7. After that gate, restore only listed source and test files within Touches. Leave controller-owned ticket records unchanged. Reproduce both defects in isolated llama.rs module tests before fixing them. Use separate workspace build directories for the baseline, reproduction and corrected candidate.
+- AC-7 — Copy the worker PID under a short lock and release the lock before reading process mappings. Stall the verification read behind a controlled barrier. While the barrier is held, cancel startup and prove the registered child exits and is reaped within the existing shutdown budget. Bound all waits, release the barrier on failure and ensure cancellation cannot publish a ready worker. Keep process and mapping identity checks intact.
+- AC-6 — Terminate a synthetic worker immediately after its successful health check. Distinguish process exit from an unsafe endpoint observation. After confirmed reaping, revalidate the runtime parent and require a recorded socket identity. Reclaim only the previously observed socket when both identities still match. Leave unobserved sockets untouched. Prove a subsequent launch in the same runtime succeeds after the applicable retry delay or reset, without manual deletion. Verify a replaced socket, changed parent or live owner remains untouched.
+- Run the complete ticket verification and independent review on the corrected revision. Preserve ASR and cleanup retry accounting, fallback, privacy and shutdown coverage.
+
+**Out of Scope**
+- Limit new changes relative to the preserved candidate to the two llama.rs fixes and their regression tests. Keep existing deadlines, configuration, protocol and model selection. Do not alter the installed daemon or live model files.
+
 **Acceptance Criteria**
 - [ ] AC-5: Temporary open failure and inference disconnect recover to a successful next dictation after fault removal or configured breaker reset.
 - [ ] AC-6: Repeated ASR and cleanup crashes respect backoff and SRS fallback without duplicate delivery or wedged state.
