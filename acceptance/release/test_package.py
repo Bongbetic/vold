@@ -291,3 +291,43 @@ class ReleaseAcceptance(unittest.TestCase):
                     self.assertIsNone(unrelated.poll())
                 finally:
                     unrelated.kill(); unrelated.wait(timeout=2)
+
+    def test_ac6_reaps_adopted_child_before_command_exits(self):
+        pkg = module(self)
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            marker = str(Path(tmp) / 'pid')
+            child = "import os,time; open(%r,'w').write(str(os.getpid())); time.sleep(0.2)" % marker
+            intermediate = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',%r])" % child
+            command = ("import pathlib,subprocess,sys,time; "
+                       "subprocess.run([sys.executable,'-c',%r],check=True); "
+                       "time.sleep(1); p=pathlib.Path(%r); "
+                       "print('reaped' if not pathlib.Path('/proc',p.read_text()).exists() else 'present')" %
+                       (intermediate, marker))
+            result = pkg._run([sys.executable, '-c', command], timeout=5)
+            self.assertEqual(result.stdout.strip(), 'reaped')
+
+    def test_ac6_recovery_timeout_cases_under_supervisor(self):
+        pkg = module(self)
+        script = '''import sys, unittest
+sys.path.insert(0, %r)
+from test_check import CheckTests
+names = ["test_python_timeout_stops_only_the_selected_process_group",
+         "test_stalled_rust_selection_stops_cargo_and_test_child"]
+suite = unittest.TestSuite(CheckTests(name) for name in names)
+result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+print("RESULT", result.testsRun, len(result.skipped), len(result.failures), len(result.errors))
+''' % str(ROOT / 'acceptance/recovery')
+        result = pkg._run([sys.executable, '-c', script], timeout=120)
+        self.assertIn('RESULT 2 0 0 0', result.stdout)
+        self.assertIn('test_python_timeout_stops_only_the_selected_process_group', result.stdout)
+        self.assertIn('test_stalled_rust_selection_stops_cargo_and_test_child', result.stdout)
+
+    def test_ac6_direct_status_and_delayed_descendant_output(self):
+        pkg = module(self)
+        child = "import time; time.sleep(0.2); print('delayed', flush=True)"
+        spawn = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',%r]); " % child
+        with self.assertRaises(ValueError):
+            pkg._run([sys.executable, '-c', spawn + 'sys.exit(7)'], timeout=5)
+        result = pkg._run([sys.executable, '-c', spawn + "print('direct', flush=True)"], timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines(), ['direct', 'delayed'])

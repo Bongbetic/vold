@@ -132,15 +132,20 @@ def _supervise(command, timeout):
         proc = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True)
         deadline = time.monotonic() + timeout
         try:
-            proc.wait(timeout=max(0, deadline - time.monotonic()))
+            direct_status = None
             while True:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
                 try:
-                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    pid, status = os.waitpid(-1, os.WNOHANG)
                 except ChildProcessError:
+                    if direct_status is None:
+                        raise RuntimeError('direct command status missing')
                     break
+                if pid == proc.pid:
+                    direct_status = os.waitstatus_to_exitcode(status)
+                    proc.returncode = direct_status
                 if not pid:
-                    if time.monotonic() >= deadline:
-                        raise subprocess.TimeoutExpired(command, timeout)
                     time.sleep(min(0.01, max(0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
             deadline = time.monotonic() + 2
