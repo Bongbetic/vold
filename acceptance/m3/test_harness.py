@@ -291,9 +291,10 @@ class T4LiveReconnectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = pathlib.Path(tmp) / "runtime"
             runtime.mkdir(mode=0o700)
-            (runtime / "vold").mkdir()
+            (runtime / "vold").mkdir(mode=0o700)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server.bind(str(runtime / "vold/events.sock"))
+            (runtime / "vold/events.sock").chmod(0o600)
             server.listen(1)
             server.settimeout(8)
             errors = []
@@ -357,9 +358,10 @@ ShellRoot {
         with tempfile.TemporaryDirectory() as tmp:
             runtime = pathlib.Path(tmp) / "runtime"
             runtime.mkdir(mode=0o700)
-            (runtime / "vold").mkdir()
+            (runtime / "vold").mkdir(mode=0o700)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server.bind(str(runtime / "vold/events.sock"))
+            (runtime / "vold/events.sock").chmod(0o600)
             server.listen(1)
             server.settimeout(8)
             errors = []

@@ -223,6 +223,7 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
                                 if path.exists(): path.unlink()
                                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                                 listener.bind(str(path))
+                                path.chmod(0o600)
                                 listener.listen(8)
                                 self.sockets.append(listener)
                         def settimeout(self, timeout): self.timeout = timeout
@@ -304,6 +305,10 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
                             invalid = b'{bad\n' + (json.dumps(dict(snapshot, event='state_changed', utterance_id=222)) + '\n').encode()
                         elif cycle == 1:
                             invalid = b'{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":18446744073709551616,"duration_ms":null,"output":""}\n'
+                        elif cycle == 3:
+                            invalid = b'{"event":"transient_notice","code":["COLD_WARMUP"],"code":"COLD_WARMUP","utterance_id":1,"duration_ms":null,"output":""}\n'
+                        elif cycle == 2:
+                            invalid = b'{"event":"transient_notice","code":"BUSY","utterance_id":1,"duration_ms":1500.00000000000001,"output":""}\n'
                         invalid_times.append(time.time() * 1000)
                         for peer in peers:
                             peer.sendall(invalid)
@@ -395,6 +400,9 @@ Item {
         for (var badOutcome of [["PASTE_DISPATCHED"], "toString", "constructor", " PASTE_DISPATCHED "]) { o.outcome = badOutcome; ok = ok && !root.validEvent(o); }
         n.code = "COLD_WARMUP"; n.duration_ms = 42; ok = ok && !root.validEvent(n);
         o.outcome = "PASTE_DISPATCHED"; o.duration_ms = 42; ok = ok && !root.validEvent(o);
+        ok = ok && !root.validWire('{"code":1,"c' + String.fromCharCode(92) + 'u006fde":2}');
+        ok = ok && root.validWire('{"profile":"code","app_id":"code"}');
+        ok = ok && !root.validWire('{"duration_ms":1500.00000000000001}');
         console.log("VALIDATION INDEX " + ok);
     }
     onModelChanged: console.log("SURFACE INDEX " + model.state + " notices=" + model.active_notices.length + " utterance=" + model.utterance_id)

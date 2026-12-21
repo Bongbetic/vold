@@ -59,6 +59,7 @@ Item {
     // Check integer tokens before JSON.parse rounds large wire values.
     function validWire(line) {
         var i = 0;
+        var keys = Object.create(null);
         while (i < line.length) {
             if (line.charCodeAt(i) !== 34) { i++; continue; }
             var start = i++;
@@ -70,13 +71,21 @@ Item {
             var token = line.slice(start, i);
             var j = i;
             while (j < line.length && /\s/.test(line[j])) j++;
-            if (line.charCodeAt(j) !== 58 || JSON.parse(token) !== "utterance_id") continue;
+            if (line.charCodeAt(j) !== 58) continue;
+            var key = JSON.parse(token);
+            if (Object.prototype.hasOwnProperty.call(keys, key)) return false;
+            keys[key] = true;
+            if (["utterance_id", "duration_ms", "current_chunk", "total_chunks", "fallback_chunks"].indexOf(key) < 0) continue;
             j++;
             while (j < line.length && /\s/.test(line[j])) j++;
             var end = j;
             while (end < line.length && !/\s/.test(line[end]) && line.charCodeAt(end) !== 44 && line.charCodeAt(end) !== 125) end++;
             var value = line.slice(j, end);
-            if (value !== "null" && (!/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20 || (value.length === 20 && value > "18446744073709551615"))) return false;
+            if (value !== "null") {
+                if (!/^(0|[1-9][0-9]*)$/.test(value)) return false;
+                var max = key === "utterance_id" ? "18446744073709551615" : "4294967295";
+                if (value.length > max.length || (value.length === max.length && value > max)) return false;
+            }
             i = end;
         }
         return true;
