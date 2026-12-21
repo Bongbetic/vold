@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use vold_contract::{
     CommandMode, ControlRequest, ControlRequestWire, ControlResponse, ControlResponseWire,
@@ -81,31 +81,267 @@ pub struct RedactedOutcomeRecord {
     pub fallback_used: bool,
 }
 
-fn query_gpu_vram_once() -> Option<serde_json::Value> {
-    let output = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+#[derive(Default)]
+struct GpuCache {
+    pending: Option<std::sync::mpsc::Receiver<(Instant, Option<serde_json::Value>)>>,
+    sample: Option<(Instant, serde_json::Value)>,
+    last_start: Option<Instant>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GpuCache {
+    fn get(&mut self) -> Option<serde_json::Value> {
+        if self.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+            let _ = self.worker.take().unwrap().join();
+        }
+        let mut worker = None;
+        let result = self.get_with(Instant::now(), || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            worker = Some(std::thread::spawn(move || {
+                let value = query_gpu_vram_once();
+                let _ = tx.send((Instant::now(), value));
+            }));
+            rx
+        });
+        if let Some(worker) = worker {
+            if let Some(previous) = self.worker.replace(worker) { let _ = previous.join(); }
+        }
+        result
     }
-    let line = String::from_utf8_lossy(&output.stdout)
+
+    fn get_with(
+        &mut self,
+        now: Instant,
+        start: impl FnOnce() -> std::sync::mpsc::Receiver<(Instant, Option<serde_json::Value>)>,
+    ) -> Option<serde_json::Value> {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok((collected, value)) => {
+                    self.sample = value.map(|v| (collected, v));
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        if self.pending.is_none()
+            && self
+                .last_start
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        {
+            self.pending = Some(start());
+            self.last_start = Some(now);
+        }
+        self.sample
+            .as_ref()
+            .filter(|(t, _)| now.saturating_duration_since(*t) < Duration::from_secs(15))
+            .map(|(_, v)| v.clone())
+    }
+}
+
+impl Drop for GpuCache {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+fn query_gpu_vram_once() -> Option<serde_json::Value> {
+    let mut command = Command::new("nvidia-smi");
+    command.args([
+        "--query-gpu=name,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    let output = gpu_probe_output(command)?;
+    let line = String::from_utf8_lossy(&output)
         .lines()
         .next()?
         .trim()
         .to_string();
     let mut parts = line.split(',').map(str::trim);
-    let name = parts.next()?.to_string();
-    let used_mib: u64 = parts.next()?.parse().ok()?;
-    let total_mib: u64 = parts.next()?.parse().ok()?;
-    Some(json!({
-        "name": name,
-        "used_mib": used_mib,
-        "total_mib": total_mib,
-    }))
+    Some(
+        json!({"name": parts.next()?.to_string(), "used_mib": parts.next()?.parse::<u64>().ok()?, "total_mib": parts.next()?.parse::<u64>().ok()?}),
+    )
+}
+
+fn gpu_probe_output(mut command: Command) -> Option<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let group = child.id() as libc::pid_t;
+    let mut pipe = child.stdout.take()?;
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    let configured = flags >= 0
+        && unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0;
+    let start = Instant::now();
+    let mut output = Vec::new();
+    let mut status = None;
+    let mut eof = false;
+    if configured {
+        loop {
+            if start.elapsed() >= Duration::from_secs(1) {
+                break;
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(_) => break,
+                }
+            }
+            if !eof {
+                let mut buf = [0u8; 1024];
+                match pipe.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(n) if output.len() + n <= 8192 => output.extend_from_slice(&buf[..n]),
+                    Ok(_) => break,
+                    Err(e)
+                        if e.kind() == ErrorKind::WouldBlock
+                            || e.kind() == ErrorKind::Interrupted =>
+                    {
+                        ()
+                    }
+                    Err(_) => break,
+                }
+            }
+            if eof && status.is_some() {
+                return status.filter(|s| s.success()).map(|_| output);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[cfg(test)]
+mod gpu_probe_tests {
+    use super::*;
+    #[test]
+    fn shutdown_reaps_pending_gpu_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(marker) = std::env::var_os("VOLD_GPU_SHUTDOWN_MARKER") {
+            let mut cache = GpuCache::default();
+            cache.get();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !std::path::Path::new(&marker).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(std::path::Path::new(&marker).exists());
+            drop(cache);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vold-gpu-shutdown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("nvidia-smi");
+        std::fs::write(&probe, "#!/bin/sh\necho $$ > \"$VOLD_GPU_SHUTDOWN_MARKER\"\nexec /bin/sleep 4\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = dir.join("pid");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::gpu_probe_tests::shutdown_reaps_pending_gpu_probe"])
+            .env("VOLD_GPU_SHUTDOWN_MARKER", &marker).env("PATH", &dir).status().unwrap();
+        assert!(status.success());
+        let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive { unsafe { libc::kill(pid, libc::SIGKILL); } }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!alive, "probe survived cache shutdown");
+    }
+
+    #[test]
+    fn delayed_gpu_sample_expires_at_collection_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((
+            Instant::now() - Duration::from_secs(16),
+            Some(json!({"used_mib": 1})),
+        ))
+        .unwrap();
+        let mut cache = GpuCache {
+            pending: Some(rx),
+            sample: None,
+            last_start: Some(Instant::now()),
+            worker: None,
+        };
+        assert!(cache.get().is_none());
+    }
+
+    #[test]
+    fn deterministic_cache_single_flight_and_expiry() {
+        let base = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rx = Some(rx);
+        let starts = std::cell::Cell::new(0);
+        let mut cache = GpuCache::default();
+        assert!(cache
+            .get_with(base, || {
+                starts.set(starts.get() + 1);
+                rx.take().unwrap()
+            })
+            .is_none());
+        for n in 1..10 {
+            assert!(cache
+                .get_with(base + Duration::from_secs(n), || panic!(
+                    "overlapping probe"
+                ))
+                .is_none());
+        }
+        assert_eq!(starts.get(), 1);
+        tx.send((base, Some(json!({"used_mib": 1})))).unwrap();
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        assert!(cache
+            .get_with(base + Duration::from_secs(10), || rx2)
+            .is_some());
+        assert!(cache
+            .get_with(base + Duration::from_secs(15), || panic!("probe pending"))
+            .is_none());
+    }
+
+    #[test]
+    fn probe_output_boundary_is_enforced() {
+        for (size, accepted) in [(8192, true), (8193, false)] {
+            let mut command = Command::new("sh");
+            let pid_path =
+                std::env::temp_dir().join(format!("vold-gpu-cap-{}-{size}", std::process::id()));
+            command.args([
+                "-c",
+                &format!(
+                    "echo $$ > \"$1\"; head -c {size} /dev/zero"
+                ),
+                "probe",
+            ]);
+            command.arg(&pid_path);
+            let result = gpu_probe_output(command);
+            assert_eq!(result.as_ref().map(Vec::len), accepted.then_some(size));
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "probe was not reaped");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+            std::fs::remove_file(pid_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn inherited_stdout_cannot_hold_probe_open() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 2 & exit 0"]);
+        let start = Instant::now();
+        let _ = gpu_probe_output(command);
+        assert!(start.elapsed() < Duration::from_millis(1500));
+    }
 }
 
 fn ok_response(state: State, utterance_id: Option<u64>) -> ControlResponse {
@@ -192,6 +428,7 @@ pub struct DesktopDaemon<C, T, E> {
     config_path: Option<PathBuf>,
     recent_outcomes: VecDeque<RedactedOutcomeRecord>,
     active_started_at: Option<(u64, Mode, Instant)>,
+    gpu_cache: GpuCache,
 }
 
 impl<C, T, E> DesktopDaemon<C, T, E>
@@ -230,6 +467,7 @@ where
             config_path: None,
             recent_outcomes: VecDeque::with_capacity(MAX_RECENT_OUTCOMES),
             active_started_at: None,
+            gpu_cache: GpuCache::default(),
         })
     }
 
@@ -1292,7 +1530,7 @@ where
                     .layer_allow_namespaces
                     .iter()
                     .any(|ns| ns == "dms:launcher" || ns == "dms:spotlight");
-                let gpu = query_gpu_vram_once();
+                let gpu = self.gpu_cache.get();
                 let snap = self.session.snapshot();
                 let pcfg = self.policy.config();
                 let target = if let Some(layer) =

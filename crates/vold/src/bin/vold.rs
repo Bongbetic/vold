@@ -411,33 +411,36 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
         let _ = daemon.clipboard.pump_nonblocking();
         let _ = daemon.events.accept_subscribers();
-        let _ = ctl_server.poll_once(&mut daemon);
-        if let Some((wl_display, niri_sock, x11_display)) = daemon.take_pending_attach() {
-            if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
-                std::env::set_var("DISPLAY", &disp);
-            }
-            if !wl_display.is_empty() {
-                std::env::set_var("WAYLAND_DISPLAY", &wl_display);
-                if let Ok(new_clip) = WaylandClipboardAdapter::connect() {
-                    daemon.clipboard = new_clip;
+        dispatch_control_once(
+            &ctl_server,
+            &mut daemon,
+            |daemon, (wl_display, niri_sock, x11_display)| {
+                if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
+                    std::env::set_var("DISPLAY", &disp);
                 }
-            }
-            if !niri_sock.is_empty() {
-                std::env::set_var("NIRI_SOCKET", &niri_sock);
-                let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
-                cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
-                    Some(Duration::from_millis(
-                        daemon.config.privacy.layer_poll_interval_ms,
-                    ))
-                } else {
-                    None
-                };
-                if let Ok(client) = NiriSessionClient::connect(cfg) {
-                    daemon.session = client.cache().clone();
-                    niri_client = Some(client);
+                if !wl_display.is_empty() {
+                    std::env::set_var("WAYLAND_DISPLAY", &wl_display);
+                    if let Ok(new_clip) = WaylandClipboardAdapter::connect() {
+                        daemon.clipboard = new_clip;
+                    }
                 }
-            }
-        }
+                if !niri_sock.is_empty() {
+                    std::env::set_var("NIRI_SOCKET", &niri_sock);
+                    let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
+                    cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
+                        Some(Duration::from_millis(
+                            daemon.config.privacy.layer_poll_interval_ms,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Ok(client) = NiriSessionClient::connect(cfg) {
+                        daemon.session = client.cache().clone();
+                        niri_client = Some(client);
+                    }
+                }
+            },
+        );
         if let Some(client) = niri_client.as_mut() {
             while let Ok(Some(update)) = client.next_update() {
                 daemon.on_session_update(update);
@@ -693,8 +696,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_tick) >= Duration::from_secs(1) {
                     last_tick = now;
-                    let warmup_timeout =
-                        Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
+                    let warmup_timeout = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
                     let _ = p.tick(now, Deadline(now + warmup_timeout));
                 }
             }
@@ -737,6 +739,21 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
+fn dispatch_control_once<C, T, E>(
+    server: &vold::ipc::ControlServer,
+    daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
+    apply: impl FnOnce(&mut vold::daemon::DesktopDaemon<C, T, E>, (String, String, Option<String>)),
+) where
+    C: vold::delivery::ClipboardAdapter,
+    T: vold::delivery::DirectTyper,
+    E: vold::ipc::EventSink,
+{
+    let _ = server.poll_once(daemon);
+    if let Some(change) = daemon.take_pending_attach() {
+        apply(daemon, change);
+    }
+}
+
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let is_reference = args
@@ -754,5 +771,145 @@ fn main() {
     if let Err(err) = run_daemon(&args) {
         eprintln!("ERROR: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use vold::delivery::{DeliveryError, DirectTypeBackend, DirectTyper, MockClipboardAdapter};
+    use vold::ipc::{EventSink, IpcError};
+    use vold_contract::{ControlRequest, ControlRequestWire, DataControlProtocol, Event};
+    struct Typer;
+    impl DirectTyper for Typer {
+        fn backend(&self) -> Option<DirectTypeBackend> {
+            None
+        }
+        fn type_chunk(&mut self, _: &str) -> Result<(), DeliveryError> {
+            Ok(())
+        }
+    }
+    struct Events(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl EventSink for Events {
+        fn publish(&mut self, event: &Event) -> Result<(), IpcError> {
+            if let vold_contract::EventWire::StateChanged { output, .. } = event.as_wire() {
+                self.0.borrow_mut().push(output.clone());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queued_attachment_changes_are_applied_before_the_next_dispatch() {
+        for size in [4095, 4096, 4097, 65536] {
+        for is_toggle in [true, false] {
+        let dir = std::env::temp_dir().join(format!("vold-binary-dispatch-{}-{size}-{is_toggle}", std::process::id()));
+        let path = dir.join("ctl.sock");
+        let server = vold::ipc::ControlServer::bind(&path).unwrap();
+        let config = vold::config::VoldConfig::from_toml_str(include_str!(
+            "../../../../config/reference.toml"
+        ))
+        .unwrap();
+        let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut daemon = vold::daemon::DesktopDaemon::new(
+            config,
+            vold::session::SessionCache::new(false),
+            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            Typer,
+            Events(outputs.clone()),
+            vold::store::SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let attach = |name: &str| ControlRequestWire::AttachSession {
+            wayland_display: name.into(),
+            niri_socket: String::new(),
+            display: None,
+        };
+        let mut applied = Vec::new();
+        {
+            let second = if is_toggle { ControlRequestWire::Toggle {} } else { attach("second") };
+            let connect = || {
+                let path = path.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || { let _ = tx.send(UnixStream::connect(path)); });
+                rx.recv_timeout(std::time::Duration::from_secs(1)).expect("connect timed out").unwrap()
+            };
+            let mut first_client = connect();
+            let mut second_client = connect();
+            first_client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            second_client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            for (index, (client, wire)) in [
+                (&mut first_client, attach("first")),
+                (&mut second_client, second),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let req = ControlRequest::try_from(wire).unwrap();
+                let mut data = serde_json::to_vec(&req).unwrap();
+                if index == 0 {
+                    data.resize(size - 1, b' ');
+                }
+                data.push(b'\n');
+                client.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                let mut remaining = data.as_slice();
+                while !remaining.is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "write timed out");
+                    match client.write(remaining) {
+                        Ok(0) => panic!("socket closed during write"),
+                        Ok(n) => remaining = &remaining[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => std::thread::yield_now(),
+                        Err(e) => panic!("write failed: {e}"),
+                    }
+                }
+                client.set_nonblocking(false).unwrap();
+            }
+            let mut apply = |daemon: &mut vold::daemon::DesktopDaemon<_, _, _>,
+                             change: (String, String, Option<String>)| {
+                applied.push(change.0.clone());
+                daemon.session =
+                    vold::session::SessionCache::from_snapshot(vold::session::SessionSnapshot {
+                        focused_window: Some(vold::session::WindowInfo {
+                            id: 1,
+                            app_id: Some("test.app".into()),
+                            title: None,
+                            output: Some(change.0.clone()),
+                            pid: None,
+                            is_xwayland: false,
+                        }),
+                        focused_output: change.0,
+                        mapped_layers: Vec::new(),
+                        focused_layer: None,
+                        popup_focus_identifiable: false,
+                    });
+            };
+            dispatch_control_once(&server, &mut daemon, &mut apply);
+            assert_eq!(daemon.session.snapshot().focused_output, "first");
+            let mut response = Vec::new();
+            first_client.read_to_end(&mut response).unwrap();
+            let parsed: vold_contract::ControlResponse = serde_json::from_slice(&response).unwrap();
+            assert!(matches!(
+                parsed.as_wire(),
+                vold_contract::ControlResponseWire::Success { ok: true, .. }
+            ));
+            dispatch_control_once(&server, &mut daemon, &mut apply);
+            assert_eq!(daemon.session.snapshot().focused_output, if is_toggle { "first" } else { "second" });
+            response.clear();
+            second_client.read_to_end(&mut response).unwrap();
+            let parsed: vold_contract::ControlResponse = serde_json::from_slice(&response).unwrap();
+            assert!(matches!(
+                parsed.as_wire(),
+                vold_contract::ControlResponseWire::Success { ok: true, .. }
+            ));
+        }
+        assert_eq!(applied, if is_toggle { vec!["first"] } else { vec!["first", "second"] });
+        if is_toggle { assert_eq!(outputs.borrow().first().map(String::as_str), Some("first")); }
+        drop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+        }
+        }
     }
 }
