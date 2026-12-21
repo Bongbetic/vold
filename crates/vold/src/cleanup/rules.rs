@@ -181,13 +181,14 @@ fn is_protected(s: &str) -> bool {
 fn learned_protected(s: &str) -> bool {
     let normalized: String = s.nfkc().map(|c| if matches!(c, 'ʼ' | '‘' | '’' | '‚' | '‛') { '\'' } else { c }).collect();
     let word = normalize(&normalized);
-    let scale = word.strip_suffix("th").or_else(|| word.strip_suffix('s')).unwrap_or(&word);
+    let singular = word.strip_suffix('s').unwrap_or(&word);
+    let scale = singular.strip_suffix("th").unwrap_or(singular);
     let scale = (scale.ends_with("illion") && scale.len() > "illion".len())
         || (scale.ends_with("illiard") && scale.len() > "illiard".len());
     let dash = |c: char| matches!(c, '-' | '\u{058a}' | '\u{05be}' | '\u{1400}' | '\u{1806}' | '\u{2010}'..='\u{2015}' | '\u{2e17}' | '\u{2e1a}' | '\u{2e3a}' | '\u{2e3b}' | '\u{2e40}' | '\u{2e5d}' | '\u{301c}' | '\u{3030}' | '\u{30a0}' | '\u{fe31}' | '\u{fe32}' | '\u{fe58}' | '\u{fe63}' | '\u{ff0d}' | '\u{10ead}' | '−');
     let compound_protected = normalized.contains(dash)
         && normalized.split(dash).filter(|part| !part.is_empty()).any(learned_protected);
-    scale || compound_protected || is_protected(s) || is_protected(&normalized) || ascii(&normalize(&normalized)).contains("n't'") || ["nought", "naught", "nil", "oh", "nope", "nah", "nevermore", "noone", "hardly", "negative", "half", "halves", "quarter", "quarters", "dozen", "dozens", "hundreds", "thousands", "millions", "billions", "trillions", "quadrillion", "quadrillions", "quadrillionth", "zeroth", "once", "twice", "thrice"].contains(&normalize(&normalized).as_str())
+    scale || compound_protected || (singular != word && is_protected(singular)) || is_protected(s) || is_protected(&normalized) || ascii(&normalize(&normalized)).contains("n't'") || ["nought", "naught", "nil", "oh", "nope", "nah", "nevermore", "noone", "hardly", "negative", "half", "halves", "quarter", "quarters", "dozen", "dozens", "hundreds", "thousands", "millions", "billions", "trillions", "quadrillion", "quadrillions", "quadrillionth", "zeroth", "once", "twice", "thrice"].contains(&normalize(&normalized).as_str())
 }
 
 fn internal_boundary_punctuation(s: &str) -> bool {

@@ -466,7 +466,7 @@ mod learned_tests {
         let dir = std::env::temp_dir().join(format!("vold-protected-restart-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("store.sqlite");
-        let words = ["quadrillion", "quadrillionth", "quintillions", "sextillionth", "milliards", "trillions", "hundreds", "thousands", "wonʼt", "don‘t", "twenty‐one", "twenty‑one", "twenty‒one", "twenty–one", "twenty—one", "twenty−one", "won‛t", "don‚t"];
+        let words = ["quadrillionths", "thirds", "fifths", "twentieths", "hundredths", "thousandths", "millionths", "quadrillion", "quadrillionth", "quintillions", "sextillionth", "milliards", "trillions", "hundreds", "thousands", "wonʼt", "don‘t", "twenty‐one", "twenty‑one", "twenty‒one", "twenty–one", "twenty—one", "twenty−one", "won‛t", "don‚t"];
         for word in words {
             for (source, replacement, input) in [(word, "Alpha", word), ("Alpha", word, "Alpha")] {
                 {
@@ -480,6 +480,17 @@ mod learned_tests {
                 assert_eq!(prepared.fallback().unwrap(), format!("{input} "), "{word}");
                 assert!(store.undo_learned_phrase().unwrap());
             }
+            {
+                let mut store = SqliteStore::open(&path).unwrap();
+                store.learn_phrase(word, "Alpha").unwrap();
+            }
+            let mut store = SqliteStore::open(&path).unwrap();
+            let entries: Vec<_> = store.learned_phrases().unwrap().into_iter().map(|(a, b)| crate::cleanup::Entry::learned(&a, &b)).collect();
+            let input = format!("five {word} of a gram");
+            let prepared = crate::cleanup::PreparedText::new(&input, crate::cleanup::Profile::Document, &entries).unwrap();
+            assert_eq!(prepared.finish(prepared.input(), "stop").unwrap(), format!("{input} "), "{word}");
+            assert_eq!(prepared.fallback().unwrap(), format!("{input} "), "{word}");
+            assert!(store.undo_learned_phrase().unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
