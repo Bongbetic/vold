@@ -64,7 +64,8 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
         ],
         "learning": [
           "AC-9",
-          "AC-11"
+          "AC-11",
+          "AC-13"
         ]
       }
     },
@@ -245,7 +246,7 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 
 **Required verification**
 - Reuse the two failing desktop integration tests from the preserved 62-T6-a1 worktree. Run the strict JUnit gate on desktop_integration.rs, pipeline.rs and store.rs. Keep cleanup.rs unchanged and run it through the full native-capture verification command. Report ignored hardware tests separately.
-- After the baseline failing-test gate, reuse only the listed source and documentation changes from preserved candidate e49d2b8aae5d12131a0e6c1176e1346d0d1d4b0f. Keep the frozen tests and controller records intact. Retain the configuration save and reload tests for both learning settings, unrelated updates, older files and private permissions. Reproduce each finding in module tests against the restored implementation before fixing it.
+- After the baseline failing-test gate, reuse only the listed source and documentation changes from preserved candidate ddf8bf71486cc85b32ae76b72c871c5d326cdb73. Keep the frozen tests and controller records intact. Retain the configuration save and reload tests for both learning settings, unrelated updates, older files and private permissions. Retain the reviewed module regressions and rerun them against the restored implementation.
 - Independently inject dictionary and snippet read failures. Preserve readable manual entries and suppress learned replacements whenever either lookup fails. Distinguish successful empty results from errors. Verify normal precedence returns after recovery.
 - Protect cardinal and ordinal scale words including quadrillion and quadrillionth, and negations including wonʼt (U+02BC) and don‘t (U+2018). Normalize equivalent apostrophes for eligibility checks without changing output spelling. Check the taught source, replacement and incoming phrase on both cleanup paths, including after restart. Retain positive controls for ordinary corrections.
 - Reject punctuation at internal word boundaries before storing a correction and before token normalization when matching stored triggers or incoming spans. Preserve within-word hyphens such as “re-sign”. Teaching “silent. Rain” → “Climate” must not change “silent rain” after restart. Exercise previously stored punctuated triggers after undo and restart, incoming sentence boundaries and valid outer punctuation. Leave existing rows intact and preserve undo, privacy and manual precedence.
@@ -268,6 +269,11 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 
 **Scope**
 - Run isolated end-to-end fixtures and a 100-cycle recovery soak. Include real native-capture build and reference host smoke before declaring hardware recovery. Record sanitized timings and resource counts. Run cargo fmt, clippy, locked offline workspace tests, native-capture tests and M3 checks. Missing prerequisites block qualification.
+
+- Implement the declared regression, integration, security and e2e commands in check.py. For the integration learning case, exercise teaching, worker recovery and repeat dictation through the same components used in the AC-13 journey. Verify one corrected delivery, no duplicates and no disclosure. Run the complete integration gate at T7 merge and again on the assembled commit. Preserve all existing case IDs, checks and budgets.
+
+**Out of Scope**
+- No changes to production behavior or relaxation of qualification requirements. Do not install, deploy or publish a release.
 
 **Acceptance Criteria**
 - [ ] AC-13: Repeated startup, crash, cancel, reconnect, paste, teach and repeat cycles restore service without leaked children, increasing descriptors, duplicate output or text disclosure.
