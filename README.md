@@ -290,6 +290,14 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
 
 </details>
 
+## Learning a correction
+
+Learning is off by default. To opt in, edit `~/.config/vold/config.toml` and set `enabled = true` in the existing `[learning]` section, then restart the daemon so it reads the change. Dictate and dispatch text in an eligible application, correct it there, select the corrected text, and run `voldctl learn` within 60 seconds. Learning accepts one unambiguous, bounded phrase change; it does not store the surrounding passage. The selection and original delivery must still be eligible and focused when learning runs. The optional `Mod+Alt+L` binding in `packaging/void/niri/vold.kdl` is commented out; enable it in your Niri configuration if desired. Existing bindings remain unchanged.
+
+Learned phrases apply to normal dictation in eligible non-terminal, non-sensitive windows, including when cleanup falls back. Commands, snippets, protected numbers, identifiers and negations are excluded; manual dictionary and snippet overlaps take priority. Learning is limited to 1,024 pairs, each at most eight words and 128 bytes. It is separate from the manual dictionary. Run `voldctl learn --undo` to reverse the most recent successful teaching operation, including restoring an earlier value when it was overwritten. Undo is one step; disabling learning stops application without deleting pairs or changing the dictionary.
+
+The private SQLite database is `~/.local/share/vold/vold.db` and uses WAL. For recovery, make a consistent SQLite backup including the WAL state before restoring or moving the database; preserve the original. After a restore, check with a harmless dictation in an eligible window, then check disabling learning or undo as appropriate. Avoid placing private phrase data in logs or shared backups.
+
 <details>
 <summary><strong>Full <code>voldctl</code> command reference</strong></summary>
 
@@ -302,6 +310,7 @@ voldctl config get      # print active config JSON (save with `voldctl config se
 voldctl models verify   # re-check SHA-256 of all 39 pinned artifacts
 voldctl status          # print current daemon state
 
+voldctl learn / learn --undo
 voldctl toggle / stop / cancel
 voldctl command --draft / --from-clipboard
 voldctl dict add [--exact] <spoken> <canonical> / remove <spoken> / list

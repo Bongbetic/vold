@@ -1175,3 +1175,37 @@ fn test_ac10_disabled_learning_is_text_free_and_has_no_side_effects() {
     assert!(daemon.store.history_list(50).unwrap().is_empty());
     assert!(daemon.store.dict_list().unwrap().is_empty());
 }
+
+fn learned_rule_output(label: &str, enabled: bool, input: &str) -> String {
+    use vold::cleanup::{Cleanup, Profile, RuleCleaner};
+    use vold::supervision::Deadline;
+    let dir = temp_dir(label);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("vold.db");
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.learn_phrase("blue berry", "BlueBerry").unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let mut config = VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap();
+    config.learning.enabled = enabled;
+    let mut daemon = DesktopDaemon::new(config, SessionCache::from_snapshot(win_snap(1, "obsidian", "Notes", "eDP-1")), MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), RecordingTyper::wtype(), MemoryEvents::default(), store).unwrap();
+    daemon.handle_request(req(ControlRequestWire::Toggle {}));
+    let mut cleaner = RuleCleaner::new(Profile::Prompt, daemon.load_rule_entries());
+    let result = cleaner.clean_dictation(1, input, Deadline(Instant::now() + Duration::from_secs(1))).unwrap().text().to_owned();
+    drop(daemon);
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn test_ac11_learned_phrase_survives_restart_and_disabled_leaves_text_alone() {
+    assert_eq!(learned_rule_output("ac11-unrelated", true, "green apple"), "green apple");
+    assert_eq!(learned_rule_output("ac11-disabled", false, "blue berry"), "blue berry");
+    assert_eq!(learned_rule_output("ac11-enabled", true, "blue berry"), "BlueBerry");
+}
+
+#[test]
+fn test_ac12_learned_phrase_preserves_casing_and_punctuation() {
+    assert_eq!(learned_rule_output("ac12-punctuation", true, "(blue berry)!"), "(BlueBerry)!");
+}
