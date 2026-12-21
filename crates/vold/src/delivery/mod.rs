@@ -116,7 +116,13 @@ pub trait ClipboardAdapter {
     fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> {
         Err(DeliveryError::ProtocolUnavailable)
     }
-    fn read_primary(&mut self, _connection_id: u64, _generation: u64, _max_bytes: usize, _timeout: std::time::Duration) -> Result<Vec<u8>, DeliveryError> {
+    fn read_primary(
+        &mut self,
+        _connection_id: u64,
+        _generation: u64,
+        _max_bytes: usize,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, DeliveryError> {
         Err(DeliveryError::ProtocolUnavailable)
     }
 

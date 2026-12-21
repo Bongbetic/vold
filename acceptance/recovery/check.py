@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 PYTHON_TIMEOUT = 570
 RUST_TIMEOUT = 570
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def validate_cases(expected, actual):
@@ -269,6 +270,104 @@ def write_junit(cases, path):
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
+def gate_command(command, timeout=570):
+    """Run a private check, withholding its potentially sensitive output."""
+    proc = subprocess.Popen(command, cwd=PROJECT_ROOT, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=TERMINATION_GRACE)
+        proc.stdout.close()
+    if proc.returncode:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise ValueError("check failed: " + " ".join(map(str, command[:3])))
+    return output
+
+
+def require_rust_targets(targets):
+    cases = rust_tests(targets)
+    if not cases or not any(state == "pass" for state in cases.values()):
+        raise ValueError("Rust check ran no passing tests")
+    if any(state != "pass" for state in cases.values()):
+        raise ValueError("Rust check failed")
+
+
+def cargo_suite(args):
+    output = gate_command(["cargo", "test", "--offline", "--locked", *args, "--", "--test-threads=1"])
+    summaries = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.M)
+    if not summaries or sum(int(passed) for passed, _, _ in summaries) == 0 or any(int(failed) for _, failed, _ in summaries):
+        raise ValueError("cargo test did not complete a passing suite")
+    print(json.dumps({"check": "cargo test", "passed": sum(int(row[0]) for row in summaries),
+                      "ignored": sum(int(row[2]) for row in summaries)}), file=sys.stderr)
+
+
+def private_gui():
+    harness = str(PROJECT_ROOT / "acceptance/m3/harness.py")
+    gate_command([sys.executable, harness, "--self-test"], timeout=180)
+    output = gate_command([sys.executable, harness, "--private-reconnect"], timeout=180)
+    result = json.loads(output, object_pairs_hook=unique_pairs)
+    socket = result.get("socket", {})
+    refresh = result.get("refresh", {})
+    if (set(result) != {"socket", "refresh"} or socket.get("restarts") != 10
+        or socket.get("connections_per_restart") != [4] * 10
+        or socket.get("idle_silence") is not True
+        or refresh.get("requests") != 7 or refresh.get("timeout_processes") != 7
+        or not all(refresh.get(k) is True for k in ("dirty_config_guard", "clean_config_refresh", "stale_telemetry_guard"))):
+        raise ValueError("incomplete private reconnect evidence")
+
+
+def journey(cycles):
+    output = gate_command([sys.executable, str(PROJECT_ROOT / "acceptance/recovery/journey.py"), "--cycles", str(cycles)], timeout=420)
+    result = json.loads(output, object_pairs_hook=unique_pairs)
+    if (result.get("complete") is not True or result.get("cycles") != cycles
+        or result.get("deliveries") != cycles
+        or any(type(result.get(k)) is not int or result[k] != 0 for k in ("leaked_children", "fd_growth", "duplicates", "disclosures"))):
+        raise ValueError("incomplete recovery journey")
+
+
+def execute_gate(name):
+    cases = {}
+    if name == "regression":
+        adapter = run_python([str(PROJECT_ROOT / "acceptance/recovery/test_check.py")])
+        if not adapter or any(value != "pass" for value in adapter.values()):
+            raise ValueError("adapter suite failed")
+        cases["adapter"] = "pass"
+        gate_command(["cargo", "fmt", "--all", "--", "--check"])
+        gate_command(["cargo", "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--features", "native-capture"])
+        cargo_suite(["--workspace"])
+        cargo_suite(["-p", "vold", "--features", "native-capture"])
+        cases["workspace"] = "pass"
+    elif name == "integration":
+        require_rust_targets(["vold/ipc", "vold/desktop_integration"])
+        cases["control"] = "pass"
+        cargo_suite(["-p", "vold", "--features", "native-capture", "--test", "models"])
+        cargo_suite(["-p", "vold", "--features", "native-capture", "--test", "pipeline"])
+        cases["models"] = "pass"
+        private_gui()
+        cases["gui"] = "pass"
+        journey(2)
+        cases["learning"] = "pass"
+    elif name == "security":
+        require_rust_targets(["vold/desktop_integration", "vold/delivery", "vold/store"])
+        cargo_suite(["-p", "vold", "--features", "native-capture", "--test", "cleanup"])
+        cargo_suite(["-p", "vold", "--features", "native-capture", "--lib", "learning_integration_tests"])
+        cases["privacy"] = "pass"
+    elif name == "e2e":
+        private_gui()
+        journey(100)
+        cases["recovery"] = "pass"
+    return gate_report(name, cases)
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -282,6 +381,8 @@ def main():
     gate = sub.add_parser("gate")
     gate.add_argument("expected")
     gate.add_argument("actual")
+    for name in ("regression", "integration", "security", "e2e"):
+        sub.add_parser(name)
     args = parser.parse_args()
     if args.command == "_python":
         cases = _run_python(args.files)
@@ -296,13 +397,16 @@ def main():
             cases.update(run_python(python))
         write_junit(cases, args.report)
         validate_cases(list(cases), cases)
-    else:
+    elif args.command == "gate":
         with open(args.expected) as f:
             expected = json.load(f)
         with open(args.actual) as f:
             actual = json.load(f, object_pairs_hook=unique_pairs)
         validate_cases(expected, actual)
         print(json.dumps({"complete": True, "cases": actual}))
+    else:
+        os.chdir(PROJECT_ROOT)
+        print(json.dumps(execute_gate(args.command)))
 
 
 def cli():

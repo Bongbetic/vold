@@ -243,76 +243,141 @@ struct Opening<T> {
 }
 #[cfg(feature = "native-capture")]
 impl<T> Opening<T> {
-    fn try_recv(&self) -> Result<std::io::Result<T>, std::sync::mpsc::TryRecvError> { self.rx.try_recv() }
+    fn try_recv(&self) -> Result<std::io::Result<T>, std::sync::mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
     #[cfg(test)]
-    fn recv(self) -> Result<std::io::Result<T>, std::sync::mpsc::RecvError> { self.rx.recv() }
+    fn recv(self) -> Result<std::io::Result<T>, std::sync::mpsc::RecvError> {
+        self.rx.recv()
+    }
     fn shutdown(&self, deadline: std::time::Instant) -> std::io::Result<T> {
-        self.cancel.store(true, std::sync::atomic::Ordering::Release);
-        if !self.authority.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "opening launch authority revoked"));
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        if !self
+            .authority
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "opening launch authority revoked",
+            ));
         }
-        self.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        self.rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|e| match e {
-                std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(std::io::ErrorKind::TimedOut, "opening cancellation was not acknowledged"),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::Error::other("opening worker disconnected"),
+                std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "opening cancellation was not acknowledged",
+                ),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    std::io::Error::other("opening worker disconnected")
+                }
             })?
     }
 }
 #[cfg(feature = "native-capture")]
-fn start_open<T: Send + 'static>(factory: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::io::Result<T> + Send + 'static) -> Opening<T> {
+fn start_open<T: Send + 'static>(
+    factory: impl FnOnce(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::io::Result<T>
+        + Send
+        + 'static,
+) -> Opening<T> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let authority = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_authority = authority.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || { let _ = tx.send(factory(worker_cancel, worker_authority)); });
-    Opening { cancel, rx, authority }
+    std::thread::spawn(move || {
+        let _ = tx.send(factory(worker_cancel, worker_authority));
+    });
+    Opening {
+        cancel,
+        rx,
+        authority,
+    }
 }
 
 #[cfg(feature = "native-capture")]
-fn lost_worker_utterance(worker: Option<u64>, active: Option<u64>) -> Option<u64> { worker.filter(|id| Some(*id) == active) }
+fn lost_worker_utterance(worker: Option<u64>, active: Option<u64>) -> Option<u64> {
+    worker.filter(|id| Some(*id) == active)
+}
 
 #[cfg(feature = "native-capture")]
-fn settle_lost_worker<C, T, E>(daemon: &mut vold::daemon::DesktopDaemon<C, T, E>, worker: Option<u64>)
-where C: vold::delivery::ClipboardAdapter, T: vold::delivery::DirectTyper, E: vold::ipc::EventSink {
+fn settle_lost_worker<C, T, E>(
+    daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
+    worker: Option<u64>,
+) where
+    C: vold::delivery::ClipboardAdapter,
+    T: vold::delivery::DirectTyper,
+    E: vold::ipc::EventSink,
+{
     if let Some(uid) = lost_worker_utterance(worker, daemon.policy.active_utterance_id()) {
         daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
     }
 }
 
 #[cfg(feature = "native-capture")]
-fn restore_open_recovery<T>(snapshot: &mut Option<T>, opening: &vold::supervision::WorkerRecovery) -> Result<T, vold::supervision::WorkerRecovery> {
+fn restore_open_recovery<T>(
+    snapshot: &mut Option<T>,
+    opening: &vold::supervision::WorkerRecovery,
+) -> Result<T, vold::supervision::WorkerRecovery> {
     snapshot.take().ok_or_else(|| opening.clone())
 }
 
 #[cfg(feature = "native-capture")]
-fn handle_unavailable_capture<C, T, E>(daemon: &mut vold::daemon::DesktopDaemon<C, T, E>, uid: u64, _worker_pending: bool)
-where C: vold::delivery::ClipboardAdapter, T: vold::delivery::DirectTyper, E: vold::ipc::EventSink {
+fn handle_unavailable_capture<C, T, E>(
+    daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
+    uid: u64,
+    _worker_pending: bool,
+) where
+    C: vold::delivery::ClipboardAdapter,
+    T: vold::delivery::DirectTyper,
+    E: vold::ipc::EventSink,
+{
     daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
 }
 
 #[cfg(feature = "native-capture")]
-fn pipeline_checks<T>(pipeline: &mut T, poll: impl FnOnce(&mut T) -> std::io::Result<()>, tick: impl FnOnce(&mut T) -> std::io::Result<()>) -> std::io::Result<()> {
+fn pipeline_checks<T>(
+    pipeline: &mut T,
+    poll: impl FnOnce(&mut T) -> std::io::Result<()>,
+    tick: impl FnOnce(&mut T) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     poll(pipeline)?;
     tick(pipeline)
 }
 
 #[cfg(feature = "native-capture")]
-fn poll_retirement(retiring: &mut Option<std::sync::mpsc::Receiver<std::io::Result<()>>>, failed: &mut bool) {
+fn poll_retirement(
+    retiring: &mut Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
+    failed: &mut bool,
+) {
     if let Some(rx) = retiring.as_ref() {
         match rx.try_recv() {
-            Ok(Ok(())) => { *failed = false; *retiring = None; },
-            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => { *failed = true; *retiring = None; }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {},
+            Ok(Ok(())) => {
+                *failed = false;
+                *retiring = None;
+            }
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *failed = true;
+                *retiring = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 }
 
 #[cfg(feature = "native-capture")]
-fn start_retirement(owner: std::sync::Arc<std::sync::Mutex<NativePipeline>>) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
+fn start_retirement(
+    owner: std::sync::Arc<std::sync::Mutex<NativePipeline>>,
+) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let result = owner.lock().map_err(|_| std::io::Error::other("retirement owner poisoned"))
+        let result = owner
+            .lock()
+            .map_err(|_| std::io::Error::other("retirement owner poisoned"))
             .and_then(|mut pipeline| pipeline.shutdown());
         let _ = tx.send(result);
     });
@@ -320,7 +385,13 @@ fn start_retirement(owner: std::sync::Arc<std::sync::Mutex<NativePipeline>>) -> 
 }
 
 #[cfg(feature = "native-capture")]
-type ShutdownRegistry = std::sync::Arc<std::sync::Mutex<(bool, Vec<std::sync::Arc<std::sync::Mutex<std::process::Child>>>, Vec<(u64, std::fs::File, Option<std::fs::File>)>)>>;
+type ShutdownRegistry = std::sync::Arc<
+    std::sync::Mutex<(
+        bool,
+        Vec<std::sync::Arc<std::sync::Mutex<std::process::Child>>>,
+        Vec<(u64, std::fs::File, Option<std::fs::File>)>,
+    )>,
+>;
 
 #[cfg(feature = "native-capture")]
 fn wait_for_cleanup_then_reap(
@@ -332,18 +403,32 @@ fn wait_for_cleanup_then_reap(
 ) {
     if let Some(rx) = pipeline_shutdown.as_ref() {
         match rx.recv_timeout(soft_deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(result) => { if let Err(e) = result { first_error.get_or_insert(format!("pipeline shutdown failed: {e}")); } *pipeline_shutdown = None; },
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
-            Err(e) => { first_error.get_or_insert(format!("pipeline shutdown failed: {e}")); *pipeline_shutdown = None; },
+            Ok(result) => {
+                if let Err(e) = result {
+                    first_error.get_or_insert(format!("pipeline shutdown failed: {e}"));
+                }
+                *pipeline_shutdown = None;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => {
+                first_error.get_or_insert(format!("pipeline shutdown failed: {e}"));
+                *pipeline_shutdown = None;
+            }
         }
     }
-    if let Err(e) = vold::supervision::ManagedAsr::force_reap(registry, shutdown_deadline) { first_error.get_or_insert(format!("child cleanup failed: {e}")); }
+    if let Err(e) = vold::supervision::ManagedAsr::force_reap(registry, shutdown_deadline) {
+        first_error.get_or_insert(format!("child cleanup failed: {e}"));
+    }
 }
 
 #[cfg(feature = "native-capture")]
-fn shutdown_pipeline_async(mut pipeline: NativePipeline) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
+fn shutdown_pipeline_async(
+    mut pipeline: NativePipeline,
+) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || { let _ = tx.send(pipeline.shutdown()); });
+    std::thread::spawn(move || {
+        let _ = tx.send(pipeline.shutdown());
+    });
     rx
 }
 
@@ -505,14 +590,27 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         let boot = boot_time();
         let elapsed = now.saturating_duration_since(last_loop);
         if elapsed > Duration::from_secs(2)
-            || match (last_boot, boot) { (Some(a), Some(b)) => b.saturating_sub(a).saturating_sub(elapsed) > Duration::from_secs(1), _ => true }
-        { daemon.clear_learning(); }
+            || match (last_boot, boot) {
+                (Some(a), Some(b)) => {
+                    b.saturating_sub(a).saturating_sub(elapsed) > Duration::from_secs(1)
+                }
+                _ => true,
+            }
+        {
+            daemon.clear_learning();
+        }
         last_loop = now;
         last_boot = boot;
         daemon.expire_learning(now);
-        if daemon.clipboard.pump_nonblocking().is_err() { daemon.clear_learning(); }
+        if daemon.clipboard.pump_nonblocking().is_err() {
+            daemon.clear_learning();
+        }
         let _ = daemon.events.accept_subscribers();
-        dispatch_control_once(&ctl_server, &mut daemon, &mut niri_client, learning_clipboard_ready,
+        dispatch_control_once(
+            &ctl_server,
+            &mut daemon,
+            &mut niri_client,
+            learning_clipboard_ready,
             |daemon, niri_client, (wl_display, niri_sock, x11_display)| {
                 if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
                     std::env::set_var("DISPLAY", &disp);
@@ -520,7 +618,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 if !wl_display.is_empty() {
                     std::env::set_var("WAYLAND_DISPLAY", &wl_display);
                     learning_clipboard_ready = match WaylandClipboardAdapter::connect() {
-                        Ok(new_clip) => { daemon.clipboard = new_clip; true },
+                        Ok(new_clip) => {
+                            daemon.clipboard = new_clip;
+                            true
+                        }
                         Err(_) => false,
                     };
                 }
@@ -530,27 +631,39 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     std::env::set_var("NIRI_SOCKET", &niri_sock);
                     let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
                     cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
-                        Some(Duration::from_millis(daemon.config.privacy.layer_poll_interval_ms))
-                    } else { None };
+                        Some(Duration::from_millis(
+                            daemon.config.privacy.layer_poll_interval_ms,
+                        ))
+                    } else {
+                        None
+                    };
                     if let Ok(client) = NiriSessionClient::connect(cfg) {
                         daemon.session = client.cache().clone();
                         *niri_client = Some(client);
                     }
                 }
-            });
+            },
+        );
         let mut session_failed = false;
         if let Some(client) = niri_client.as_mut() {
             loop {
                 match client.next_update() {
                     Ok(Some(update)) => daemon.on_session_update(update),
                     Ok(None) => break,
-                    Err(_) => { daemon.clear_learning(); session_failed = true; break; }
+                    Err(_) => {
+                        daemon.clear_learning();
+                        session_failed = true;
+                        break;
+                    }
                 }
             }
             match client.poll_layers_if_due(Instant::now()) {
                 Ok(Some(update)) => daemon.on_session_update(update),
-                Ok(None) => {},
-                Err(_) => { daemon.clear_learning(); session_failed = true; },
+                Ok(None) => {}
+                Err(_) => {
+                    daemon.clear_learning();
+                    session_failed = true;
+                }
             }
         }
         if session_failed {
@@ -596,7 +709,9 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     }
                 }
                 opening_recovery.reset();
-                if let Some(snapshot) = recovery_snapshot.as_mut() { snapshot.reset(); }
+                if let Some(snapshot) = recovery_snapshot.as_mut() {
+                    snapshot.reset();
+                }
                 reset_pending = true;
                 if let Some(p) = pipeline_slot.as_mut() {
                     p.reset_asr_breaker();
@@ -611,11 +726,21 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                             Ok(snapshot) => p.restore_recovery(snapshot),
                             Err(opening) => p.restore_opening_recovery(opening),
                         }
-                        if reset_pending { p.reset_asr_breaker(); p.reset_llama_breaker(); reset_pending = false; }
+                        if reset_pending {
+                            p.reset_asr_breaker();
+                            p.reset_llama_breaker();
+                            reset_pending = false;
+                        }
                         let warmup = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
-                        let idle = (daemon.config.general.idle_unload_sec > 0).then(|| Duration::from_secs(daemon.config.general.idle_unload_sec));
+                        let idle = (daemon.config.general.idle_unload_sec > 0)
+                            .then(|| Duration::from_secs(daemon.config.general.idle_unload_sec));
                         p = p.with_idle_unload(idle);
-                        if let Err(err) = p.prewarm(Deadline(Instant::now() + warmup), daemon.config.cleanup_llm.enabled) { eprintln!("WARN: PREWARM_FAILED ({})", err.kind()); }
+                        if let Err(err) = p.prewarm(
+                            Deadline(Instant::now() + warmup),
+                            daemon.config.cleanup_llm.enabled,
+                        ) {
+                            eprintln!("WARN: PREWARM_FAILED ({})", err.kind());
+                        }
                         pipeline_slot = Some(p);
                         opening = None;
                     }
@@ -623,33 +748,88 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         eprintln!("WARN: PIPELINE_UNAVAILABLE ({})", err.kind());
                         if err.kind() == std::io::ErrorKind::ConnectionAborted {
                             opening_recovery.record_crash(Instant::now());
-                            if let Some(snapshot) = recovery_snapshot.as_mut() { snapshot.record_lost_worker(Instant::now()); }
-                        } else { opening_recovery.defer(Instant::now()); }
+                            if let Some(snapshot) = recovery_snapshot.as_mut() {
+                                snapshot.record_lost_worker(Instant::now());
+                            }
+                        } else {
+                            opening_recovery.defer(Instant::now());
+                        }
                         opening = None;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { opening_recovery.record_crash(Instant::now()); opening = None; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        opening_recovery.record_crash(Instant::now());
+                        opening = None;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
             poll_retirement(&mut retiring, &mut retirement_failed);
-            if retiring.is_none() && !retirement_failed { retirement_owner = None; }
-            if !no_pipeline && !retirement_failed && pipeline_slot.is_none() && worker_rx.is_none() && opening.is_none() && retiring.is_none()
+            if retiring.is_none() && !retirement_failed {
+                retirement_owner = None;
+            }
+            if !no_pipeline
+                && !retirement_failed
+                && pipeline_slot.is_none()
+                && worker_rx.is_none()
+                && opening.is_none()
+                && retiring.is_none()
                 && opening_recovery.may_start(Instant::now())
-                && recovery_snapshot.as_ref().is_none_or(|snapshot| snapshot.may_reconstruct(Instant::now())) {
+                && recovery_snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.may_reconstruct(Instant::now()))
+            {
                 let runtime = runtime_dir.parent().map(PathBuf::from);
                 let timeout = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
                 let registry = child_registry.clone();
                 opening = Some(start_open(move |cancel, authority| {
                     let started = Instant::now();
                     let result = (|| {
-                    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "home unavailable"))?;
-                    let runtime = runtime.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "runtime unavailable"))?;
-                    let asr = resolve_helper_binary("vold-asr").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "ASR helper unavailable"))?;
-                    let helper = resolve_helper_binary("vold-capture-helper").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "capture helper unavailable"))?;
-                    NativePipeline::open_native_guarded(&home, &runtime, &asr, &helper, vold::cleanup::Profile::Default, Vec::new(), Deadline(Instant::now() + timeout), &cancel, &authority, &registry)
+                        let home =
+                            std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "home unavailable",
+                                )
+                            })?;
+                        let runtime = runtime.ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, "runtime unavailable")
+                        })?;
+                        let asr = resolve_helper_binary("vold-asr").ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "ASR helper unavailable",
+                            )
+                        })?;
+                        let helper =
+                            resolve_helper_binary("vold-capture-helper").ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "capture helper unavailable",
+                                )
+                            })?;
+                        NativePipeline::open_native_guarded(
+                            &home,
+                            &runtime,
+                            &asr,
+                            &helper,
+                            vold::cleanup::Profile::Default,
+                            Vec::new(),
+                            Deadline(Instant::now() + timeout),
+                            &cancel,
+                            &authority,
+                            &registry,
+                        )
                     })();
-                    let category = match &result { Ok(_) => "ready", Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => "crash", Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timeout", Err(_) => "unavailable" };
-                    eprintln!("stage=pipeline_open exit={category} elapsed_ms={}", started.elapsed().as_millis());
+                    let category = match &result {
+                        Ok(_) => "ready",
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => "crash",
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timeout",
+                        Err(_) => "unavailable",
+                    };
+                    eprintln!(
+                        "stage=pipeline_open exit={category} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     result
                 }));
             }
@@ -777,8 +957,16 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     Mode::Ptt | Mode::Toggle => p.finish_dictation(uid, &token),
                                 }
                                 .unwrap_or(StageOutcome::AsrFailed);
-                                let category = match &outcome { StageOutcome::AsrCrashed => "crash", StageOutcome::AsrTimeout => "timeout", StageOutcome::Delivered { .. } => "complete", _ => "other" };
-                                eprintln!("stage=inference exit={category} elapsed_ms={}", started.elapsed().as_millis());
+                                let category = match &outcome {
+                                    StageOutcome::AsrCrashed => "crash",
+                                    StageOutcome::AsrTimeout => "timeout",
+                                    StageOutcome::Delivered { .. } => "complete",
+                                    _ => "other",
+                                };
+                                eprintln!(
+                                    "stage=inference exit={category} elapsed_ms={}",
+                                    started.elapsed().as_millis()
+                                );
                                 let timing = p.stage_timing().unwrap_or_default();
                                 let final_text = p.take_completion().map(|(_, t)| t);
                                 let raw_asr = p.take_raw_asr().map(|(_, t)| t);
@@ -812,7 +1000,11 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         let is_current = daemon.policy.active_utterance_id()
                             == Some(res.utterance_id)
                             && daemon.state() == State::Transcribing;
-                        if reset_pending { res.pipeline.reset_asr_breaker(); res.pipeline.reset_llama_breaker(); reset_pending = false; }
+                        if reset_pending {
+                            res.pipeline.reset_asr_breaker();
+                            res.pipeline.reset_llama_breaker();
+                            reset_pending = false;
+                        }
                         recovery_snapshot = Some(res.pipeline.recovery_snapshot());
                         pipeline_slot = Some(res.pipeline);
                         cancel_token = None;
@@ -854,8 +1046,15 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         worker_rx = None;
                         cancel_token = None;
-                        if let Some(started) = worker_started.take() { eprintln!("stage=inference exit=disconnected elapsed_ms={}", started.elapsed().as_millis()); }
-                        if let Some(snapshot) = recovery_snapshot.as_mut() { snapshot.record_lost_worker(Instant::now()); }
+                        if let Some(started) = worker_started.take() {
+                            eprintln!(
+                                "stage=inference exit=disconnected elapsed_ms={}",
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        if let Some(snapshot) = recovery_snapshot.as_mut() {
+                            snapshot.record_lost_worker(Instant::now());
+                        }
                         settle_lost_worker(&mut daemon, worker_uid.take());
                     }
                 }
@@ -866,9 +1065,25 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
             if let Some(p) = pipeline_slot.as_mut() {
                 let now = Instant::now();
                 let due = now.saturating_duration_since(last_tick) >= Duration::from_secs(1);
-                if due { last_tick = now; }
+                if due {
+                    last_tick = now;
+                }
                 let warmup_timeout = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
-                if pipeline_checks(p, |p| p.poll(), |p| if due { p.tick(now, Deadline(now + warmup_timeout)) } else { Ok(()) }).is_err() { pipeline_fault = true; }
+                if pipeline_checks(
+                    p,
+                    |p| p.poll(),
+                    |p| {
+                        if due {
+                            p.tick(now, Deadline(now + warmup_timeout))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .is_err()
+                {
+                    pipeline_fault = true;
+                }
                 for notice in p.take_notices() {
                     match notice {
                         PipelineNotice::ColdWarmup(nid) => daemon.notify_cold_warmup(nid),
@@ -892,7 +1107,9 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 }
                 active_capture_uid = None;
                 cancel_token = None;
-                if let Some(uid) = daemon.policy.active_utterance_id() { daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash); }
+                if let Some(uid) = daemon.policy.active_utterance_id() {
+                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
+                }
             }
         }
 
@@ -912,80 +1129,139 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
             let _ = token.cancel();
         }
         let mut pipeline_shutdown = pipeline_slot.take().map(shutdown_pipeline_async);
-        if let Some(owner) = retirement_owner.take() { std::thread::spawn(move || drop(owner)); }
+        if let Some(owner) = retirement_owner.take() {
+            std::thread::spawn(move || drop(owner));
+        }
         let mut first_error: Option<String> = None;
         let budget = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
         let shutdown_deadline = Instant::now() + budget;
-        let soft_deadline = Instant::now() + budget.saturating_sub(Duration::from_millis(50)).min(Duration::from_secs(2));
+        let soft_deadline = Instant::now()
+            + budget
+                .saturating_sub(Duration::from_millis(50))
+                .min(Duration::from_secs(2));
         if let Some(opening) = opening.as_ref() {
-            opening.cancel.store(true, std::sync::atomic::Ordering::Release);
+            opening
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Err(e) = vold::supervision::ManagedAsr::close_registration(&child_registry) { first_error.get_or_insert(format!("closing child registration failed: {e}")); }
+        if let Err(e) = vold::supervision::ManagedAsr::close_registration(&child_registry) {
+            first_error.get_or_insert(format!("closing child registration failed: {e}"));
+        }
         let mut opening_pending = opening.take();
         if let Some(opening) = opening_pending.as_ref() {
             match opening.shutdown(soft_deadline) {
-                Ok(p) => { pipeline_shutdown = Some(shutdown_pipeline_async(p)); opening_pending = None; },
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {},
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => { opening_pending = None; },
-                Err(e) => { first_error.get_or_insert(format!("opening shutdown failed: {e}")); opening_pending = None; },
+                Ok(p) => {
+                    pipeline_shutdown = Some(shutdown_pipeline_async(p));
+                    opening_pending = None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    opening_pending = None;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(format!("opening shutdown failed: {e}"));
+                    opening_pending = None;
+                }
             }
         }
         if let Some(rx) = retiring.as_ref() {
             match rx.recv_timeout(soft_deadline.saturating_duration_since(Instant::now())) {
-                Ok(Ok(())) => { retiring = None; },
-                Ok(Err(e)) => { first_error.get_or_insert(format!("retirement shutdown failed: {e}")); retiring = None; },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
-                Err(e) => { first_error.get_or_insert(format!("retirement shutdown failed: {e}")); retiring = None; },
+                Ok(Ok(())) => {
+                    retiring = None;
+                }
+                Ok(Err(e)) => {
+                    first_error.get_or_insert(format!("retirement shutdown failed: {e}"));
+                    retiring = None;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => {
+                    first_error.get_or_insert(format!("retirement shutdown failed: {e}"));
+                    retiring = None;
+                }
             }
         }
         if let Some(rx) = worker_rx.as_ref() {
             match rx.recv_timeout(soft_deadline.saturating_duration_since(Instant::now())) {
-                Ok(res) => { pipeline_shutdown = Some(shutdown_pipeline_async(res.pipeline)); worker_rx = None; },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
-                Err(e) => { first_error.get_or_insert(format!("inference shutdown failed: {e}")); worker_rx = None; },
+                Ok(res) => {
+                    pipeline_shutdown = Some(shutdown_pipeline_async(res.pipeline));
+                    worker_rx = None;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => {
+                    first_error.get_or_insert(format!("inference shutdown failed: {e}"));
+                    worker_rx = None;
+                }
             }
         }
-        wait_for_cleanup_then_reap(&mut pipeline_shutdown, &child_registry, soft_deadline, shutdown_deadline, &mut first_error);
+        wait_for_cleanup_then_reap(
+            &mut pipeline_shutdown,
+            &child_registry,
+            soft_deadline,
+            shutdown_deadline,
+            &mut first_error,
+        );
         if let Some(opening) = opening_pending {
             match opening.shutdown(shutdown_deadline) {
                 Ok(p) => pipeline_shutdown = Some(shutdown_pipeline_async(p)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {},
-                Err(e) => { first_error.get_or_insert(format!("opening shutdown failed: {e}")); },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    first_error.get_or_insert(format!("opening shutdown failed: {e}"));
+                }
             }
         }
         if let Some(rx) = retiring.take() {
             match rx.recv_timeout(shutdown_deadline.saturating_duration_since(Instant::now())) {
-                Ok(Ok(())) => {},
-                Ok(Err(e)) => { first_error.get_or_insert(format!("retirement shutdown failed: {e}")); },
-                Err(e) => { first_error.get_or_insert(format!("retirement shutdown failed: {e}")); },
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    first_error.get_or_insert(format!("retirement shutdown failed: {e}"));
+                }
+                Err(e) => {
+                    first_error.get_or_insert(format!("retirement shutdown failed: {e}"));
+                }
             }
         }
         if let Some(rx) = worker_rx.take() {
             match rx.recv_timeout(shutdown_deadline.saturating_duration_since(Instant::now())) {
                 Ok(res) => pipeline_shutdown = Some(shutdown_pipeline_async(res.pipeline)),
-                Err(e) => { first_error.get_or_insert(format!("inference shutdown failed: {e}")); },
+                Err(e) => {
+                    first_error.get_or_insert(format!("inference shutdown failed: {e}"));
+                }
             }
         }
         if let Some(rx) = pipeline_shutdown {
             match rx.recv_timeout(shutdown_deadline.saturating_duration_since(Instant::now())) {
-                Ok(Ok(())) => {},
-                Ok(Err(e)) => { first_error.get_or_insert(format!("pipeline shutdown failed: {e}")); },
-                Err(e) => { first_error.get_or_insert(format!("pipeline shutdown failed: {e}")); },
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    first_error.get_or_insert(format!("pipeline shutdown failed: {e}"));
+                }
+                Err(e) => {
+                    first_error.get_or_insert(format!("pipeline shutdown failed: {e}"));
+                }
             }
         }
-        if let Some(error) = first_error { return Err(error); }
-
+        if let Some(error) = first_error {
+            return Err(error);
+        }
     }
     Ok(())
 }
 
 fn boot_time() -> Option<std::time::Duration> {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // CLOCK_BOOTTIME includes suspend, unlike Rust's monotonic Instant on Linux.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 || time.tv_sec < 0 || time.tv_nsec < 0 {
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0
+        || time.tv_sec < 0
+        || time.tv_nsec < 0
+    {
         return None;
     }
-    Some(std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    Some(std::time::Duration::new(
+        time.tv_sec as u64,
+        time.tv_nsec as u32,
+    ))
 }
 
 struct LearningControl<'a, C, T, E, F> {
@@ -1000,8 +1276,14 @@ where
     E: vold::ipc::EventSink,
     F: FnMut(&vold::session::WindowInfo, std::time::Instant) -> bool,
 {
-    fn handle_request(&mut self, request: vold_contract::ControlRequest) -> vold_contract::ControlResponse {
-        if matches!(request.as_wire(), vold_contract::ControlRequestWire::Learn {}) {
+    fn handle_request(
+        &mut self,
+        request: vold_contract::ControlRequest,
+    ) -> vold_contract::ControlResponse {
+        if matches!(
+            request.as_wire(),
+            vold_contract::ControlRequestWire::Learn {}
+        ) {
             self.daemon.learn_with_focus(&mut self.verify)
         } else {
             vold::ipc::ControlHandler::handle_request(self.daemon, request)
@@ -1014,14 +1296,21 @@ fn dispatch_control_once<C, T, E>(
     daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
     niri_client: &mut Option<vold::session::NiriSessionClient>,
     clipboard_ready: bool,
-    apply: impl FnOnce(&mut vold::daemon::DesktopDaemon<C, T, E>, &mut Option<vold::session::NiriSessionClient>, (String, String, Option<String>)),
+    apply: impl FnOnce(
+        &mut vold::daemon::DesktopDaemon<C, T, E>,
+        &mut Option<vold::session::NiriSessionClient>,
+        (String, String, Option<String>),
+    ),
 ) where
     C: vold::delivery::ClipboardAdapter,
     T: vold::delivery::DirectTyper,
     E: vold::ipc::EventSink,
 {
     let verify = |window: &vold::session::WindowInfo, deadline| {
-        clipboard_ready && niri_client.as_ref().is_some_and(|client| client.learning_focus_current(window, deadline))
+        clipboard_ready
+            && niri_client
+                .as_ref()
+                .is_some_and(|client| client.learning_focus_current(window, deadline))
     };
     let _ = server.poll_once(&mut LearningControl { daemon, verify });
     if let Some(change) = daemon.take_pending_attach() {
@@ -1052,9 +1341,9 @@ fn main() {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
-    use std::time::{Duration, Instant};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
     use vold::delivery::{DeliveryError, DirectTypeBackend, DirectTyper, MockClipboardAdapter};
     use vold::ipc::{EventSink, IpcError};
     use vold_contract::{ControlRequest, ControlRequestWire, DataControlProtocol, Event};
@@ -1089,15 +1378,39 @@ mod dispatch_tests {
     #[cfg(feature = "native-capture")]
     #[test]
     fn disconnected_inference_settles_daemon_once() {
-        let config = vold::config::VoldConfig::from_toml_str(include_str!("../../../../config/reference.toml")).unwrap();
+        let config = vold::config::VoldConfig::from_toml_str(include_str!(
+            "../../../../config/reference.toml"
+        ))
+        .unwrap();
         let session = vold::session::SessionCache::from_snapshot(vold::session::SessionSnapshot {
-            focused_window: Some(vold::session::WindowInfo { id: 1, app_id: Some("test.app".into()), title: None, output: Some("test".into()), pid: None, is_xwayland: false }),
-            focused_output: "test".into(), mapped_layers: Vec::new(), focused_layer: None, popup_focus_identifiable: false,
+            focused_window: Some(vold::session::WindowInfo {
+                id: 1,
+                app_id: Some("test.app".into()),
+                title: None,
+                output: Some("test".into()),
+                pid: None,
+                is_xwayland: false,
+            }),
+            focused_output: "test".into(),
+            mapped_layers: Vec::new(),
+            focused_layer: None,
+            popup_focus_identifiable: false,
         });
         let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mut daemon = vold::daemon::DesktopDaemon::new(config, session, MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), Typer, Events(outputs), vold::store::SqliteStore::open_in_memory().unwrap()).unwrap();
+        let mut daemon = vold::daemon::DesktopDaemon::new(
+            config,
+            session,
+            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            Typer,
+            Events(outputs),
+            vold::store::SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
         daemon.trigger_ptt_press();
-        let uid = daemon.policy.active_utterance_id().expect("active utterance");
+        let uid = daemon
+            .policy
+            .active_utterance_id()
+            .expect("active utterance");
         settle_lost_worker(&mut daemon, Some(uid + 1));
         assert_eq!(daemon.policy.active_utterance_id(), Some(uid));
         settle_lost_worker(&mut daemon, Some(uid));
@@ -1110,7 +1423,11 @@ mod dispatch_tests {
     #[test]
     fn shutdown_gives_cooperative_cleanup_grace_before_force_reap() {
         let registry = vold::supervision::ManagedAsr::new_child_registry();
-        let child = vold::supervision::ManagedAsr::spawn_registered(&registry, std::process::Command::new("sleep").arg("10")).unwrap();
+        let child = vold::supervision::ManagedAsr::spawn_registered(
+            &registry,
+            std::process::Command::new("sleep").arg("10"),
+        )
+        .unwrap();
         let pid = child.lock().unwrap().id() as libc::pid_t;
         vold::supervision::ManagedAsr::close_registration(&registry).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1122,7 +1439,13 @@ mod dispatch_tests {
         });
         let mut pending = Some(rx);
         let mut error = None;
-        wait_for_cleanup_then_reap(&mut pending, &registry, Instant::now() + Duration::from_secs(1), Instant::now() + Duration::from_secs(2), &mut error);
+        wait_for_cleanup_then_reap(
+            &mut pending,
+            &registry,
+            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(2),
+            &mut error,
+        );
         worker.join().unwrap();
         assert!(pending.is_none());
         assert!(error.is_none());
@@ -1133,14 +1456,24 @@ mod dispatch_tests {
     #[test]
     fn shutdown_forces_reap_when_cleanup_misses_grace() {
         let registry = vold::supervision::ManagedAsr::new_child_registry();
-        let child = vold::supervision::ManagedAsr::spawn_registered(&registry, std::process::Command::new("sleep").arg("10")).unwrap();
+        let child = vold::supervision::ManagedAsr::spawn_registered(
+            &registry,
+            std::process::Command::new("sleep").arg("10"),
+        )
+        .unwrap();
         let pid = child.lock().unwrap().id() as libc::pid_t;
         vold::supervision::ManagedAsr::close_registration(&registry).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut pending = Some(rx);
         let mut error = None;
         let before = Instant::now();
-        wait_for_cleanup_then_reap(&mut pending, &registry, before + Duration::from_millis(30), before + Duration::from_secs(1), &mut error);
+        wait_for_cleanup_then_reap(
+            &mut pending,
+            &registry,
+            before + Duration::from_millis(30),
+            before + Duration::from_secs(1),
+            &mut error,
+        );
         let absent = unsafe { libc::kill(pid, 0) } == -1;
         drop(tx);
         assert!(pending.is_some());
@@ -1158,14 +1491,28 @@ mod dispatch_tests {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let child = vold::supervision::ManagedAsr::spawn_registered(&worker_registry, std::process::Command::new("sleep").arg("10")).unwrap();
-            ready_tx.send(child.lock().unwrap().id() as libc::pid_t).unwrap();
+            let child = vold::supervision::ManagedAsr::spawn_registered(
+                &worker_registry,
+                std::process::Command::new("sleep").arg("10"),
+            )
+            .unwrap();
+            ready_tx
+                .send(child.lock().unwrap().id() as libc::pid_t)
+                .unwrap();
             release_rx.recv().unwrap();
         });
         let pid = ready_rx.recv().unwrap();
-        vold::supervision::ManagedAsr::close_and_reap(&registry, Instant::now() + Duration::from_secs(1)).unwrap();
+        vold::supervision::ManagedAsr::close_and_reap(
+            &registry,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
         let absent = unsafe { libc::kill(pid, 0) } == -1;
-        let rejects_new = vold::supervision::ManagedAsr::spawn_registered(&registry, std::process::Command::new("sleep").arg("10")).is_err();
+        let rejects_new = vold::supervision::ManagedAsr::spawn_registered(
+            &registry,
+            std::process::Command::new("sleep").arg("10"),
+        )
+        .is_err();
         if !absent {
             let state = registry.lock().unwrap();
             let mut child = state.1[0].lock().unwrap();
@@ -1174,7 +1521,10 @@ mod dispatch_tests {
         }
         release_tx.send(()).unwrap();
         worker.join().unwrap();
-        assert!(absent, "registered child must be reaped before stalled opener returns");
+        assert!(
+            absent,
+            "registered child must be reaped before stalled opener returns"
+        );
         assert!(rejects_new, "closed registry must reject spawning");
     }
 
@@ -1189,13 +1539,29 @@ mod dispatch_tests {
             release_rx.recv().unwrap();
             let claimed = vold::supervision::ManagedAsr::claim_launch_authority(&authority);
             result_tx.send(claimed).unwrap();
-            if claimed { let mut child = std::process::Command::new("sleep").arg("10").spawn().unwrap(); child.kill().unwrap(); child.wait().unwrap(); }
+            if claimed {
+                let mut child = std::process::Command::new("sleep")
+                    .arg("10")
+                    .spawn()
+                    .unwrap();
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
             Ok(())
         });
         ready_rx.recv().unwrap();
-        assert_eq!(opening.shutdown(Instant::now() + Duration::from_millis(180)).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(
+            opening
+                .shutdown(Instant::now() + Duration::from_millis(180))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Interrupted
+        );
         release_tx.send(()).unwrap();
-        assert!(!result_rx.recv_timeout(Duration::from_secs(1)).unwrap(), "late spawn must be denied");
+        assert!(
+            !result_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "late spawn must be denied"
+        );
     }
 
     #[cfg(feature = "native-capture")]
@@ -1203,11 +1569,18 @@ mod dispatch_tests {
     fn shutdown_wait_for_stalled_open_is_bounded_and_reaps_late_child() {
         let (ready, ready_rx) = std::sync::mpsc::channel();
         let rx = start_open(move |worker_cancel, authority| {
-            assert!(vold::supervision::ManagedAsr::claim_launch_authority(&authority));
-            let mut child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+            assert!(vold::supervision::ManagedAsr::claim_launch_authority(
+                &authority
+            ));
+            let mut child = std::process::Command::new("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap();
             ready.send(child.id() as libc::pid_t).unwrap();
             let fallback = Instant::now() + Duration::from_millis(350);
-            while !worker_cancel.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < fallback {
+            while !worker_cancel.load(std::sync::atomic::Ordering::Acquire)
+                && Instant::now() < fallback
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             child.kill().unwrap();
@@ -1216,9 +1589,17 @@ mod dispatch_tests {
         });
         let pid = ready_rx.recv().unwrap();
         let started = Instant::now();
-        rx.shutdown(Instant::now() + Duration::from_millis(180)).unwrap();
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child must be reaped before acknowledgement");
-        assert!(started.elapsed() < Duration::from_millis(180), "shutdown did not signal cancellation");
+        rx.shutdown(Instant::now() + Duration::from_millis(180))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "child must be reaped before acknowledgement"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(180),
+            "shutdown did not signal cancellation"
+        );
     }
 
     #[cfg(feature = "native-capture")]
@@ -1235,7 +1616,10 @@ mod dispatch_tests {
             Err(recovery) => recovery.into_parts().0,
         };
         pipeline.record_exit(start + Duration::from_secs(15));
-        assert!(pipeline.is_open(), "four startup crashes and one inference crash must open one breaker");
+        assert!(
+            pipeline.is_open(),
+            "four startup crashes and one inference crash must open one breaker"
+        );
         assert!(opening.may_start(start + Duration::from_secs(31)));
     }
 
@@ -1245,19 +1629,44 @@ mod dispatch_tests {
         struct Completions(std::rc::Rc<std::cell::RefCell<Vec<u64>>>);
         impl EventSink for Completions {
             fn publish(&mut self, event: &Event) -> Result<(), IpcError> {
-                if let vold_contract::EventWire::UtteranceCompleted { utterance_id: Some(id), .. } = event.as_wire() {
+                if let vold_contract::EventWire::UtteranceCompleted {
+                    utterance_id: Some(id),
+                    ..
+                } = event.as_wire()
+                {
                     self.0.borrow_mut().push(*id);
                 }
                 Ok(())
             }
         }
-        let config = vold::config::VoldConfig::from_toml_str(include_str!("../../../../config/reference.toml")).unwrap();
+        let config = vold::config::VoldConfig::from_toml_str(include_str!(
+            "../../../../config/reference.toml"
+        ))
+        .unwrap();
         let session = vold::session::SessionCache::from_snapshot(vold::session::SessionSnapshot {
-            focused_window: Some(vold::session::WindowInfo { id: 1, app_id: Some("test.app".into()), title: None, output: Some("test".into()), pid: None, is_xwayland: false }),
-            focused_output: "test".into(), mapped_layers: Vec::new(), focused_layer: None, popup_focus_identifiable: false,
+            focused_window: Some(vold::session::WindowInfo {
+                id: 1,
+                app_id: Some("test.app".into()),
+                title: None,
+                output: Some("test".into()),
+                pid: None,
+                is_xwayland: false,
+            }),
+            focused_output: "test".into(),
+            mapped_layers: Vec::new(),
+            focused_layer: None,
+            popup_focus_identifiable: false,
         });
         let completions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mut daemon = vold::daemon::DesktopDaemon::new(config, session, MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), Typer, Completions(completions.clone()), vold::store::SqliteStore::open_in_memory().unwrap()).unwrap();
+        let mut daemon = vold::daemon::DesktopDaemon::new(
+            config,
+            session,
+            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            Typer,
+            Completions(completions.clone()),
+            vold::store::SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
         daemon.trigger_ptt_press();
         let old = daemon.policy.active_utterance_id().unwrap();
         daemon.trigger_ptt_release();
@@ -1268,28 +1677,47 @@ mod dispatch_tests {
         daemon.trigger_ptt_release();
         settle_lost_worker(&mut daemon, Some(old));
         assert_eq!(daemon.state(), vold_contract::State::Idle);
-        assert_eq!(completions.borrow().iter().filter(|id| **id == next).count(), 1);
+        assert_eq!(
+            completions
+                .borrow()
+                .iter()
+                .filter(|id| **id == next)
+                .count(),
+            1
+        );
     }
 
     #[cfg(feature = "native-capture")]
     #[test]
     fn tick_failure_propagates_for_pipeline_retirement() {
         let mut owner = ();
-        let result = pipeline_checks(&mut owner, |_| Ok(()), |_| Err(std::io::Error::other("tick failed")));
+        let result = pipeline_checks(
+            &mut owner,
+            |_| Ok(()),
+            |_| Err(std::io::Error::other("tick failed")),
+        );
         assert!(result.is_err());
     }
 
     #[cfg(feature = "native-capture")]
     #[test]
     fn missing_helper_open_retries_off_loop_after_backoff() {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
         let available = Arc::new(AtomicBool::new(false));
         let probe = available.clone();
         let first = start_open(move |_, _| -> std::io::Result<()> {
-            if !probe.load(Ordering::Acquire) { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "helper")); }
+            if !probe.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "helper"));
+            }
             Ok(())
         });
-        assert_eq!(first.recv().unwrap().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            first.recv().unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
         let now = std::time::Instant::now();
         let mut recovery = vold::supervision::WorkerRecovery::default();
         recovery.defer(now);
@@ -1297,8 +1725,15 @@ mod dispatch_tests {
         available.store(true, Ordering::Release);
         assert!(recovery.may_start(now + std::time::Duration::from_secs(1)));
         let (release, gate) = std::sync::mpsc::channel();
-        let retry = start_open(move |_, _| -> std::io::Result<()> { gate.recv().unwrap(); assert!(available.load(Ordering::Acquire)); Ok(()) });
-        assert!(matches!(retry.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let retry = start_open(move |_, _| -> std::io::Result<()> {
+            gate.recv().unwrap();
+            assert!(available.load(Ordering::Acquire));
+            Ok(())
+        });
+        assert!(matches!(
+            retry.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         release.send(()).unwrap();
         assert!(retry.recv().unwrap().is_ok());
     }
@@ -1322,7 +1757,8 @@ mod dispatch_tests {
     #[test]
     fn successful_retirement_after_failure_allows_replacement() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        tx.send(Err(std::io::Error::other("temporary retirement failure"))).unwrap();
+        tx.send(Err(std::io::Error::other("temporary retirement failure")))
+            .unwrap();
         let mut retiring = Some(rx);
         let mut failed = false;
         poll_retirement(&mut retiring, &mut failed);
@@ -1340,7 +1776,11 @@ mod dispatch_tests {
     fn failed_or_disconnected_retirement_blocks_replacement() {
         for disconnected in [false, true] {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            if disconnected { drop(tx); } else { tx.send(Err(std::io::Error::other("failure"))).unwrap(); }
+            if disconnected {
+                drop(tx);
+            } else {
+                tx.send(Err(std::io::Error::other("failure"))).unwrap();
+            }
             let mut retiring = Some(rx);
             let mut failed = false;
             poll_retirement(&mut retiring, &mut failed);
@@ -1352,113 +1792,150 @@ mod dispatch_tests {
     #[test]
     fn queued_attachment_changes_are_applied_before_the_next_dispatch() {
         for size in [4095, 4096, 4097, 65536] {
-        for is_toggle in [true, false] {
-        let dir = std::env::temp_dir().join(format!("vold-binary-dispatch-{}-{size}-{is_toggle}", std::process::id()));
-        let path = dir.join("ctl.sock");
-        let server = vold::ipc::ControlServer::bind(&path).unwrap();
-        let config = vold::config::VoldConfig::from_toml_str(include_str!(
-            "../../../../config/reference.toml"
-        ))
-        .unwrap();
-        let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mut daemon = vold::daemon::DesktopDaemon::new(
-            config,
-            vold::session::SessionCache::new(false),
-            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
-            Typer,
-            Events(outputs.clone()),
-            vold::store::SqliteStore::open_in_memory().unwrap(),
-        )
-        .unwrap();
-        let attach = |name: &str| ControlRequestWire::AttachSession {
-            wayland_display: name.into(),
-            niri_socket: String::new(),
-            display: None,
-        };
-        let mut applied = Vec::new();
-        {
-            let second = if is_toggle { ControlRequestWire::Toggle {} } else { attach("second") };
-            let connect = || {
-                let path = path.clone();
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                std::thread::spawn(move || { let _ = tx.send(UnixStream::connect(path)); });
-                rx.recv_timeout(std::time::Duration::from_secs(1)).expect("connect timed out").unwrap()
-            };
-            let mut first_client = connect();
-            let mut second_client = connect();
-            first_client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
-            second_client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
-            for (index, (client, wire)) in [
-                (&mut first_client, attach("first")),
-                (&mut second_client, second),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let req = ControlRequest::try_from(wire).unwrap();
-                let mut data = serde_json::to_vec(&req).unwrap();
-                if index == 0 {
-                    data.resize(size - 1, b' ');
-                }
-                data.push(b'\n');
-                client.set_nonblocking(true).unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                let mut remaining = data.as_slice();
-                while !remaining.is_empty() {
-                    assert!(std::time::Instant::now() < deadline, "write timed out");
-                    match client.write(remaining) {
-                        Ok(0) => panic!("socket closed during write"),
-                        Ok(n) => remaining = &remaining[n..],
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => std::thread::yield_now(),
-                        Err(e) => panic!("write failed: {e}"),
+            for is_toggle in [true, false] {
+                let dir = std::env::temp_dir().join(format!(
+                    "vold-binary-dispatch-{}-{size}-{is_toggle}",
+                    std::process::id()
+                ));
+                let path = dir.join("ctl.sock");
+                let server = vold::ipc::ControlServer::bind(&path).unwrap();
+                let config = vold::config::VoldConfig::from_toml_str(include_str!(
+                    "../../../../config/reference.toml"
+                ))
+                .unwrap();
+                let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let mut daemon = vold::daemon::DesktopDaemon::new(
+                    config,
+                    vold::session::SessionCache::new(false),
+                    MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+                    Typer,
+                    Events(outputs.clone()),
+                    vold::store::SqliteStore::open_in_memory().unwrap(),
+                )
+                .unwrap();
+                let attach = |name: &str| ControlRequestWire::AttachSession {
+                    wayland_display: name.into(),
+                    niri_socket: String::new(),
+                    display: None,
+                };
+                let mut applied = Vec::new();
+                {
+                    let second = if is_toggle {
+                        ControlRequestWire::Toggle {}
+                    } else {
+                        attach("second")
+                    };
+                    let connect = || {
+                        let path = path.clone();
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(UnixStream::connect(path));
+                        });
+                        rx.recv_timeout(std::time::Duration::from_secs(1))
+                            .expect("connect timed out")
+                            .unwrap()
+                    };
+                    let mut first_client = connect();
+                    let mut second_client = connect();
+                    first_client
+                        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                        .unwrap();
+                    second_client
+                        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                        .unwrap();
+                    for (index, (client, wire)) in [
+                        (&mut first_client, attach("first")),
+                        (&mut second_client, second),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let req = ControlRequest::try_from(wire).unwrap();
+                        let mut data = serde_json::to_vec(&req).unwrap();
+                        if index == 0 {
+                            data.resize(size - 1, b' ');
+                        }
+                        data.push(b'\n');
+                        client.set_nonblocking(true).unwrap();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(1);
+                        let mut remaining = data.as_slice();
+                        while !remaining.is_empty() {
+                            assert!(std::time::Instant::now() < deadline, "write timed out");
+                            match client.write(remaining) {
+                                Ok(0) => panic!("socket closed during write"),
+                                Ok(n) => remaining = &remaining[n..],
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                                {
+                                    std::thread::yield_now()
+                                }
+                                Err(e) => panic!("write failed: {e}"),
+                            }
+                        }
+                        client.set_nonblocking(false).unwrap();
                     }
+                    let mut apply =
+                        |daemon: &mut vold::daemon::DesktopDaemon<_, _, _>,
+                         _client: &mut Option<vold::session::NiriSessionClient>,
+                         change: (String, String, Option<String>)| {
+                            applied.push(change.0.clone());
+                            daemon.session = vold::session::SessionCache::from_snapshot(
+                                vold::session::SessionSnapshot {
+                                    focused_window: Some(vold::session::WindowInfo {
+                                        id: 1,
+                                        app_id: Some("test.app".into()),
+                                        title: None,
+                                        output: Some(change.0.clone()),
+                                        pid: None,
+                                        is_xwayland: false,
+                                    }),
+                                    focused_output: change.0,
+                                    mapped_layers: Vec::new(),
+                                    focused_layer: None,
+                                    popup_focus_identifiable: false,
+                                },
+                            );
+                        };
+                    dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
+                    assert_eq!(daemon.session.snapshot().focused_output, "first");
+                    let mut response = Vec::new();
+                    first_client.read_to_end(&mut response).unwrap();
+                    let parsed: vold_contract::ControlResponse =
+                        serde_json::from_slice(&response).unwrap();
+                    assert!(matches!(
+                        parsed.as_wire(),
+                        vold_contract::ControlResponseWire::Success { ok: true, .. }
+                    ));
+                    dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
+                    assert_eq!(
+                        daemon.session.snapshot().focused_output,
+                        if is_toggle { "first" } else { "second" }
+                    );
+                    response.clear();
+                    second_client.read_to_end(&mut response).unwrap();
+                    let parsed: vold_contract::ControlResponse =
+                        serde_json::from_slice(&response).unwrap();
+                    assert!(matches!(
+                        parsed.as_wire(),
+                        vold_contract::ControlResponseWire::Success { ok: true, .. }
+                    ));
                 }
-                client.set_nonblocking(false).unwrap();
+                assert_eq!(
+                    applied,
+                    if is_toggle {
+                        vec!["first"]
+                    } else {
+                        vec!["first", "second"]
+                    }
+                );
+                if is_toggle {
+                    assert_eq!(outputs.borrow().first().map(String::as_str), Some("first"));
+                }
+                drop(server);
+                std::fs::remove_dir_all(dir).unwrap();
             }
-            let mut apply = |daemon: &mut vold::daemon::DesktopDaemon<_, _, _>,
-                             _client: &mut Option<vold::session::NiriSessionClient>,
-                             change: (String, String, Option<String>)| {
-                applied.push(change.0.clone());
-                daemon.session =
-                    vold::session::SessionCache::from_snapshot(vold::session::SessionSnapshot {
-                        focused_window: Some(vold::session::WindowInfo {
-                            id: 1,
-                            app_id: Some("test.app".into()),
-                            title: None,
-                            output: Some(change.0.clone()),
-                            pid: None,
-                            is_xwayland: false,
-                        }),
-                        focused_output: change.0,
-                        mapped_layers: Vec::new(),
-                        focused_layer: None,
-                        popup_focus_identifiable: false,
-                    });
-            };
-            dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
-            assert_eq!(daemon.session.snapshot().focused_output, "first");
-            let mut response = Vec::new();
-            first_client.read_to_end(&mut response).unwrap();
-            let parsed: vold_contract::ControlResponse = serde_json::from_slice(&response).unwrap();
-            assert!(matches!(
-                parsed.as_wire(),
-                vold_contract::ControlResponseWire::Success { ok: true, .. }
-            ));
-            dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
-            assert_eq!(daemon.session.snapshot().focused_output, if is_toggle { "first" } else { "second" });
-            response.clear();
-            second_client.read_to_end(&mut response).unwrap();
-            let parsed: vold_contract::ControlResponse = serde_json::from_slice(&response).unwrap();
-            assert!(matches!(
-                parsed.as_wire(),
-                vold_contract::ControlResponseWire::Success { ok: true, .. }
-            ));
-        }
-        assert_eq!(applied, if is_toggle { vec!["first"] } else { vec!["first", "second"] });
-        if is_toggle { assert_eq!(outputs.borrow().first().map(String::as_str), Some("first")); }
-        drop(server);
-        std::fs::remove_dir_all(dir).unwrap();
-        }
         }
     }
 }

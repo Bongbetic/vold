@@ -153,7 +153,8 @@ mod tests {
     #[test]
     fn incomplete_large_frames_yield_to_healthy_client() {
         for count in [1, 3] {
-            let dir = std::env::temp_dir().join(format!("vold-incomplete-{}-{count}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join(format!("vold-incomplete-{}-{count}", std::process::id()));
             let path = dir.join("ctl.sock");
             let server = ControlServer::bind(&path).unwrap();
             let mut stalled = Vec::new();
@@ -163,7 +164,9 @@ mod tests {
                 stalled.push(client);
             }
             let mut healthy = UnixStream::connect(&path).unwrap();
-            healthy.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            healthy
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
             let request = ControlRequest::try_from(ControlRequestWire::Status {}).unwrap();
             let mut frame = serde_json::to_vec(&request).unwrap();
             frame.push(b'\n');
@@ -175,7 +178,12 @@ mod tests {
             assert_eq!(handler.0, 1);
             let mut response = Vec::new();
             healthy.read_to_end(&mut response).unwrap();
-            assert!(matches!(serde_json::from_slice::<ControlResponse>(&response).unwrap().as_wire(), ControlResponseWire::Success { .. }));
+            assert!(matches!(
+                serde_json::from_slice::<ControlResponse>(&response)
+                    .unwrap()
+                    .as_wire(),
+                ControlResponseWire::Success { .. }
+            ));
             drop(stalled);
             drop(server);
             std::fs::remove_dir_all(dir).unwrap();
@@ -249,7 +257,9 @@ mod tests {
         let mut server = ControlServer::bind(&path).unwrap();
         server.max_peers = 4;
         server.accepts_per_turn = 2;
-        let clients: Vec<_> = (0..3).map(|_| UnixStream::connect(&path).unwrap()).collect();
+        let clients: Vec<_> = (0..3)
+            .map(|_| UnixStream::connect(&path).unwrap())
+            .collect();
         let mut handler = CountingHandler(0);
         server.poll_once(&mut handler).unwrap();
         assert_eq!(server.peers.borrow().len(), 2);

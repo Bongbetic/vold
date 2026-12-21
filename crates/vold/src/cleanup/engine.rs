@@ -780,7 +780,12 @@ impl CleanupPipeline {
         } else {
             self.profile
         };
-        let command_entries: Vec<_> = self.entries.iter().filter(|entry| !entry.is_learned()).cloned().collect();
+        let command_entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_learned())
+            .cloned()
+            .collect();
         let prepared = match PreparedText::with_context(
             instruction,
             effective_profile,

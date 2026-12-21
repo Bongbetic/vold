@@ -117,7 +117,10 @@ fn parse_interactivity(raw: Option<&str>) -> LayerInteractivity {
 }
 
 fn learning_layer_interactivity_known(layer: &NiriLayer) -> bool {
-    matches!(layer.keyboard_interactivity.as_deref(), Some("None" | "Exclusive" | "OnDemand"))
+    matches!(
+        layer.keyboard_interactivity.as_deref(),
+        Some("None" | "Exclusive" | "OnDemand")
+    )
 }
 
 fn to_layer_surface(layer: NiriLayer) -> LayerSurfaceInfo {
@@ -325,19 +328,39 @@ impl NiriSessionClient {
         {
             return false;
         }
-        let Some(value) = self.learning_query(events.get_ref(), "FocusedWindow", deadline) else { return false; };
-        let Ok(window) = serde_json::from_value::<NiriWindow>(value) else { return false; };
-        if window.is_focused != Some(true) || to_window_info(window, &self.cache.workspace_outputs) != *expected { return false; }
-        let Some(value) = self.learning_query(events.get_ref(), "Layers", deadline) else { return false; };
-        let Ok(layers) = serde_json::from_value::<Vec<NiriLayer>>(value) else { return false; };
-        if layers.iter().any(|layer| !learning_layer_interactivity_known(layer)) {
+        let Some(value) = self.learning_query(events.get_ref(), "FocusedWindow", deadline) else {
+            return false;
+        };
+        let Ok(window) = serde_json::from_value::<NiriWindow>(value) else {
+            return false;
+        };
+        if window.is_focused != Some(true)
+            || to_window_info(window, &self.cache.workspace_outputs) != *expected
+        {
+            return false;
+        }
+        let Some(value) = self.learning_query(events.get_ref(), "Layers", deadline) else {
+            return false;
+        };
+        let Ok(layers) = serde_json::from_value::<Vec<NiriLayer>>(value) else {
+            return false;
+        };
+        if layers
+            .iter()
+            .any(|layer| !learning_layer_interactivity_known(layer))
+        {
             return false;
         }
         let layers: Vec<_> = layers.into_iter().map(to_layer_surface).collect();
         layers == snapshot.mapped_layers && quiet(events.get_ref()) && Instant::now() < deadline
     }
 
-    fn learning_query(&self, events: &UnixStream, request: &str, deadline: Instant) -> Option<Value> {
+    fn learning_query(
+        &self,
+        events: &UnixStream,
+        request: &str,
+        deadline: Instant,
+    ) -> Option<Value> {
         let Some(mut query) = connect_until(&self.config.socket_path, deadline) else {
             return None;
         };
@@ -377,10 +400,11 @@ impl NiriSessionClient {
                 break;
             }
         }
-        if Instant::now() >= deadline || !quiet(events) { return None; }
+        if Instant::now() >= deadline || !quiet(events) {
+            return None;
+        }
         let line = std::str::from_utf8(&bytes).ok()?;
         parse_ok_field(line, request).ok()
-
     }
 
     pub fn ipc_query_count(&self) -> u64 {
@@ -616,9 +640,12 @@ impl NiriSessionClient {
         }
         if let Some(wins_ev) = obj.get("WindowsChanged") {
             {
-                let arr = wins_ev.get("windows").ok_or_else(|| SessionError::Protocol("missing WindowsChanged windows".into()))?;
+                let arr = wins_ev.get("windows").ok_or_else(|| {
+                    SessionError::Protocol("missing WindowsChanged windows".into())
+                })?;
                 {
-                    let raw_wins = serde_json::from_value::<Vec<NiriWindow>>(arr.clone()).map_err(|_| SessionError::Protocol("invalid WindowsChanged".into()))?;
+                    let raw_wins = serde_json::from_value::<Vec<NiriWindow>>(arr.clone())
+                        .map_err(|_| SessionError::Protocol("invalid WindowsChanged".into()))?;
                     let ws_map = self.cache.workspace_outputs.clone();
                     let mut focused_id = None;
                     let windows: Vec<WindowInfo> = raw_wins
@@ -678,7 +705,9 @@ impl NiriSessionClient {
         }
         if let Some(layers_ev) = obj.get("LayersChanged") {
             {
-                let arr = layers_ev.get("layers").ok_or_else(|| SessionError::Protocol("missing LayersChanged layers".into()))?;
+                let arr = layers_ev
+                    .get("layers")
+                    .ok_or_else(|| SessionError::Protocol("missing LayersChanged layers".into()))?;
                 let raw_layers: Vec<NiriLayer> = serde_json::from_value(arr.clone())
                     .map_err(|_| SessionError::Protocol("invalid LayersChanged".into()))?;
                 self.layer_events_seen = true;
@@ -689,15 +718,16 @@ impl NiriSessionClient {
         }
         if let Some(fl_ev) = obj.get("FocusedLayerChanged") {
             self.layer_events_seen = true;
-            let layer = Some(fl_ev
-                .get("layer").ok_or_else(|| SessionError::Protocol("missing FocusedLayerChanged layer".into()))?)
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    serde_json::from_value::<NiriLayer>(v.clone())
-                        .map(to_layer_surface)
-                        .map_err(|_| SessionError::Protocol("invalid FocusedLayerChanged".into()))
-                })
-                .transpose()?;
+            let layer = Some(fl_ev.get("layer").ok_or_else(|| {
+                SessionError::Protocol("missing FocusedLayerChanged layer".into())
+            })?)
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                serde_json::from_value::<NiriLayer>(v.clone())
+                    .map(to_layer_surface)
+                    .map_err(|_| SessionError::Protocol("invalid FocusedLayerChanged".into()))
+            })
+            .transpose()?;
             updates.push(SessionUpdate::FocusedLayerChanged(layer));
         }
         Ok(updates)
@@ -768,8 +798,19 @@ mod learning_focus_tests {
 
     #[test]
     fn learning_requires_known_layer_interactivity() {
-        for (raw, expected) in [(None, false), (Some("None"), true), (Some("Exclusive"), true), (Some("OnDemand"), true), (Some("unknown"), false), (Some("none"), false)] {
-            let layer = NiriLayer { namespace: "test".into(), output: "test".into(), keyboard_interactivity: raw.map(str::to_string) };
+        for (raw, expected) in [
+            (None, false),
+            (Some("None"), true),
+            (Some("Exclusive"), true),
+            (Some("OnDemand"), true),
+            (Some("unknown"), false),
+            (Some("none"), false),
+        ] {
+            let layer = NiriLayer {
+                namespace: "test".into(),
+                output: "test".into(),
+                keyboard_interactivity: raw.map(str::to_string),
+            };
             assert_eq!(learning_layer_interactivity_known(&layer), expected);
         }
     }
@@ -805,7 +846,16 @@ mod learning_focus_tests {
             last_layer_poll: None,
             pending_updates: vec![],
         };
-        for malformed in [r#"{"WindowsChanged":{}}"#, r#"{"WindowsChanged":{"windows":"bad"}}"#, r#"{"WindowFocusChanged":{}}"#, r#"{"WindowFocusChanged":{"id":"bad"}}"#, r#"{"LayersChanged":{}}"#, r#"{"LayersChanged":{"layers":[{}]}}"#, r#"{"FocusedLayerChanged":{}}"#, r#"{"FocusedLayerChanged":{"layer":{}}}"#] {
+        for malformed in [
+            r#"{"WindowsChanged":{}}"#,
+            r#"{"WindowsChanged":{"windows":"bad"}}"#,
+            r#"{"WindowFocusChanged":{}}"#,
+            r#"{"WindowFocusChanged":{"id":"bad"}}"#,
+            r#"{"LayersChanged":{}}"#,
+            r#"{"LayersChanged":{"layers":[{}]}}"#,
+            r#"{"FocusedLayerChanged":{}}"#,
+            r#"{"FocusedLayerChanged":{"layer":{}}}"#,
+        ] {
             assert!(client.parse_event_line(malformed).is_err(), "{malformed}");
         }
         for focused in [r#", "is_focused":false"#, ""] {
@@ -813,7 +863,9 @@ mod learning_focus_tests {
             let worker = std::thread::spawn(move || {
                 let (mut stream, _) = server.accept().unwrap();
                 let mut request = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
                 writeln!(stream, r#"{{"Ok":{{"FocusedWindow":{{"id":7,"app_id":"editor","title":"document"{focused}}}}}}}"#).unwrap();
                 let mut byte = [0; 1];
                 let _ = stream.read(&mut byte);
@@ -822,7 +874,9 @@ mod learning_focus_tests {
                 while Instant::now() < deadline {
                     if let Ok((mut stream, _)) = server.accept() {
                         let mut request = String::new();
-                        BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+                        BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut request)
+                            .unwrap();
                         writeln!(stream, r#"{{"Ok":{{"Layers":[]}}}}"#).unwrap();
                         let mut byte = [0; 1];
                         let _ = stream.read(&mut byte);
@@ -831,16 +885,22 @@ mod learning_focus_tests {
                     std::thread::yield_now();
                 }
             });
-            assert!(!client.learning_focus_current(&expected, Instant::now() + Duration::from_millis(100)));
+            assert!(!client
+                .learning_focus_current(&expected, Instant::now() + Duration::from_millis(100)));
             worker.join().unwrap();
             listener.set_nonblocking(false).unwrap();
         }
         let success_listener = listener.try_clone().unwrap();
         let success = std::thread::spawn(move || {
-            for reply in [r#"{"Ok":{"FocusedWindow":{"id":7,"app_id":"editor","title":"document","is_focused":true}}}"#, r#"{"Ok":{"Layers":[]}}"#] {
+            for reply in [
+                r#"{"Ok":{"FocusedWindow":{"id":7,"app_id":"editor","title":"document","is_focused":true}}}"#,
+                r#"{"Ok":{"Layers":[]}}"#,
+            ] {
                 let (mut stream, _) = success_listener.accept().unwrap();
                 let mut request = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
                 writeln!(stream, "{reply}").unwrap();
                 let mut byte = [0; 1];
                 let _ = stream.read(&mut byte);
@@ -853,14 +913,20 @@ mod learning_focus_tests {
             let worker = std::thread::spawn(move || {
                 let (mut stream, _) = server.accept().unwrap();
                 let mut request = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
                 let base = r#"{"Ok":{"Layers":[]}}"#;
                 let reply = format!("{}{}\n", base, " ".repeat(size - base.len() - 1));
                 let _ = stream.write_all(reply.as_bytes());
                 let mut byte = [0; 1];
                 let _ = stream.read(&mut byte);
             });
-            let result = client.learning_query(client.event_reader.as_ref().unwrap().get_ref(), "Layers", Instant::now() + Duration::from_secs(2));
+            let result = client.learning_query(
+                client.event_reader.as_ref().unwrap().get_ref(),
+                "Layers",
+                Instant::now() + Duration::from_secs(2),
+            );
             worker.join().unwrap();
             assert_eq!(result.is_some(), size == 65536, "reply size {size}");
         }
@@ -870,7 +936,9 @@ mod learning_focus_tests {
         // https://github.com/YaLTeR/niri/blob/v26.04/src/niri.rs
         // https://github.com/YaLTeR/niri/blob/v26.04/src/ipc/server.rs
         sender
-            .write_all(b"{\"WindowFocusChanged\":{\"id\":null}}\n{\"WindowFocusChanged\":{\"id\":7}}\n")
+            .write_all(
+                b"{\"WindowFocusChanged\":{\"id\":null}}\n{\"WindowFocusChanged\":{\"id\":7}}\n",
+            )
             .unwrap();
         assert!(
             !client.learning_focus_current(&expected, Instant::now() + Duration::from_millis(50))

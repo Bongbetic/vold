@@ -11,7 +11,10 @@ use crate::{
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -31,7 +34,13 @@ pub enum StartOutcome {
     AsrFailed,
 }
 
-type ChildRegistry = std::sync::Arc<std::sync::Mutex<(bool, Vec<std::sync::Arc<std::sync::Mutex<std::process::Child>>>, Vec<(u64, std::fs::File, Option<std::fs::File>)>)>>;
+type ChildRegistry = std::sync::Arc<
+    std::sync::Mutex<(
+        bool,
+        Vec<std::sync::Arc<std::sync::Mutex<std::process::Child>>>,
+        Vec<(u64, std::fs::File, Option<std::fs::File>)>,
+    )>,
+>;
 
 type AsrWarmupResult = (
     StagePipeline<MemoryDestination, ManagedAsr>,
@@ -40,10 +49,17 @@ type AsrWarmupResult = (
 );
 
 fn wait_for_retry(at: Instant, deadline: Instant, cancel: &AtomicBool) -> bool {
-    if at >= deadline { return false; }
+    if at >= deadline {
+        return false;
+    }
     while Instant::now() < at {
-        if cancel.load(Ordering::Acquire) { return false; }
-        std::thread::sleep(at.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        std::thread::sleep(
+            at.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
     }
     !cancel.load(Ordering::Acquire)
 }
@@ -58,7 +74,9 @@ pub struct PipelineRecovery {
 }
 
 impl PipelineRecovery {
-    pub fn may_reconstruct(&self, now: Instant) -> bool { !self.asr_breaker.is_open() && self.asr_retry.is_none_or(|at| now >= at) }
+    pub fn may_reconstruct(&self, now: Instant) -> bool {
+        !self.asr_breaker.is_open() && self.asr_retry.is_none_or(|at| now >= at)
+    }
     pub fn reset(&mut self) {
         self.asr_breaker.reset();
         self.asr_failures = 0;
@@ -156,8 +174,20 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         registry: Option<&ChildRegistry>,
     ) -> io::Result<Self> {
         let asr = match (cancel, authority, registry) {
-            (Some(cancel), Some(authority), Some(registry)) => ManagedAsr::spawn_cancellable_guarded(home, runtime, asr_executable, deadline, cancel, authority, registry)?,
-            (Some(cancel), _, _) => ManagedAsr::spawn_cancellable(home, runtime, asr_executable, deadline, cancel)?,
+            (Some(cancel), Some(authority), Some(registry)) => {
+                ManagedAsr::spawn_cancellable_guarded(
+                    home,
+                    runtime,
+                    asr_executable,
+                    deadline,
+                    cancel,
+                    authority,
+                    registry,
+                )?
+            }
+            (Some(cancel), _, _) => {
+                ManagedAsr::spawn_cancellable(home, runtime, asr_executable, deadline, cancel)?
+            }
             (None, _, _) => ManagedAsr::spawn(home, runtime, asr_executable, deadline)?,
         };
         let capture = CaptureController::new(source, vad, store);
@@ -293,7 +323,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                         } else {
                             self.asr_fault = None;
                         }
-                        if attempted && matches!(status, AsrControl::Timeout | AsrControl::Crashed) {
+                        if attempted && matches!(status, AsrControl::Timeout | AsrControl::Crashed)
+                        {
                             self.crash();
                         }
                     }
@@ -370,7 +401,11 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         if let Some(count) = self.llama_test_launches.as_mut() {
             *count += 1;
             let (tx, rx) = mpsc::sync_channel(1);
-            tx.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "test worker exit"))).unwrap();
+            tx.send(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "test worker exit",
+            )))
+            .unwrap();
             self.llama_task = Some(rx);
             return;
         }
@@ -383,7 +418,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         let registry = self.child_registry.clone();
         std::thread::spawn(move || {
             let result = match registry.as_ref() {
-                Some(registry) => ManagedLlama::spawn_cancellable_registered(&home, &runtime, deadline, &cancel, registry),
+                Some(registry) => ManagedLlama::spawn_cancellable_registered(
+                    &home, &runtime, deadline, &cancel, registry,
+                ),
                 None => ManagedLlama::spawn_cancellable(&home, &runtime, deadline, &cancel),
             };
             let _ = tx.send(result);
@@ -409,13 +446,26 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 let mut attempted = false;
                 let result = (|| -> io::Result<AsrControl> {
                     if let Some(at) = retry {
-                        if !wait_for_retry(at, deadline.0, &cancel) { return Ok(AsrControl::Timeout); }
+                        if !wait_for_retry(at, deadline.0, &cancel) {
+                            return Ok(AsrControl::Timeout);
+                        }
                         attempted = true;
-                        stage.restart_asr(|| {
-                            match registry.as_ref() {
-                                Some(registry) => ManagedAsr::spawn_cancellable_registered(&home, &runtime, &executable, deadline, &cancel, registry),
-                                None => ManagedAsr::spawn_cancellable(&home, &runtime, &executable, deadline, &cancel),
-                            }
+                        stage.restart_asr(|| match registry.as_ref() {
+                            Some(registry) => ManagedAsr::spawn_cancellable_registered(
+                                &home,
+                                &runtime,
+                                &executable,
+                                deadline,
+                                &cancel,
+                                registry,
+                            ),
+                            None => ManagedAsr::spawn_cancellable(
+                                &home,
+                                &runtime,
+                                &executable,
+                                deadline,
+                                &cancel,
+                            ),
                         })?;
                     }
                     attempted = true;
@@ -769,9 +819,31 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
         entries: Vec<Entry>,
         deadline: Deadline,
     ) -> io::Result<Self> {
-        Self::open_reference_inner(home, runtime, asr_executable, source, profile, entries, deadline, None, None, None)
+        Self::open_reference_inner(
+            home,
+            runtime,
+            asr_executable,
+            source,
+            profile,
+            entries,
+            deadline,
+            None,
+            None,
+            None,
+        )
     }
-    fn open_reference_inner(home: &Path, runtime: &Path, asr_executable: &Path, source: S, profile: Profile, entries: Vec<Entry>, deadline: Deadline, cancel: Option<&AtomicBool>, authority: Option<&AtomicBool>, registry: Option<&ChildRegistry>) -> io::Result<Self> {
+    fn open_reference_inner(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        source: S,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+        cancel: Option<&AtomicBool>,
+        authority: Option<&AtomicBool>,
+        registry: Option<&ChildRegistry>,
+    ) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         if !home.is_absolute() || !runtime.is_absolute() || !asr_executable.is_absolute() {
             return Err(io::Error::new(
@@ -830,15 +902,79 @@ impl
         entries: Vec<Entry>,
         deadline: Deadline,
     ) -> io::Result<Self> {
-        Self::open_native_inner(home, runtime, asr_executable, capture_helper, profile, entries, deadline, None, None, None)
+        Self::open_native_inner(
+            home,
+            runtime,
+            asr_executable,
+            capture_helper,
+            profile,
+            entries,
+            deadline,
+            None,
+            None,
+            None,
+        )
     }
-    pub fn open_native_cancellable(home: &Path, runtime: &Path, asr_executable: &Path, capture_helper: &Path, profile: Profile, entries: Vec<Entry>, deadline: Deadline, cancel: &AtomicBool) -> io::Result<Self> {
-        Self::open_native_inner(home, runtime, asr_executable, capture_helper, profile, entries, deadline, Some(cancel), None, None)
+    pub fn open_native_cancellable(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        capture_helper: &Path,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::open_native_inner(
+            home,
+            runtime,
+            asr_executable,
+            capture_helper,
+            profile,
+            entries,
+            deadline,
+            Some(cancel),
+            None,
+            None,
+        )
     }
-    pub fn open_native_guarded(home: &Path, runtime: &Path, asr_executable: &Path, capture_helper: &Path, profile: Profile, entries: Vec<Entry>, deadline: Deadline, cancel: &AtomicBool, authority: &AtomicBool, registry: &ChildRegistry) -> io::Result<Self> {
-        Self::open_native_inner(home, runtime, asr_executable, capture_helper, profile, entries, deadline, Some(cancel), Some(authority), Some(registry))
+    pub fn open_native_guarded(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        capture_helper: &Path,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+        authority: &AtomicBool,
+        registry: &ChildRegistry,
+    ) -> io::Result<Self> {
+        Self::open_native_inner(
+            home,
+            runtime,
+            asr_executable,
+            capture_helper,
+            profile,
+            entries,
+            deadline,
+            Some(cancel),
+            Some(authority),
+            Some(registry),
+        )
     }
-    fn open_native_inner(home: &Path, runtime: &Path, asr_executable: &Path, capture_helper: &Path, profile: Profile, entries: Vec<Entry>, deadline: Deadline, cancel: Option<&AtomicBool>, authority: Option<&AtomicBool>, registry: Option<&ChildRegistry>) -> io::Result<Self> {
+    fn open_native_inner(
+        home: &Path,
+        runtime: &Path,
+        asr_executable: &Path,
+        capture_helper: &Path,
+        profile: Profile,
+        entries: Vec<Entry>,
+        deadline: Deadline,
+        cancel: Option<&AtomicBool>,
+        authority: Option<&AtomicBool>,
+        registry: Option<&ChildRegistry>,
+    ) -> io::Result<Self> {
         if !capture_helper.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -875,7 +1011,11 @@ mod recovery_snapshot_tests {
             signal.store(true, Ordering::Release);
         });
         let now = Instant::now();
-        assert!(!wait_for_retry(now + Duration::from_millis(300), now + Duration::from_secs(1), &cancel));
+        assert!(!wait_for_retry(
+            now + Duration::from_millis(300),
+            now + Duration::from_secs(1),
+            &cancel
+        ));
         assert!(now.elapsed() < Duration::from_millis(200));
         thread.join().unwrap();
     }
@@ -904,15 +1044,24 @@ mod recovery_snapshot_tests {
         use std::os::unix::fs::PermissionsExt;
         struct Source;
         impl CaptureSource for Source {
-            fn start(&mut self) -> Result<(), SourceError> { Ok(()) }
-            fn finish(&mut self) -> Result<Vec<i16>, SourceError> { Ok(vec![1; 2400]) }
-            fn cancel(&mut self) -> Result<(), SourceError> { Ok(()) }
+            fn start(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+                Ok(vec![1; 2400])
+            }
+            fn cancel(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
         }
         struct Vad;
         impl SpeechDetector for Vad {
-            fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> { Ok(samples.to_vec()) }
+            fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+                Ok(samples.to_vec())
+            }
         }
-        let root = std::env::temp_dir().join(format!("vold-cleanup-recovery-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("vold-cleanup-recovery-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let runtime = root.join("runtime");
@@ -934,7 +1083,17 @@ while True:
 "##).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let deadline = || Deadline(Instant::now() + Duration::from_secs(3));
-        let mut daemon = DaemonPipeline::open(&root, &runtime, &script, Source, Vad, Profile::Default, vec![], deadline()).unwrap();
+        let mut daemon = DaemonPipeline::open(
+            &root,
+            &runtime,
+            &script,
+            Source,
+            Vad,
+            Profile::Default,
+            vec![],
+            deadline(),
+        )
+        .unwrap();
         daemon.llama_test_launches = Some(0);
         daemon.llama_desired = true;
         for attempt in 1..=5 {
@@ -946,14 +1105,33 @@ while True:
             }
             daemon.poll_workers();
             let id = attempt as u64;
-            assert_eq!(daemon.start(id, deadline()).unwrap(), StartOutcome::Recording);
-            let result = daemon.finish_dictation(id, &StageCancellation::default()).unwrap();
-            assert!(matches!(result, StageOutcome::Delivered { fallback_reason: Some(_), .. }));
+            assert_eq!(
+                daemon.start(id, deadline()).unwrap(),
+                StartOutcome::Recording
+            );
+            let result = daemon
+                .finish_dictation(id, &StageCancellation::default())
+                .unwrap();
+            assert!(matches!(
+                result,
+                StageOutcome::Delivered {
+                    fallback_reason: Some(_),
+                    ..
+                }
+            ));
             assert_eq!(daemon.take_completion(), Some((id, "hello ".into())));
             assert_eq!(daemon.take_completion(), None);
             let command_id = id + 100;
-            assert_eq!(daemon.start(command_id, deadline()).unwrap(), StartOutcome::Recording);
-            assert!(matches!(daemon.finish_command(command_id, None, &StageCancellation::default()).unwrap(), StageOutcome::CommandFailed(crate::cleanup::CommandFailure::Unavailable)));
+            assert_eq!(
+                daemon.start(command_id, deadline()).unwrap(),
+                StartOutcome::Recording
+            );
+            assert!(matches!(
+                daemon
+                    .finish_command(command_id, None, &StageCancellation::default())
+                    .unwrap(),
+                StageOutcome::CommandFailed(crate::cleanup::CommandFailure::Unavailable)
+            ));
             assert_eq!(daemon.take_completion(), None);
             assert!(daemon.take_terminal().is_none());
         }
@@ -964,12 +1142,22 @@ while True:
         daemon.tick(Instant::now(), deadline()).unwrap();
         assert_eq!(daemon.llama_test_launches, Some(6));
         daemon.poll_workers();
-        assert_eq!(daemon.start(200, deadline()).unwrap(), StartOutcome::Recording);
-        assert!(matches!(daemon.finish_dictation(200, &StageCancellation::default()).unwrap(), StageOutcome::Delivered { fallback_reason: Some(_), .. }));
+        assert_eq!(
+            daemon.start(200, deadline()).unwrap(),
+            StartOutcome::Recording
+        );
+        assert!(matches!(
+            daemon
+                .finish_dictation(200, &StageCancellation::default())
+                .unwrap(),
+            StageOutcome::Delivered {
+                fallback_reason: Some(_),
+                ..
+            }
+        ));
         assert_eq!(daemon.take_completion(), Some((200, "hello ".into())));
         assert_eq!(daemon.take_completion(), None);
         daemon.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
-
 }
