@@ -170,6 +170,415 @@ console.log(JSON.stringify({ ok: true, outcomes: allOutcomes.length, transients:
     return json.loads(proc.stdout.strip())
 
 
+def _qml_block(source, start):
+    """Copy one brace-balanced QML block from the production source."""
+    opening = source.index('{', start)
+    depth = 0
+    for pos in range(opening, len(source)):
+        depth += (source[pos] == '{') - (source[pos] == '}')
+        if depth == 0:
+            return source[start:pos + 1]
+    raise ValueError('unbalanced QML block')
+
+
+def exercise_private_socket_eof():
+    """Exercise production socket handlers in isolated offscreen QML wrappers."""
+    import os
+    import shutil
+    import select
+    import socket
+    import tempfile
+    import threading
+    import time
+
+    names = ('VoldStatusBar', 'VoldBarWidget', 'VoldDashboardContent', 'tray-shell')
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        runtime = base / 'runtime'
+        (runtime / 'vold').mkdir(parents=True, mode=0o700)
+        runtime.chmod(0o700)
+        for name in ('StatusSpec.js', 'EventReducer.js'):
+            shutil.copyfile(UI_DIR / name, base / name)
+        fake = base / 'voldctl'
+        fake.write_text('''#!/usr/bin/python3
+import json
+print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_control': 'ready', 'data': {'entries': [{'name': 'ready'}], 'gpu': {'used_mib': 3072, 'total_mib': 4096}, 'config': {'ui': {}}}}))
+''')
+        fake.chmod(0o700)
+        errors = []
+        counts = []
+        invalid_times = []
+        socket_path = runtime / 'vold/events.sock'
+        ready = threading.Event()
+
+        def serve():
+            try:
+                for cycle in range(10):
+                    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    if socket_path.exists():
+                        socket_path.unlink()
+                    server.bind(str(socket_path))
+                    server.listen(8)
+                    server.settimeout(8)
+                    ready.set()
+                    peers = []
+                    try:
+                        if cycle == 0:
+                            # Malformed first frame and missing snapshot are independent.
+                            first = [server.accept()[0] for _ in names]
+                            invalid_times.append(time.time() * 1000)
+                            for peer in first:
+                                peer.sendall(b'{bad\n')
+                            waiting = [server.accept()[0] for _ in names]
+                            for peer in first:
+                                peer.close()
+                            for peer in waiting:
+                                peer.settimeout(7)
+                                if peer.recv(1) != b'':
+                                    raise ValueError('initial snapshot timeout did not close socket')
+                                peer.close()
+                        for _ in names:
+                            peer, _ = server.accept()
+                            peers.append(peer)
+                        snapshot = {'event': 'state_snapshot', 'state': 'LISTENING_TOGGLE',
+                                    'mode': 'toggle', 'utterance_id': cycle + 1,
+                                    'profile': 'default', 'app_id': 'code',
+                                    'sensitive': False, 'output': ''}
+                        for peer in peers:
+                            peer.sendall((json.dumps(snapshot) + '\n').encode())
+                        if cycle == 0:
+                            time.sleep(6)
+                            if select.select(peers, [], [], 0)[0]:
+                                raise ValueError('socket disconnected during valid idle silence')
+                        time.sleep(1.0)
+                        invalid = (b'{"event":"transient_notice","code":["COLD_WARMUP"],"utterance_id":1,"duration_ms":null,"output":""}\n', b'   \n', b'{"event":"unknown"}\n', b'{"event":"state_snapshot","state":"UNKNOWN"}\n', b'{"event":"audio_level","utterance_id":1,"rms":"oops"}\n')[cycle % 5]
+                        invalid_times.append(time.time() * 1000)
+                        for peer in peers:
+                            peer.sendall(invalid)
+                        # One snapshot per connection. Keep old server sockets open until
+                        # each client resubscribes; 4s includes 2.5s scheduling tolerance.
+                        invalid_at = time.monotonic()
+                        server.settimeout(4)
+                        replacements = [server.accept()[0] for _ in names]
+                        if time.monotonic() - invalid_at < 0.7:
+                            raise ValueError('reconnect loop too fast')
+                        if cycle == 0:
+                            # A second malformed first frame follows immediately on the
+                            # newly established connections, with the old peers still open.
+                            invalid_times.append(time.time() * 1000)
+                            for peer in replacements:
+                                peer.sendall(b'{bad\n')
+                            next_peers = [server.accept()[0] for _ in names]
+                            for peer in replacements:
+                                peer.close()
+                            replacements = next_peers
+                        snapshot['utterance_id'] = cycle + 101
+                        for peer in replacements:
+                            peer.sendall((json.dumps(snapshot) + '\n').encode())
+                        time.sleep(1.0)
+                        for peer in peers:
+                            peer.close()
+                        peers = replacements
+                        server.settimeout(0.4)
+                        try:
+                            extra, _ = server.accept()
+                            extra.close()
+                            raise ValueError('unexpected additional connection')
+                        except socket.timeout:
+                            pass
+                        counts.append(len(peers))
+                    finally:
+                        server.close()
+                        for peer in peers:
+                            peer.close()
+                    time.sleep(0.3)
+            except Exception as exc:
+                errors.append(str(exc))
+                ready.set()
+
+
+        for index, name in enumerate(names):
+            source = (UI_DIR / (name + '.qml')).read_text()
+            sock_start = source.index('    Socket {\n        id: eventsSocket')
+            socket_block = _qml_block(source, sock_start)
+            methods = _qml_block(source, source.index('    function clearActivity('))
+            methods += '\n' + _qml_block(source, source.index('    function validEvent('))
+            if name in ('VoldStatusBar', 'VoldBarWidget'):
+                methods += '\n' + _qml_block(source, source.index('    function handleLine('))
+            if name in ('VoldBarWidget', 'VoldDashboardContent'):
+                procs = ('telemetryProc',) if name == 'VoldBarWidget' else ('doctorProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
+                for func in ('startRead', 'cancelReads', 'refreshTelemetry' if name == 'VoldBarWidget' else 'refreshAll'):
+                    methods += '\n' + _qml_block(source, source.index('    function ' + func + '('))
+                for proc in procs:
+                    methods += '\n' + _qml_block(source, source.index('    Timer {\n        id: ' + proc + 'Deadline'))
+                    methods += '\n' + _qml_block(source, source.index('    Process {\n        id: ' + proc + '\n'))
+            if name == 'VoldStatusBar':
+                methods += '\n    function connectedOutputNames() { return []; }'
+            snapshot_block = _qml_block(source, source.index('    Timer {\n        id: snapshotTimer'))
+            reconnect_block = _qml_block(source, source.index('    Timer {\n        id: reconnectTimer'))
+            wrapper = """import QtQuick
+import Quickshell
+import Quickshell.Io
+import "StatusSpec.js" as Spec
+import "EventReducer.js" as Reducer
+Item {
+    id: root
+    property string socketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/vold/events.sock"
+    property var model: Reducer.createInitialState()
+    property var badge: Reducer.barBadge(model)
+    property string profileText: "default"
+    function refreshTelemetry() {}
+    function refreshAll() {}
+    function cancelReads() {}
+    Timer { id: outcomeTimer }
+    Connections { target: eventsSocket; function onConnectedChanged() {
+        console.log("CONNECTION INDEX " + eventsSocket.connected + " " + Date.now());
+    } }
+    Component.onCompleted: {
+        var n = {event: "transient_notice", code: "COLD_WARMUP", utterance_id: 1, duration_ms: null, output: ""};
+        var o = {event: "utterance_completed", utterance_id: 1, outcome: "PASTE_DISPATCHED", destination: "window_paste", fallback_used: false, fallback_reason: null, fallback_chunks: 0, total_chunks: 1, output: "", duration_ms: 1200};
+        var ok = root.validEvent(n) && root.validEvent(o);
+        for (var bad of [["COLD_WARMUP"], "toString", "constructor", " COLD_WARMUP "]) { n.code = bad; ok = ok && !root.validEvent(n); }
+        for (var badOutcome of [["PASTE_DISPATCHED"], "toString", "constructor", " PASTE_DISPATCHED "]) { o.outcome = badOutcome; ok = ok && !root.validEvent(o); }
+        n.code = "COLD_WARMUP"; n.duration_ms = 42; ok = ok && !root.validEvent(n);
+        o.outcome = "PASTE_DISPATCHED"; o.duration_ms = 42; ok = ok && !root.validEvent(o);
+        console.log("VALIDATION INDEX " + ok);
+    }
+    onModelChanged: console.log("SURFACE INDEX " + model.state + " notices=" + model.active_notices.length + " utterance=" + model.utterance_id)
+""".replace('INDEX', str(index)) + methods + '\n' + socket_block + '\n' + snapshot_block + '\n' + reconnect_block + '\n}\n'
+            if index in (1, 2):
+                wrapper = wrapper.replace('    function refreshTelemetry() {}\n', '' if index == 1 else '    function refreshTelemetry() {}\n').replace('    function refreshAll() {}\n', '' if index == 2 else '    function refreshAll() {}\n').replace('    function cancelReads() {}\n', '')
+                props = '''
+    property bool recoveryRefreshPending: false
+    property int refreshEpoch: 0
+    property bool dirty: false
+    property var cfg: null
+    property string cfgPath: ""
+    property bool reducedMotion: false
+    property int cfgVersion: 0
+    property var doctorChecks: []
+    property bool doctorOnline: false
+    property string dataControlName: "unknown"
+    property string vramText: "—"
+    property string gpuName: "NVIDIA CUDA"
+    property string modelProfileText: ""
+    property var outcomesList: []
+    property var dictEntries: []
+    property var snippetEntries: []
+    Timer { interval: 100; running: true; repeat: true; property string previous: ""; onTriggered: {
+       var current = root.model.state + " " + root.doctorOnline + " " + root.vramText + " " + root.dictEntries.length + " " + root.snippetEntries.length + " " + root.outcomesList.length;
+       if (current !== previous) { previous = current; console.log("READS INDEX " + current); }
+    } }
+'''.replace('INDEX', str(index))
+                wrapper = wrapper.replace('    id: root\n', '    id: root\n' + props, 1)
+            (base / ('Surface%d.qml' % index)).write_text(wrapper)
+        shell = """import QtQuick
+import Quickshell
+ShellRoot {
+    Surface0 { id: a }
+    Surface1 { id: b }
+    Surface2 { id: c }
+    Surface3 { id: d }
+    Timer { interval: 75000; running: true; onTriggered: Qt.quit() }
+}
+"""
+        (base / 'shell.qml').write_text(shell)
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        if not ready.wait(8):
+            raise ValueError("private socket server did not start")
+        env = {'PATH': tmp + ':/usr/bin:/bin', 'HOME': tmp, 'XDG_RUNTIME_DIR': str(runtime),
+               'XDG_CONFIG_HOME': tmp, 'XDG_CACHE_HOME': tmp, 'QT_QPA_PLATFORM': 'offscreen'}
+        try:
+            proc = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
+                                  env=env, capture_output=True, text=True, timeout=80)
+        finally:
+            worker.join(timeout=5)
+        output = proc.stdout + proc.stderr
+        if errors or proc.returncode or worker.is_alive() or counts != [4] * 10:
+            raise ValueError('private socket exercise failed: ' + str(errors) + output)
+        surface_summary = {}
+        for index in range(4):
+            if "VALIDATION %d true" % index not in output:
+                raise ValueError("invalid code validation on surface %d" % index)
+            if re.search(r'SURFACE ' + str(index) + r' \w+ notices=[1-9]', output):
+                raise ValueError('invalid notice appeared on surface %d' % index)
+            utterances = [int(value) for value in re.findall(
+                r'SURFACE ' + str(index) + r' LISTENING_TOGGLE notices=0 utterance=(\d+)', output)]
+            expected = [value for cycle in range(10) for value in (cycle + 1, cycle + 101)]
+            if utterances != expected:
+                raise ValueError('surface %d utterances: %s' % (index, utterances))
+            events = [(state == 'true', int(stamp)) for state, stamp in
+                      re.findall(r'CONNECTION ' + str(index) + r' (true|false) (\d+)', output)]
+            delays = []
+            # Retry timers are 1s for overlay and 1.5s for others. Allow 250ms
+            # early timer jitter and 2.5s late scheduling tolerance.
+            cadence = 1000 if index == 0 else 1500
+            for sent in invalid_times:
+                disconnects = [ts for state, ts in events if not state and sent - 50 <= ts <= sent + 2500]
+                if not disconnects:
+                    raise ValueError('surface %d did not disconnect after invalid frame' % index)
+                disconnected = disconnects[0]
+                connected = next((ts for state, ts in events if state and ts > disconnected), None)
+                if connected is None or not cadence - 250 <= connected - disconnected <= cadence + 2500:
+                    raise ValueError('surface %d retry outside bounds: %s' % (index, (disconnected, connected)))
+                delays.append(connected - disconnected)
+            surface_summary[names[index]] = {'invalid_retries_ms': delays, 'initial_ids': list(range(1, 11)), 'recovered_ids': list(range(101, 111))}
+            states = re.findall(r'SURFACE ' + str(index) + r' (\w+)', output)
+            states = [state for i, state in enumerate(states) if i == 0 or state != states[i - 1]]
+            while states and states[0] == 'IDLE':
+                states.pop(0)
+            if states != ['LISTENING_TOGGLE', 'IDLE', 'LISTENING_TOGGLE', 'IDLE'] * 10:
+                raise ValueError('surface %d transitions: %s' % (index, states))
+        dashboard_reads = re.findall(r'READS 2 (.+)', output)
+        bar_reads = re.findall(r'READS 1 (.+)', output)
+        if dashboard_reads.count('IDLE false — 0 0 0') < 10 or bar_reads.count('IDLE false CUDA RTX 0 0 0') < 10:
+            raise ValueError('readings were not cleared on invalid frames: ' + repr((dashboard_reads, bar_reads)))
+        if sum('LISTENING_TOGGLE true 3.0 / 4.0 GiB 1 1 1' in line for line in dashboard_reads) < 20:
+            raise ValueError('dashboard did not restore health, telemetry and lists on the same socket: ' + repr(dashboard_reads))
+        if sum('LISTENING_TOGGLE false 3.0 / 4.0 GiB' in line for line in bar_reads) < 20:
+            raise ValueError('bar did not restore telemetry on the same socket: ' + repr(bar_reads))
+        return {'restarts': len(counts), 'connections_per_restart': counts,
+                'transitions_per_surface': 40, 'surface_evidence': surface_summary, 'invalid_frames': len(invalid_times), 'snapshot_timeout': True, 'idle_silence': True}
+
+
+
+def exercise_private_refreshes():
+    """Run the real read-only refresh blocks with a temporary fake voldctl."""
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        fake = base / 'voldctl'
+        fake.write_text("#!/usr/bin/python3\nimport os,sys,time,json\nwith open(os.environ['FAKE_LOG'],'a') as f: f.write(' '.join(sys.argv[1:])+'\\n')\ntime.sleep(0.5 if os.environ.get('FAKE_FAST') else 7)\nif os.environ.get('FAKE_MALFORMED'): print('{bad'); sys.exit(0)\nprint(json.dumps({'data': {'config': {'ui': {}}, 'entries': [], 'gpu': {'used_mib': 1, 'total_mib': 2}}}))\n")
+        fake.chmod(0o700)
+        names = ('doctorProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
+        for kind, filename, procs in ((0, 'VoldDashboardContent.qml', names), (1, 'VoldBarWidget.qml', ('telemetryProc',))):
+            source = (UI_DIR / filename).read_text()
+            blocks = []
+            for func in ('startRead', 'cancelReads'):
+                blocks.append(_qml_block(source, source.index('    function ' + func + '(')))
+            for proc in procs:
+                blocks.append(_qml_block(source, source.index('    Timer {\n        id: ' + proc + 'Deadline')))
+                blocks.append(_qml_block(source, source.index('    Process {\n        id: ' + proc + '\n')))
+            starts = ''.join('root.startRead(%s, %sDeadline); root.startRead(%s, %sDeadline);' % (p, p, p, p) for p in procs)
+            states = ' && '.join('!%s.running && %s.epoch === -1' % (p, p) for p in procs)
+            starts += ' root.startRead(cfgGetProc, cfgGetProcDeadline);' if kind == 0 else ''
+            qml = """import QtQuick
+import Quickshell
+import Quickshell.Io
+Item {
+ id: root
+ property int refreshEpoch: 0
+ property bool dirty: true
+ property var cfg: ({sentinel: true})
+ property string cfgPath: ""
+ property bool reducedMotion: false
+ property int cfgVersion: 0
+ property var doctorChecks: []
+ property bool doctorOnline: false
+ property string dataControlName: "unknown"
+ property string vramText: "—"
+ property string gpuName: "NVIDIA CUDA"
+ property string modelProfileText: ""
+ property var outcomesList: []
+ property var dictEntries: []
+ property var snippetEntries: []
+ property string profileText: "default"
+ function startAll() { STARTS }
+ function timedOut() { return STATES; }
+ function startTelemetry() { root.startRead(telemetryProc, telemetryProcDeadline); }
+ function readConfig() { root.startRead(cfgGetProc, cfgGetProcDeadline); }
+ BLOCKS
+}
+""".replace('STARTS', starts).replace('STATES', states).replace('BLOCKS', '\n'.join(blocks))
+            if kind == 1:
+                qml = qml.replace('root.startRead(cfgGetProc, cfgGetProcDeadline);', '')
+            (base / ('Refresh%d.qml' % kind)).write_text(qml)
+        (base / 'shell.qml').write_text("""import QtQuick
+import Quickshell
+ShellRoot {
+ Refresh0 { id: dash }
+ Refresh1 { id: bar }
+ Component.onCompleted: { dash.doctorOnline = true; dash.vramText = "3.0 / 4.0 GiB"; bar.vramText = "3.0 / 4.0 GiB"; dash.startAll(); bar.startAll() }
+ Timer { interval: 6000; running: true; onTriggered: { console.log("REFRESH_RESULT " + dash.timedOut() + " " + bar.timedOut() + " " + dash.cfg.sentinel + " " + dash.doctorOnline + " " + dash.vramText + " " + bar.vramText); Qt.quit() } }
+}
+""")
+        env = {'PATH': tmp, 'HOME': tmp, 'XDG_RUNTIME_DIR': tmp, 'XDG_CONFIG_HOME': tmp,
+               'XDG_CACHE_HOME': tmp, 'QT_QPA_PLATFORM': 'offscreen', 'FAKE_LOG': str(base / 'calls')}
+        proc = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
+                              env=env, capture_output=True, text=True, timeout=10)
+        output = proc.stdout + proc.stderr
+        calls = (base / 'calls').read_text().splitlines() if (base / 'calls').exists() else []
+        if proc.returncode or 'REFRESH_RESULT true true true false — CUDA RTX' not in output or len(calls) != 7:
+            raise ValueError('private refresh exercise failed: ' + repr(calls) + output)
+        env['FAKE_FAST'] = '1'
+        env['FAKE_MALFORMED'] = '1'
+        malformed = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
+                                   env=env, capture_output=True, text=True, timeout=10)
+        malformed_output = malformed.stdout + malformed.stderr
+        if malformed.returncode or 'false — CUDA RTX' not in malformed_output:
+            raise ValueError('private malformed refresh exercise failed: ' + malformed_output)
+        del env['FAKE_MALFORMED']
+        (base / 'shell.qml').write_text("""import QtQuick
+import Quickshell
+ShellRoot {
+ Refresh0 { id: dash }
+ Component.onCompleted: dash.readConfig()
+ Timer { interval: 1200; running: true; onTriggered: { console.log("DIRTY " + dash.cfg.sentinel); dash.dirty = false; dash.readConfig() } }
+ Timer { interval: 2400; running: true; onTriggered: { console.log("CLEAN " + (dash.cfg.sentinel === undefined) + " " + dash.cfgVersion); Qt.quit() } }
+}
+""")
+        env['FAKE_FAST'] = '1'
+        fast = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
+                              env=env, capture_output=True, text=True, timeout=6)
+        fast_output = fast.stdout + fast.stderr
+        if fast.returncode or 'DIRTY true' not in fast_output or 'CLEAN true 1' not in fast_output:
+            raise ValueError('private config exercise failed: ' + fast_output)
+        fake.write_text("""#!/usr/bin/python3
+import os, time, json
+path = os.environ['FAKE_LOG']
+try:
+    with open(path) as f: n = len(f.readlines())
+except FileNotFoundError:
+    n = 0
+with open(path, 'a') as f: f.write('telemetry\\n')
+if n in (0, 2):
+    if os.fork():
+        time.sleep(7)
+        raise SystemExit
+    time.sleep(0.7)
+else:
+    time.sleep(0.3)
+print(json.dumps({'data': {'gpu': {'used_mib': 1024, 'total_mib': 2048}}}), flush=True)
+""")
+        fake.chmod(0o700)
+        (base / 'calls').unlink()
+        (base / 'shell.qml').write_text("""import QtQuick
+import Quickshell
+ShellRoot {
+ Refresh0 { id: dash }
+ Refresh1 { id: bar }
+ Component.onCompleted: dash.startTelemetry()
+ Timer { interval: 200; running: true; onTriggered: dash.cancelReads() }
+ Timer { interval: 1400; running: true; onTriggered: { console.log("DASH_STALE " + dash.vramText); dash.startTelemetry() } }
+ Timer { interval: 2400; running: true; onTriggered: { console.log("DASH_CURRENT " + dash.vramText); bar.startTelemetry() } }
+ Timer { interval: 2600; running: true; onTriggered: bar.cancelReads() }
+ Timer { interval: 3800; running: true; onTriggered: { console.log("BAR_STALE " + bar.vramText); bar.startTelemetry() } }
+ Timer { interval: 4800; running: true; onTriggered: { console.log("BAR_CURRENT " + bar.vramText); Qt.quit() } }
+}
+""")
+        stale = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
+                               env=env, capture_output=True, text=True, timeout=8)
+        stale_output = stale.stdout + stale.stderr
+        for expected in ('DASH_STALE —', 'DASH_CURRENT 1.0 / 2.0 GiB',
+                         'BAR_STALE CUDA RTX', 'BAR_CURRENT 1.0 / 2.0 GiB'):
+            if stale.returncode or expected not in stale_output:
+                raise ValueError('private stale refresh exercise failed: ' + stale_output)
+        return {'requests': len(calls), 'timeout_processes': 7, 'dirty_config_guard': True,
+                'clean_config_refresh': True, 'stale_telemetry_guard': True}
+
+
 def verify_evidence(evidence, expected_proto_sha=None):
     if not isinstance(evidence, dict):
         raise ValueError('evidence must be an object')
@@ -211,8 +620,13 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--self-test', action='store_true')
     group.add_argument('--replay', action='store_true')
+    group.add_argument('--private-reconnect', action='store_true', help='run isolated socket and refresh checks')
     group.add_argument('--verify', metavar='EVIDENCE_JSON')
     args = parser.parse_args(argv)
+
+    if args.private_reconnect:
+        print(json.dumps({'socket': exercise_private_socket_eof(), 'refresh': exercise_private_refreshes()}, sort_keys=True))
+        return 0
 
     if args.replay:
         print(json.dumps(verify_replay(), sort_keys=True))

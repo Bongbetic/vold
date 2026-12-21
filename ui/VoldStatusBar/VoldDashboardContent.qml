@@ -79,12 +79,12 @@ Rectangle {
     }
 
     function refreshAll() {
-        if (!doctorProc.running) doctorProc.running = true;
-        if (!telemetryProc.running) telemetryProc.running = true;
-        if (!outcomesProc.running) outcomesProc.running = true;
-        if (!dictListProc.running) dictListProc.running = true;
-        if (!snipListProc.running) snipListProc.running = true;
-        if (!root.dirty && !cfgGetProc.running) cfgGetProc.running = true;
+        root.startRead(doctorProc, doctorProcDeadline);
+        root.startRead(telemetryProc, telemetryProcDeadline);
+        root.startRead(outcomesProc, outcomesProcDeadline);
+        root.startRead(dictListProc, dictListProcDeadline);
+        root.startRead(snipListProc, snipListProcDeadline);
+        if (!root.dirty) root.startRead(cfgGetProc, cfgGetProcDeadline);
     }
 
     function saveConfig() {
@@ -99,7 +99,7 @@ Rectangle {
 
     function revertConfig() {
         root.dirty = false;
-        if (!cfgGetProc.running) cfgGetProc.running = true;
+        root.startRead(cfgGetProc, cfgGetProcDeadline);
         showToast("Reverted unsaved changes", "#f1c21b");
     }
 
@@ -191,9 +191,122 @@ Rectangle {
     Timer { id: toastTimer; interval: 2800; onTriggered: root.toastText = "" }
     Timer { id: delayedRefresh; interval: 1800; onTriggered: root.refreshAll() }
     Timer { id: pollTimer; interval: 6000; running: true; repeat: true; onTriggered: {
-        if (!telemetryProc.running) telemetryProc.running = true;
-        if (!outcomesProc.running) outcomesProc.running = true;
+        root.startRead(telemetryProc, telemetryProcDeadline);
+        root.startRead(outcomesProc, outcomesProcDeadline);
     }}
+
+    property bool recoveryRefreshPending: false
+    property int refreshEpoch: 0
+    function startRead(proc, deadline) {
+        if (!proc.running) {
+            proc.epoch = root.refreshEpoch;
+            deadline.restart();
+            proc.running = true;
+        }
+    }
+    function cancelReads() {
+        root.refreshEpoch++;
+        doctorProcDeadline.stop();
+        if (doctorProc.running) doctorProc.running = false;
+        telemetryProcDeadline.stop();
+        if (telemetryProc.running) telemetryProc.running = false;
+        outcomesProcDeadline.stop();
+        if (outcomesProc.running) outcomesProc.running = false;
+        dictListProcDeadline.stop();
+        if (dictListProc.running) dictListProc.running = false;
+        snipListProcDeadline.stop();
+        if (snipListProc.running) snipListProc.running = false;
+        cfgGetProcDeadline.stop();
+        if (cfgGetProc.running) cfgGetProc.running = false;
+        root.doctorOnline = false;
+        root.doctorChecks = [];
+        root.dataControlName = "unknown";
+        root.vramText = "—";
+        root.gpuName = "NVIDIA CUDA";
+        root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA";
+        root.outcomesList = [];
+        root.dictEntries = [];
+        root.snippetEntries = [];
+    }
+
+    Timer {
+        id: doctorProcDeadline
+        interval: 5000
+        onTriggered: { root.doctorOnline = false; root.doctorChecks = []; root.dataControlName = "unknown"; doctorProc.epoch = -1; if (doctorProc.running) doctorProc.running = false; }
+    }
+    Timer {
+        id: telemetryProcDeadline
+        interval: 5000
+        onTriggered: { root.vramText = "—"; root.gpuName = "NVIDIA CUDA"; root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA"; telemetryProc.epoch = -1; if (telemetryProc.running) telemetryProc.running = false; }
+    }
+    Timer {
+        id: outcomesProcDeadline
+        interval: 5000
+        onTriggered: { root.outcomesList = []; outcomesProc.epoch = -1; if (outcomesProc.running) outcomesProc.running = false; }
+    }
+    Timer {
+        id: dictListProcDeadline
+        interval: 5000
+        onTriggered: { root.dictEntries = []; dictListProc.epoch = -1; if (dictListProc.running) dictListProc.running = false; }
+    }
+    Timer {
+        id: snipListProcDeadline
+        interval: 5000
+        onTriggered: { root.snippetEntries = []; snipListProc.epoch = -1; if (snipListProc.running) snipListProc.running = false; }
+    }
+    Timer {
+        id: cfgGetProcDeadline
+        interval: 5000
+        onTriggered: { if (!root.dirty) { root.cfg = null; root.cfgPath = "~/.config/vold/config.toml"; root.reducedMotion = false; } cfgGetProc.epoch = -1; if (cfgGetProc.running) cfgGetProc.running = false; }
+    }
+
+    function validEvent(e) {
+        function uint(v, max) { return typeof v === "number" && isFinite(v) && v >= 0 && Math.floor(v) === v && v <= max; }
+        function optional(v, predicate) { return v === null || predicate(v); }
+        function str(v) { return typeof v === "string"; }
+        function id(v) { return uint(v, 18446744073709551615); }
+        function u32(v) { return uint(v, 4294967295); }
+        function one(v, values) { return values.indexOf(v) !== -1; }
+        if (!e || typeof e !== "object" || Array.isArray(e)) return false;
+        var fields, valid = false;
+        if (e.event === "state_snapshot" || e.event === "state_changed") {
+            fields = ["event", "state", "mode", "utterance_id", "profile", "app_id", "sensitive", "output"];
+            valid = one(e.state, ["IDLE", "LISTENING_PTT", "LISTENING_TOGGLE", "LISTENING_CMD_DRAFT", "LISTENING_CMD_CLIP", "TRANSCRIBING", "FORMATTING", "STAGING_DISPATCH", "TYPING_IN_PROGRESS", "COMMAND_COPIED"]) &&
+                optional(e.mode, function(v) { return one(v, ["ptt", "toggle", "command_draft", "command_clip"]); }) && optional(e.utterance_id, id) && optional(e.profile, str) && optional(e.app_id, str) && typeof e.sensitive === "boolean" && str(e.output) &&
+                !(e.sensitive && e.app_id !== null) && !(e.state === "IDLE" && (e.mode !== null || e.utterance_id !== null || e.profile !== null || e.app_id !== null));
+        } else if (e.event === "audio_level") {
+            fields = ["event", "utterance_id", "rms"]; valid = id(e.utterance_id) && typeof e.rms === "number" && isFinite(e.rms);
+        } else if (e.event === "chunk_progress") {
+            fields = ["event", "utterance_id", "current_chunk", "total_chunks"]; valid = id(e.utterance_id) && u32(e.current_chunk) && u32(e.total_chunks) && e.current_chunk > 0 && e.current_chunk <= e.total_chunks;
+        } else if (e.event === "transient_notice") {
+            fields = ["event", "code", "utterance_id", "duration_ms", "output"];
+            var notice = typeof e.code === "string" && Object.prototype.hasOwnProperty.call(Spec.TRANSIENTS, e.code) ? Spec.TRANSIENTS[e.code] : null; valid = !!notice && optional(e.utterance_id, id) && e.duration_ms === notice.duration_ms && str(e.output);
+        } else if (e.event === "transient_cleared") {
+            fields = ["event", "code", "utterance_id"]; valid = typeof e.code === "string" && Object.prototype.hasOwnProperty.call(Spec.TRANSIENTS, e.code) && id(e.utterance_id);
+        } else if (e.event === "utterance_completed") {
+            fields = ["event", "utterance_id", "outcome", "destination", "fallback_used", "fallback_reason", "fallback_chunks", "total_chunks", "output", "duration_ms"];
+            var outcome = typeof e.outcome === "string" && Object.prototype.hasOwnProperty.call(Spec.OUTCOMES, e.outcome) ? Spec.OUTCOMES[e.outcome] : null;
+            var commandOnly = ["COMMAND_COPIED", "COMMAND_ABORTED_CLIPBOARD_CHANGED", "COMMAND_EMPTY_CLIPBOARD", "COMMAND_NON_TEXT_CLIPBOARD", "COMMAND_BLOCKED_SENSITIVE_CLIPBOARD", "COMMAND_TIMEOUT", "COMMAND_INVALID_OUTPUT", "SELECTION_TOO_LARGE", "PRIVACY_BLOCKED", "LLM_UNAVAILABLE", "NO_TARGET_WINDOW"];
+            valid = !!outcome && optional(e.utterance_id, id) && ((e.outcome === "NO_TARGET_WINDOW") === (e.utterance_id === null)) && e.destination === outcome.destination && e.duration_ms === outcome.duration_ms && typeof e.fallback_used === "boolean" && optional(e.fallback_reason, function(v) { return one(v, ["timeout", "sentinel_error", "invalid_output", "truncated", "llm_unavailable"]); }) && u32(e.fallback_chunks) && u32(e.total_chunks) && e.total_chunks > 0 && e.fallback_chunks <= e.total_chunks && e.fallback_used === (e.fallback_chunks > 0) && e.fallback_used === (e.fallback_reason !== null) && !(one(e.outcome, commandOnly) && (e.fallback_used || e.total_chunks !== 1)) && str(e.output);
+        } else return false;
+        return valid && Object.keys(e).length === fields.length && fields.every(function(k) { return Object.prototype.hasOwnProperty.call(e, k); });
+    }
+
+    function clearActivity() {
+        root.recoveryRefreshPending = true;
+        root.cancelReads();
+        root.model = Reducer.createInitialState();
+        root.badge = Reducer.barBadge(root.model);
+    }
+
+    Timer {
+        id: snapshotTimer
+        interval: 5000
+        onTriggered: {
+            root.clearActivity();
+            eventsSocket.connected = false;
+        }
+    }
 
     Socket {
         id: eventsSocket
@@ -201,17 +314,19 @@ Rectangle {
         connected: true
         parser: SplitParser {
             onRead: line => {
-                if (!line || line.trim().length === 0) return;
-                try {
+                        try {
                     var parsed = JSON.parse(line);
+            if (!root.validEvent(parsed)) throw new Error("invalid event");
+            if (parsed.event === "state_snapshot" && typeof parsed.state === "string") { snapshotTimer.stop(); if (root.recoveryRefreshPending) { root.recoveryRefreshPending = false; root.refreshAll(); } }
                     var res = Reducer.applyEvent(root.model, parsed, [], Spec);
                     root.model = res.model;
                     root.badge = Reducer.barBadge(root.model);
-                } catch (err) {}
+                } catch (err) { root.clearActivity(); eventsSocket.connected = false; }
             }
         }
         onConnectedChanged: {
-            if (connected) root.refreshAll();
+            if (connected) { root.recoveryRefreshPending = false; snapshotTimer.restart(); root.refreshAll(); }
+            else { snapshotTimer.stop(); root.clearActivity(); }
         }
     }
 
@@ -234,9 +349,13 @@ Rectangle {
 
     Process {
         id: doctorProc
+        property int epoch: -1
+        onExited: doctorProcDeadline.stop()
         command: ["voldctl", "doctor", "--json"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (doctorProc.epoch !== root.refreshEpoch) return;
+                root.doctorOnline = false; root.doctorChecks = []; root.dataControlName = "unknown";
                 try {
                     var d = JSON.parse(text);
                     root.doctorChecks = Array.isArray(d.checks) ? d.checks : [];
@@ -249,15 +368,19 @@ Rectangle {
 
     Process {
         id: telemetryProc
+        property int epoch: -1
+        onExited: telemetryProcDeadline.stop()
         command: ["voldctl", "telemetry"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (telemetryProc.epoch !== root.refreshEpoch) return;
+                root.vramText = "—"; root.gpuName = "NVIDIA CUDA"; root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA";
                 try {
                     var p = JSON.parse(text);
                     if (p && p.data) {
                         var d = p.data;
                         root.modelProfileText = d.model_profile || root.modelProfileText;
-                        if (d.gpu) {
+                        if (d.gpu && typeof d.gpu.used_mib === "number" && isFinite(d.gpu.used_mib) && typeof d.gpu.total_mib === "number" && isFinite(d.gpu.total_mib)) {
                             root.gpuName = d.gpu.name || "NVIDIA CUDA";
                             root.vramText = (d.gpu.used_mib / 1024.0).toFixed(1) + " / " + (d.gpu.total_mib / 1024.0).toFixed(1) + " GiB";
                         }
@@ -269,9 +392,13 @@ Rectangle {
 
     Process {
         id: outcomesProc
+        property int epoch: -1
+        onExited: outcomesProcDeadline.stop()
         command: ["voldctl", "outcomes", "list", "--limit", "12"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (outcomesProc.epoch !== root.refreshEpoch) return;
+                root.outcomesList = [];
                 try {
                     var p = JSON.parse(text);
                     if (p && p.data && Array.isArray(p.data.entries)) {
@@ -284,9 +411,13 @@ Rectangle {
 
     Process {
         id: dictListProc
+        property int epoch: -1
+        onExited: dictListProcDeadline.stop()
         command: ["voldctl", "dict", "list"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (dictListProc.epoch !== root.refreshEpoch) return;
+                root.dictEntries = [];
                 try {
                     var p = JSON.parse(text);
                     if (p && p.data && Array.isArray(p.data.entries)) {
@@ -299,9 +430,13 @@ Rectangle {
 
     Process {
         id: snipListProc
+        property int epoch: -1
+        onExited: snipListProcDeadline.stop()
         command: ["voldctl", "snippet", "list"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (snipListProc.epoch !== root.refreshEpoch) return;
+                root.snippetEntries = [];
                 try {
                     var p = JSON.parse(text);
                     if (p && p.data && Array.isArray(p.data.entries)) {
@@ -314,12 +449,16 @@ Rectangle {
 
     Process {
         id: cfgGetProc
+        property int epoch: -1
+        onExited: cfgGetProcDeadline.stop()
         command: ["voldctl", "config", "get"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (cfgGetProc.epoch !== root.refreshEpoch || root.dirty) return;
+                if (!root.dirty) { root.cfg = null; root.cfgPath = "~/.config/vold/config.toml"; root.reducedMotion = false; }
                 try {
                     var p = JSON.parse(text);
-                    if (p && p.data && p.data.config) {
+                    if (p && p.data && p.data.config && typeof p.data.config === "object" && !Array.isArray(p.data.config)) {
                         root.cfg = p.data.config;
                         root.cfgPath = p.data.path || "~/.config/vold/config.toml";
                         root.reducedMotion = Boolean(root.cfg.ui && root.cfg.ui.reduced_motion);
@@ -358,7 +497,7 @@ Rectangle {
             } else {
                 root.dictError = "Dictionary operation failed (exit " + code + ")";
             }
-            if (!dictListProc.running) dictListProc.running = true;
+            root.startRead(dictListProc, dictListProcDeadline);
         }
     }
 
@@ -370,7 +509,7 @@ Rectangle {
             } else {
                 root.snipError = "Snippet operation failed (exit " + code + ")";
             }
-            if (!snipListProc.running) snipListProc.running = true;
+            root.startRead(snipListProc, snipListProcDeadline);
         }
     }
 

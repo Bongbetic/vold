@@ -16,19 +16,67 @@ ShellRoot {
 
     VoldStatusBar {}
 
+    function validEvent(e) {
+        function uint(v, max) { return typeof v === "number" && isFinite(v) && v >= 0 && Math.floor(v) === v && v <= max; }
+        function optional(v, predicate) { return v === null || predicate(v); }
+        function str(v) { return typeof v === "string"; }
+        function id(v) { return uint(v, 18446744073709551615); }
+        function u32(v) { return uint(v, 4294967295); }
+        function one(v, values) { return values.indexOf(v) !== -1; }
+        if (!e || typeof e !== "object" || Array.isArray(e)) return false;
+        var fields, valid = false;
+        if (e.event === "state_snapshot" || e.event === "state_changed") {
+            fields = ["event", "state", "mode", "utterance_id", "profile", "app_id", "sensitive", "output"];
+            valid = one(e.state, ["IDLE", "LISTENING_PTT", "LISTENING_TOGGLE", "LISTENING_CMD_DRAFT", "LISTENING_CMD_CLIP", "TRANSCRIBING", "FORMATTING", "STAGING_DISPATCH", "TYPING_IN_PROGRESS", "COMMAND_COPIED"]) &&
+                optional(e.mode, function(v) { return one(v, ["ptt", "toggle", "command_draft", "command_clip"]); }) && optional(e.utterance_id, id) && optional(e.profile, str) && optional(e.app_id, str) && typeof e.sensitive === "boolean" && str(e.output) &&
+                !(e.sensitive && e.app_id !== null) && !(e.state === "IDLE" && (e.mode !== null || e.utterance_id !== null || e.profile !== null || e.app_id !== null));
+        } else if (e.event === "audio_level") {
+            fields = ["event", "utterance_id", "rms"]; valid = id(e.utterance_id) && typeof e.rms === "number" && isFinite(e.rms);
+        } else if (e.event === "chunk_progress") {
+            fields = ["event", "utterance_id", "current_chunk", "total_chunks"]; valid = id(e.utterance_id) && u32(e.current_chunk) && u32(e.total_chunks) && e.current_chunk > 0 && e.current_chunk <= e.total_chunks;
+        } else if (e.event === "transient_notice") {
+            fields = ["event", "code", "utterance_id", "duration_ms", "output"];
+            var notice = typeof e.code === "string" && Object.prototype.hasOwnProperty.call(Spec.TRANSIENTS, e.code) ? Spec.TRANSIENTS[e.code] : null; valid = !!notice && optional(e.utterance_id, id) && e.duration_ms === notice.duration_ms && str(e.output);
+        } else if (e.event === "transient_cleared") {
+            fields = ["event", "code", "utterance_id"]; valid = typeof e.code === "string" && Object.prototype.hasOwnProperty.call(Spec.TRANSIENTS, e.code) && id(e.utterance_id);
+        } else if (e.event === "utterance_completed") {
+            fields = ["event", "utterance_id", "outcome", "destination", "fallback_used", "fallback_reason", "fallback_chunks", "total_chunks", "output", "duration_ms"];
+            var outcome = typeof e.outcome === "string" && Object.prototype.hasOwnProperty.call(Spec.OUTCOMES, e.outcome) ? Spec.OUTCOMES[e.outcome] : null;
+            var commandOnly = ["COMMAND_COPIED", "COMMAND_ABORTED_CLIPBOARD_CHANGED", "COMMAND_EMPTY_CLIPBOARD", "COMMAND_NON_TEXT_CLIPBOARD", "COMMAND_BLOCKED_SENSITIVE_CLIPBOARD", "COMMAND_TIMEOUT", "COMMAND_INVALID_OUTPUT", "SELECTION_TOO_LARGE", "PRIVACY_BLOCKED", "LLM_UNAVAILABLE", "NO_TARGET_WINDOW"];
+            valid = !!outcome && optional(e.utterance_id, id) && ((e.outcome === "NO_TARGET_WINDOW") === (e.utterance_id === null)) && e.destination === outcome.destination && e.duration_ms === outcome.duration_ms && typeof e.fallback_used === "boolean" && optional(e.fallback_reason, function(v) { return one(v, ["timeout", "sentinel_error", "invalid_output", "truncated", "llm_unavailable"]); }) && u32(e.fallback_chunks) && u32(e.total_chunks) && e.total_chunks > 0 && e.fallback_chunks <= e.total_chunks && e.fallback_used === (e.fallback_chunks > 0) && e.fallback_used === (e.fallback_reason !== null) && !(one(e.outcome, commandOnly) && (e.fallback_used || e.total_chunks !== 1)) && str(e.output);
+        } else return false;
+        return valid && Object.keys(e).length === fields.length && fields.every(function(k) { return Object.prototype.hasOwnProperty.call(e, k); });
+    }
+
+    function clearActivity() {
+        root.model = Reducer.createInitialState();
+        root.badge = Reducer.barBadge(root.model);
+    }
+
+    Timer {
+        id: snapshotTimer
+        interval: 5000
+        onTriggered: {
+            root.clearActivity();
+            eventsSocket.connected = false;
+        }
+    }
+
     Socket {
         id: eventsSocket
         path: root.socketPath
         connected: true
+        onConnectedChanged: { if (connected) snapshotTimer.restart(); else { snapshotTimer.stop(); root.clearActivity(); } }
         parser: SplitParser {
             onRead: line => {
-                if (!line || line.trim().length === 0) return;
-                try {
+                        try {
                     var parsed = JSON.parse(line);
+            if (!root.validEvent(parsed)) throw new Error("invalid event");
+            if (parsed.event === "state_snapshot" && typeof parsed.state === "string") snapshotTimer.stop();
                     var res = Reducer.applyEvent(root.model, parsed, [], Spec);
                     root.model = res.model;
                     root.badge = Reducer.barBadge(root.model);
-                } catch (err) {}
+                } catch (err) { root.clearActivity(); eventsSocket.connected = false; }
             }
         }
     }

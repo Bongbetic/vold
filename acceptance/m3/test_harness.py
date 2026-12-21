@@ -278,5 +278,141 @@ class T5LayoutTests(unittest.TestCase):
         self.assertRegex(rules, re.compile(r'^- R8 \[must\]', re.M), 'docs/rules.md must define rule R8')
 
 
+
+class T4LiveReconnectTests(unittest.TestCase):
+    def test_overlay_clears_activity_on_socket_eof(self):
+        import json
+        import os
+        import socket
+        import subprocess
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = pathlib.Path(tmp) / "runtime"
+            runtime.mkdir(mode=0o700)
+            (runtime / "vold").mkdir()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(runtime / "vold/events.sock"))
+            server.listen(1)
+            server.settimeout(8)
+            errors = []
+
+            def daemon():
+                try:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.sendall((json.dumps({"event": "state_snapshot", "state": "LISTENING_TOGGLE", "mode": "toggle", "utterance_id": 9, "profile": "default", "app_id": "code", "sensitive": False, "output": ""}) + "\n").encode())
+                        import time
+                        time.sleep(1)
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            worker = threading.Thread(target=daemon, daemon=True)
+            worker.start()
+            import shutil
+            ui = pathlib.Path(tmp) / "ui"
+            ui.mkdir()
+            for name in ("StatusSpec.js", "EventReducer.js"):
+                shutil.copyfile(harness.ROOT / "ui/VoldStatusBar" / name, ui / name)
+            source = (harness.ROOT / "ui/VoldStatusBar/VoldStatusBar.qml").read_text()
+            start = source.index("    PanelWindow {")
+            depth = 0
+            for end in range(source.index("{", start), len(source)):
+                depth += (source[end] == "{") - (source[end] == "}")
+                if depth == 0:
+                    break
+            (ui / "VoldStatusBar.qml").write_text(source[:start] + source[end + 1:])
+            shell = pathlib.Path(tmp) / "shell.qml"
+            shell.write_text("""import QtQuick
+import Quickshell
+import """ + json.dumps("./ui") + """ as Vold
+ShellRoot {
+    Vold.VoldStatusBar { id: overlay }
+    Timer { interval: 700; running: true; onTriggered: console.log("T4_ACTIVE " + overlay.model.visible) }
+    Timer { interval: 1800; running: true; onTriggered: { console.log("T4_EOF " + overlay.model.visible); Qt.quit() } }
+}
+""")
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "XDG_RUNTIME_DIR": str(runtime),
+                   "XDG_CONFIG_HOME": tmp, "XDG_CACHE_HOME": tmp, "QT_QPA_PLATFORM": "offscreen",
+                   "VOLD_REDUCED_MOTION": "1"}
+            proc = subprocess.run(["/usr/sbin/qs", "-p", str(shell), "--no-color"], env=env,
+                                  capture_output=True, text=True, timeout=10)
+            worker.join(timeout=9)
+            server.close()
+            output = proc.stdout + proc.stderr
+            self.assertEqual(errors, [], output)
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("T4_ACTIVE true", output)
+            self.assertIn("T4_EOF false", output)
+
+    def test_ac8_overlay_clears_activity_on_malformed_data(self):
+        import json
+        import os
+        import socket
+        import subprocess
+        import tempfile
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = pathlib.Path(tmp) / "runtime"
+            runtime.mkdir(mode=0o700)
+            (runtime / "vold").mkdir()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(runtime / "vold/events.sock"))
+            server.listen(1)
+            server.settimeout(8)
+            errors = []
+
+            def daemon():
+                try:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.sendall((json.dumps({"event": "state_snapshot", "state": "LISTENING_TOGGLE", "mode": "toggle", "utterance_id": 9, "profile": "default", "app_id": "code", "sensitive": False, "output": ""}) + "\n").encode())
+                        import time
+                        time.sleep(1)
+                        peer.sendall(b"{invalid json}\n")
+                        time.sleep(2)
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            worker = threading.Thread(target=daemon, daemon=True)
+            worker.start()
+            import shutil
+            ui = pathlib.Path(tmp) / "ui"
+            ui.mkdir()
+            for name in ("StatusSpec.js", "EventReducer.js"):
+                shutil.copyfile(harness.ROOT / "ui/VoldStatusBar" / name, ui / name)
+            source = (harness.ROOT / "ui/VoldStatusBar/VoldStatusBar.qml").read_text()
+            start = source.index("    PanelWindow {")
+            depth = 0
+            for end in range(source.index("{", start), len(source)):
+                depth += (source[end] == "{") - (source[end] == "}")
+                if depth == 0:
+                    break
+            (ui / "VoldStatusBar.qml").write_text(source[:start] + source[end + 1:])
+            shell = pathlib.Path(tmp) / "shell.qml"
+            shell.write_text("""import QtQuick
+import Quickshell
+import """ + json.dumps("./ui") + """ as Vold
+ShellRoot {
+    Vold.VoldStatusBar { id: overlay }
+    Timer { interval: 700; running: true; onTriggered: console.log("T4_ACTIVE " + overlay.model.visible) }
+    Timer { interval: 1800; running: true; onTriggered: { console.log("T4_EOF " + overlay.model.visible); Qt.quit() } }
+}
+""")
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "XDG_RUNTIME_DIR": str(runtime),
+                   "XDG_CONFIG_HOME": tmp, "XDG_CACHE_HOME": tmp, "QT_QPA_PLATFORM": "offscreen",
+                   "VOLD_REDUCED_MOTION": "1"}
+            proc = subprocess.run(["/usr/sbin/qs", "-p", str(shell), "--no-color"], env=env,
+                                  capture_output=True, text=True, timeout=10)
+            worker.join(timeout=9)
+            server.close()
+            output = proc.stdout + proc.stderr
+            self.assertEqual(errors, [], output)
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("T4_ACTIVE true", output)
+            self.assertIn("T4_EOF false", output)
+
 if __name__ == '__main__':
     unittest.main()
