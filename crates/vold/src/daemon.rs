@@ -431,6 +431,80 @@ fn extract_plain_text_bytes(snapshot: &ClipboardSnapshot) -> Option<Vec<u8>> {
     None
 }
 
+fn title_marker_transition(old: &str, new: &str) -> bool {
+    fn base_ok(s: &str) -> bool {
+        !s.trim().is_empty()
+            && !s.chars().any(char::is_control)
+            && !s.starts_with('*')
+            && !s.ends_with('*')
+    }
+    fn marked(base: &str, candidate: &str) -> bool {
+        base_ok(base)
+            && (candidate.strip_prefix('*') == Some(base)
+                || candidate.strip_suffix(" *") == Some(base))
+    }
+    marked(old, new) || marked(new, old)
+}
+
+fn learning_transition(
+    before: &crate::session::SessionSnapshot,
+    after: &crate::session::SessionSnapshot,
+) -> bool {
+    if before.focused_layer.is_some() || after.focused_layer.is_some() {
+        return false;
+    }
+    let mut expected = before.clone();
+    if before.focused_window != after.focused_window && before.mapped_layers != after.mapped_layers
+    {
+        return false;
+    }
+    if before.focused_window != after.focused_window {
+        let (Some(old), Some(new)) = (&before.focused_window, &after.focused_window) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (&old.title, &new.title) else {
+            return false;
+        };
+        if old.pid.is_none()
+            || old.app_id.as_deref().is_none_or(str::is_empty)
+            || old.output.as_deref().is_none_or(str::is_empty)
+            || old.is_xwayland
+            || !title_marker_transition(a, b)
+        {
+            return false;
+        }
+        let mut same = old.clone();
+        same.title = new.title.clone();
+        if same != *new {
+            return false;
+        }
+        expected.focused_window = Some(new.clone());
+    }
+    if expected.mapped_layers != after.mapped_layers {
+        let mut matches = expected
+            .mapped_layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| {
+                layer.namespace == "vold-overlay"
+                    && before
+                        .focused_window
+                        .as_ref()
+                        .and_then(|w| w.output.as_deref())
+                        == Some(layer.output.as_str())
+                    && layer.interactivity == vold_contract::LayerInteractivity::None
+            });
+        let Some((index, _)) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        expected.mapped_layers.remove(index);
+    }
+    expected == *after
+}
+
 // This state is deliberately volatile and never serialized or logged.
 struct LearningCandidate {
     text: String,
@@ -757,7 +831,15 @@ where
 
     pub fn learn_with_focus(
         &mut self,
+        verify: impl FnMut(&crate::session::WindowInfo, Instant) -> bool,
+    ) -> ControlResponse {
+        self.learn_with_focus_clock(verify, Instant::now)
+    }
+
+    fn learn_with_focus_clock(
+        &mut self,
         mut verify: impl FnMut(&crate::session::WindowInfo, Instant) -> bool,
+        mut now: impl FnMut() -> Instant,
     ) -> ControlResponse {
         let candidate = self.learning_candidate.take();
         if !self.config.learning.enabled {
@@ -773,18 +855,18 @@ where
         let Some(candidate) = candidate else {
             return failed();
         };
-        let deadline = Instant::now() + Duration::from_millis(150);
-        if Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
+        let deadline = now() + Duration::from_millis(150);
+        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
             || !self.learning_window_eligible(&candidate.window)
             || !verify(&candidate.window, deadline)
-            || Instant::now() >= deadline
+            || now() >= deadline
         {
             return failed();
         }
         let Ok(offer) = self.clipboard.primary_offer() else {
             return failed();
         };
-        if Instant::now() >= deadline
+        if now() >= deadline
             || offer.connection_id != candidate.offer.connection_id
             || offer.generation <= candidate.offer.generation
             || is_secret_offer(
@@ -799,7 +881,7 @@ where
         {
             return failed();
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             return failed();
         }
@@ -812,14 +894,12 @@ where
             return failed();
         };
         if bytes.len() > 64 * 1024
-            || Instant::now() >= deadline
-            || Instant::now().saturating_duration_since(candidate.created_at)
-                >= Duration::from_secs(60)
+            || now() >= deadline
+            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
             || !self.learning_window_eligible(&candidate.window)
             || !verify(&candidate.window, deadline)
-            || Instant::now() >= deadline
-            || Instant::now().saturating_duration_since(candidate.created_at)
-                >= Duration::from_secs(60)
+            || now() >= deadline
+            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
         {
             return failed();
         }
@@ -832,9 +912,8 @@ where
         let Some((spoken, replacement)) = correction_phrase(&candidate.text, selection) else {
             return failed();
         };
-        if Instant::now() >= deadline
-            || Instant::now().saturating_duration_since(candidate.created_at)
-                >= Duration::from_secs(60)
+        if now() >= deadline
+            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
         {
             return failed();
         }
@@ -886,10 +965,43 @@ where
                 | SessionUpdate::SessionDisconnected
                 | SessionUpdate::SessionReattached
         );
+        let closes_target = matches!(&update, SessionUpdate::WindowClosed(id)
+            if before.focused_window.as_ref().is_some_and(|w| w.id == *id));
+        let was_connected = self.session.is_connected();
         self.session.apply_update(update);
         let snap = self.session.snapshot();
-        if invalidates || before != snap || !self.session.is_connected() {
+        let permitted = if self.learning_candidate.is_some() && before != snap {
+            let config = self.config.to_policy_config();
+            let mut strict_layers = config.clone();
+            strict_layers.layer_ignore_namespaces.clear();
+            let compiled = crate::policy::CompiledPolicyRules::compile(&config);
+            let eligible = |snapshot: &crate::session::SessionSnapshot| {
+                let Some(window) = snapshot.focused_window.as_ref() else {
+                    return false;
+                };
+                let Some(app_id) = window.app_id.as_deref().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let Ok(compiled) = &compiled else {
+                    return false;
+                };
+                !crate::policy::has_ambiguous_layer_for_window(&strict_layers, snapshot)
+                    && !crate::policy::is_sensitive_window(&config, compiled, window)
+                    && !crate::policy::is_terminal_app(&config, app_id)
+            };
+            was_connected
+                && eligible(&before)
+                && eligible(&snap)
+                && learning_transition(&before, &snap)
+        } else {
+            true
+        };
+        if invalidates || closes_target || !self.session.is_connected() || !permitted {
             self.clear_learning();
+        } else if let (Some(candidate), Some(window)) =
+            (&mut self.learning_candidate, &snap.focused_window)
+        {
+            candidate.window = window.clone();
         }
         self.policy.on_session_update(&snap);
     }
@@ -2824,6 +2936,219 @@ mod learning_integration_tests {
             assert_eq!(count, 0, "case {case}");
             drop(db);
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    fn candidate_with_identity(overlay: bool) -> Daemon {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.pid = Some(42);
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        if overlay {
+            d.on_session_update(SessionUpdate::LayersChanged(vec![
+                crate::session::LayerSurfaceInfo {
+                    namespace: "vold-overlay".into(),
+                    output: "test".into(),
+                    interactivity: vold_contract::LayerInteractivity::None,
+                },
+            ]));
+        }
+        dispatched(&mut d);
+        d
+    }
+
+    #[test]
+    fn recovery_overlay_and_each_dirty_title_preserve_single_use_and_age() {
+        for title in ["*Notes", "Notes *"] {
+            for order in 0..2 {
+                let mut d = candidate_with_identity(true);
+                let created = d.learning_candidate.as_ref().unwrap().created_at;
+                let mut window = d.session.snapshot().focused_window.unwrap();
+                window.title = Some(title.into());
+                if order == 0 {
+                    d.on_session_update(SessionUpdate::LayersChanged(vec![]));
+                }
+                d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window.clone()));
+                if order == 1 {
+                    d.on_session_update(SessionUpdate::LayersChanged(vec![]));
+                }
+                assert_eq!(d.learning_candidate.as_ref().unwrap().created_at, created);
+                let mut calls = 0;
+                assert!(ok(d.learn_with_focus(|w, _| {
+                    calls += 1;
+                    assert_eq!(w, &window);
+                    true
+                })));
+                assert_eq!(calls, 2);
+                assert_eq!(d.store.learned_phrases().unwrap().len(), 1);
+                assert!(!ok(d.learn_with_focus(|_, _| true)));
+                assert!(d.store.undo_learned_phrase().unwrap());
+                assert!(d.store.learned_phrases().unwrap().is_empty());
+            }
+            let mut d = candidate_with_identity(false);
+            let mut w = d.session.snapshot().focused_window.unwrap();
+            w.title = Some(title.into());
+            d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w.clone()));
+            w.title = Some("Notes".into());
+            d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+            assert!(ok(d.learn_with_focus(|_, _| true)));
+        }
+    }
+
+    #[test]
+    fn recovery_changed_or_sensitive_state_is_irreversible() {
+        for case in 0..10 {
+            let mut d = candidate_with_identity(case == 0 || case == 1);
+            let original = d.session.snapshot().focused_window.unwrap();
+            match case {
+                0 => d.on_session_update(SessionUpdate::LayersChanged(vec![
+                    crate::session::LayerSurfaceInfo {
+                        namespace: "other".into(),
+                        output: "test".into(),
+                        interactivity: vold_contract::LayerInteractivity::None,
+                    },
+                ])),
+                1 => {
+                    let mut snap = d.session.snapshot();
+                    snap.mapped_layers.clear();
+                    snap.focused_window.as_mut().unwrap().title = Some("Notes *".into());
+                    d.on_session_update(SessionUpdate::Snapshot(snap));
+                }
+                2 => {
+                    let mut w = original.clone();
+                    w.title = Some("Other".into());
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                }
+                3 => {
+                    let mut w = original.clone();
+                    w.pid = Some(43);
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                }
+                4 => {
+                    let mut w = original.clone();
+                    w.app_id = Some("other".into());
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                }
+                5 => {
+                    d.on_session_update(SessionUpdate::WindowFocusChanged(None));
+                    d.on_session_update(SessionUpdate::WindowFocusChanged(Some(1)));
+                }
+                6 => {
+                    d.config
+                        .privacy
+                        .blacklist_title_regex
+                        .push("^Notes \\*$".into());
+                    let mut w = original.clone();
+                    w.title = Some("Notes *".into());
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(w));
+                    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(original.clone()));
+                }
+                7 => d.on_session_update(SessionUpdate::LayersChanged(vec![
+                    crate::session::LayerSurfaceInfo {
+                        namespace: "popup".into(),
+                        output: "other".into(),
+                        interactivity: vold_contract::LayerInteractivity::Exclusive,
+                    },
+                ])),
+                8 => d.on_session_update(SessionUpdate::WindowClosed(1)),
+                _ => d.on_session_update(SessionUpdate::OutputFocusChanged("other".into())),
+            }
+            let before = d.clipboard.regular_reads;
+            assert!(!ok(d.learn_with_focus(|_, _| true)), "case {case}");
+            assert_eq!(before, d.clipboard.regular_reads);
+            assert!(d.store.learned_phrases().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_layer_exception_rejects_wrong_output_duplicate_and_interactive() {
+        for case in 0..4 {
+            let mut d = make(SqliteStore::open_in_memory().unwrap());
+            let mut snapshot = d.session.snapshot();
+            snapshot.popup_focus_identifiable = true;
+            snapshot.mapped_layers = vec![crate::session::LayerSurfaceInfo {
+                namespace: "vold-overlay".into(),
+                output: if case == 0 { "other" } else { "test" }.into(),
+                interactivity: match case {
+                    2 => vold_contract::LayerInteractivity::OnDemand,
+                    3 => vold_contract::LayerInteractivity::Exclusive,
+                    _ => vold_contract::LayerInteractivity::None,
+                },
+            }];
+            if case == 1 {
+                snapshot
+                    .mapped_layers
+                    .push(snapshot.mapped_layers[0].clone());
+            }
+            if case == 3 {
+                let exclusive = snapshot.mapped_layers.clone();
+                snapshot.mapped_layers.clear();
+                d.on_session_update(SessionUpdate::Snapshot(snapshot));
+                dispatched(&mut d);
+                d.on_session_update(SessionUpdate::LayersChanged(exclusive));
+            } else {
+                d.on_session_update(SessionUpdate::Snapshot(snapshot));
+                dispatched(&mut d);
+            }
+            d.on_session_update(SessionUpdate::LayersChanged(vec![]));
+            assert!(!ok(d.learn_with_focus(|_, _| true)), "case {case}");
+            assert!(d.store.learned_phrases().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_learning_respects_exact_controlled_expiry_boundary() {
+        for (elapsed, success) in [
+            (Duration::from_millis(59_999), true),
+            (Duration::from_secs(60), false),
+            (Duration::from_millis(60_001), false),
+        ] {
+            let mut d = candidate_with_identity(true);
+            d.on_session_update(SessionUpdate::LayersChanged(vec![]));
+            let mut window = d.session.snapshot().focused_window.unwrap();
+            window.title = Some("Notes *".into());
+            d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+            let now = d.learning_candidate.as_ref().unwrap().created_at + elapsed;
+            let mut checks = 0;
+            let result = d.learn_with_focus_clock(
+                |_, _| {
+                    checks += 1;
+                    true
+                },
+                || now,
+            );
+            assert_eq!(ok(result), success, "{elapsed:?}");
+            assert_eq!(checks, if success { 2 } else { 0 });
+            assert_eq!(
+                d.store.learned_phrases().unwrap().len(),
+                usize::from(success)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_marker_rules_and_original_expiry_are_strict() {
+        for (a, b, expected) in [
+            ("Notes", "*Notes", true),
+            ("Notes", "Notes *", true),
+            ("Notes *", "Notes", true),
+            ("Notes", "**Notes", false),
+            ("Notes", "Notes **", false),
+            ("Notes", " Notes", false),
+            (" ", "* ", false),
+            ("a\nb", "*a\nb", false),
+            ("Notes*", "Notes* *", false),
+        ] {
+            assert_eq!(title_marker_transition(a, b), expected, "{a:?} -> {b:?}");
+        }
+        for (elapsed, alive) in [
+            (Duration::from_millis(59_999), true),
+            (Duration::from_secs(60), false),
+            (Duration::from_millis(60_001), false),
+        ] {
+            let mut d = candidate_with_identity(false);
+            let created = d.learning_candidate.as_ref().unwrap().created_at;
+            d.expire_learning(created + elapsed);
+            assert_eq!(d.learning_candidate.is_some(), alive);
         }
     }
 }

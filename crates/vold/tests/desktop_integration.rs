@@ -1282,3 +1282,504 @@ fn test_ac12_learned_phrase_preserves_casing_and_punctuation() {
         "(BlueBerry)!"
     );
 }
+
+mod learning_recovery_red {
+    use super::*;
+    use vold::delivery::{
+        ClipboardAdapter, ClipboardOffer, ClipboardSnapshot, PrimaryOffer, SourceOwnership,
+    };
+    struct Clip {
+        inner: MockClipboardAdapter,
+        offer: PrimaryOffer,
+        selection: Vec<u8>,
+        read_failure: bool,
+        ignore_max: bool,
+        delay_read: bool,
+        change_during_read: bool,
+        regular_reads: usize,
+        pastes: usize,
+        offers: usize,
+        primary_reads: usize,
+    }
+    impl ClipboardAdapter for Clip {
+        fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> {
+            self.offers += 1;
+            Ok(self.offer.clone())
+        }
+        fn read_primary(
+            &mut self,
+            id: u64,
+            generation: u64,
+            max: usize,
+            _: Duration,
+        ) -> Result<Vec<u8>, DeliveryError> {
+            self.primary_reads += 1;
+            if self.delay_read {
+                std::thread::sleep(Duration::from_millis(160));
+            }
+            if self.change_during_read {
+                self.offer.generation += 1;
+            }
+            if self.read_failure
+                || id != self.offer.connection_id
+                || generation != self.offer.generation
+                || (!self.ignore_max && self.selection.len() > max)
+            {
+                return Err(DeliveryError::OwnershipLost);
+            }
+            Ok(self.selection.clone())
+        }
+        fn protocol(&self) -> DataControlProtocol {
+            self.inner.protocol()
+        }
+        fn inspect_offer(&mut self) -> Result<ClipboardOffer, DeliveryError> {
+            self.regular_reads += 1;
+            self.inner.inspect_offer()
+        }
+        fn snapshot_restorable(
+            &mut self,
+            m: &[String],
+            n: usize,
+        ) -> Result<ClipboardSnapshot, DeliveryError> {
+            self.regular_reads += 1;
+            self.inner.snapshot_restorable(m, n)
+        }
+        fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError> {
+            self.inner.stage_secret(text)
+        }
+        fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError> {
+            self.inner.publish_recovery(text)
+        }
+        fn ownership(&self, id: u64) -> SourceOwnership {
+            self.inner.ownership(id)
+        }
+        fn restore(&mut self, id: u64, snapshot: &ClipboardSnapshot) -> Result<(), DeliveryError> {
+            self.inner.restore(id, snapshot)
+        }
+        fn clear_if_owned(&mut self, id: u64) -> Result<(), DeliveryError> {
+            self.inner.clear_if_owned(id)
+        }
+        fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> {
+            self.pastes += 1;
+            self.inner.emit_paste(shortcut)
+        }
+    }
+    struct Typer;
+    impl DirectTyper for Typer {
+        fn backend(&self) -> Option<DirectTypeBackend> {
+            None
+        }
+        fn type_chunk(&mut self, _: &str) -> Result<(), DeliveryError> {
+            Err(DeliveryError::BackendUnavailable)
+        }
+    }
+    #[derive(Default)]
+    struct Events(Vec<Event>);
+    impl EventSink for Events {
+        fn publish(&mut self, e: &Event) -> Result<(), IpcError> {
+            self.0.push(e.clone());
+            Ok(())
+        }
+    }
+    type Daemon = DesktopDaemon<Clip, Typer, Events>;
+    fn make(store: SqliteStore) -> Daemon {
+        let mut config = VoldConfig::default();
+        config.learning.enabled = true;
+        let window = WindowInfo {
+            id: 1,
+            app_id: Some("obsidian".into()),
+            title: Some("Notes".into()),
+            output: Some("test".into()),
+            pid: Some(42),
+            is_xwayland: false,
+        };
+        let session = SessionCache::from_snapshot(SessionSnapshot {
+            focused_window: Some(window),
+            focused_output: "test".into(),
+            mapped_layers: vec![],
+            focused_layer: None,
+            popup_focus_identifiable: false,
+        });
+        let clipboard = Clip {
+            inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            offer: PrimaryOffer {
+                connection_id: 1,
+                generation: 1,
+                mimes: vec!["text/plain".into()],
+            },
+            selection: b"a blueberry pie".to_vec(),
+            read_failure: false,
+            ignore_max: false,
+            delay_read: false,
+            change_during_read: false,
+            regular_reads: 0,
+            pastes: 0,
+            offers: 0,
+            primary_reads: 0,
+        };
+        DesktopDaemon::new(config, session, clipboard, Typer, Events::default(), store).unwrap()
+    }
+    fn request(wire: ControlRequestWire) -> ControlRequest {
+        ControlRequest::try_from(wire).unwrap()
+    }
+    fn dispatched(d: &mut Daemon) {
+        dispatched_text(d, "a blue berry pie");
+    }
+    fn dispatched_text(d: &mut Daemon, text: &str) {
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        assert!(d.stage_or_deliver(ProcessedUtterance {
+            raw_asr: text.into(),
+            final_text: text.into(),
+            fallback_used: false,
+            fallback_reason: None,
+            fallback_chunks: 0,
+            total_chunks: 1
+        }));
+        assert_eq!(
+            d.finish_pre_paste(Instant::now()),
+            Some(Outcome::PasteDispatched)
+        );
+
+        d.clipboard.offer.generation += 1;
+    }
+
+    fn ac4_peer_case(title: &str, background: bool) {
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{mpsc, Arc, Mutex};
+        use vold::session::{NiriClientConfig, NiriSessionClient, SessionSource};
+
+        let dir = temp_dir("ac4-peer");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("niri.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let current = Arc::new(Mutex::new(String::from("Notes")));
+        let current_peer = Arc::clone(&current);
+        let (events_tx, events_rx) = mpsc::channel::<Option<Value>>();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut event_stream = None;
+            let mut replies = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "peer timed out");
+                match events_rx.try_recv() {
+                    Ok(Some(event)) => {
+                        let stream: &mut std::os::unix::net::UnixStream =
+                            event_stream.as_mut().expect("event stream");
+                        writeln!(stream, "{event}").unwrap();
+                        stream.flush().unwrap();
+                        sent_tx.send(()).unwrap();
+                    }
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(500)))
+                            .unwrap();
+                        let mut line = String::new();
+                        BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line)
+                            .unwrap();
+                        let window = json!({"id":1,"app_id":"obsidian","title":*current_peer.lock().unwrap(),"workspace_id":1,"pid":42,"is_focused":true,"is_xwayland":false});
+                        let reply = match line.trim() {
+                            "\"Workspaces\"" => {
+                                json!({"Ok":{"Workspaces":[{"id":1,"output":"test","is_focused":true}]}})
+                            }
+                            "\"Windows\"" => json!({"Ok":{"Windows":[window]}}),
+                            "\"FocusedWindow\"" => json!({"Ok":{"FocusedWindow":window}}),
+                            "\"FocusedOutput\"" => json!({"Ok":{"FocusedOutput":{"name":"test"}}}),
+                            "\"Layers\"" => json!({"Ok":{"Layers":[]}}),
+                            "\"EventStream\"" => {
+                                writeln!(stream, "{}", json!({"Ok":"Handled"})).unwrap();
+                                event_stream = Some(stream);
+                                continue;
+                            }
+                            other => panic!("unexpected request {other}"),
+                        };
+                        writeln!(stream, "{reply}").unwrap();
+                        stream.flush().unwrap();
+                        replies.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        });
+        let mut client = NiriSessionClient::connect(NiriClientConfig::new(path)).unwrap();
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.on_session_update(SessionUpdate::Snapshot(client.snapshot().unwrap()));
+        dispatched(&mut d);
+        let target_id = if background { 2 } else { 1 };
+        let event = json!({"WindowOpenedOrChanged":{"window":{"id":target_id,"app_id":"obsidian","title":title,"workspace_id":1,"pid":42,"is_focused":false,"is_xwayland":false}}});
+        events_tx.send(Some(event)).unwrap();
+        sent_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let drain = |client: &mut NiriSessionClient, d: &mut Daemon| {
+            let end = Instant::now() + Duration::from_millis(50);
+            let mut seen = 0;
+            while Instant::now() < end {
+                if let Some(update) = client.next_update().unwrap() {
+                    if matches!(&update, SessionUpdate::WindowOpenedOrChanged(w) if w.id == target_id)
+                    {
+                        seen += 1;
+                    }
+                    d.on_session_update(update);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            seen
+        };
+        assert_eq!(drain(&mut client, &mut d), 1);
+        if !background {
+            *current.lock().unwrap() = title.into();
+            events_tx.send(Some(json!({"WindowOpenedOrChanged":{"window":{"id":1,"app_id":"obsidian","title":title,"workspace_id":1,"pid":42,"is_focused":true,"is_xwayland":false}}}))).unwrap();
+            sent_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(drain(&mut client, &mut d), 1);
+            assert_eq!(
+                client
+                    .snapshot()
+                    .unwrap()
+                    .focused_window
+                    .unwrap()
+                    .title
+                    .as_deref(),
+                Some(title)
+            );
+        }
+        let mut checks = 0;
+        let result = d.learn_with_focus(|window, deadline| {
+            checks += 1;
+            client.learning_focus_current(window, deadline)
+        });
+        let reads = d.clipboard.primary_reads;
+        let stores = d.store.learned_phrases().unwrap().len();
+        let repeated =
+            d.learn_with_focus(|window, deadline| client.learning_focus_current(window, deadline));
+        let repeated_counts = (
+            d.clipboard.primary_reads,
+            d.store.learned_phrases().unwrap().len(),
+        );
+        events_tx.send(None).unwrap();
+        peer.join().unwrap();
+        assert_eq!(repeated_counts, (reads, stores));
+        if background {
+            assert!(matches!(
+                result.as_wire(),
+                ControlResponseWire::Success { .. }
+            ));
+            assert_eq!((checks, reads, stores), (2, 1, 1));
+        } else {
+            assert_eq!((checks, reads, stores), (0, 0, 0), "focus loss: {title}");
+            assert!(matches!(
+                result.as_wire(),
+                ControlResponseWire::Error { .. }
+            ));
+        }
+        assert!(matches!(
+            repeated.as_wire(),
+            ControlResponseWire::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn test_ac4_unchanged_focus_loss_cannot_be_reversed() {
+        ac4_peer_case("Notes", false);
+    }
+
+    #[test]
+    fn test_ac4_suffix_focus_loss_cannot_be_reversed() {
+        ac4_peer_case("Notes *", false);
+    }
+
+    #[test]
+    fn test_ac4_prefix_focus_loss_cannot_be_reversed() {
+        ac4_peer_case("*Notes", false);
+    }
+
+    #[test]
+    fn test_ac4_unrelated_unfocused_window_control() {
+        ac4_peer_case("Other", true);
+    }
+
+    #[test]
+    fn test_ac1_overlay_removal_retains_learning() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        let overlay = LayerSurfaceInfo {
+            namespace: "vold-overlay".into(),
+            output: "test".into(),
+            interactivity: LayerInteractivity::None,
+        };
+        d.on_session_update(SessionUpdate::LayersChanged(vec![overlay]));
+        dispatched(&mut d);
+        d.on_session_update(SessionUpdate::LayersChanged(vec![]));
+        assert!(matches!(
+            d.learn_with_focus(|_, _| true).as_wire(),
+            ControlResponseWire::Success { .. }
+        ));
+    }
+    #[test]
+    fn test_ac2_dirty_title_retains_learning() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched(&mut d);
+        let mut window = d.session.snapshot().focused_window.unwrap();
+        window.title = Some("Notes *".into());
+        d.on_session_update(SessionUpdate::WindowOpenedOrChanged(window));
+        assert!(matches!(
+            d.learn_with_focus(|_, _| true).as_wire(),
+            ControlResponseWire::Success { .. }
+        ));
+    }
+    #[test]
+    fn test_ac3_offline_learn_reports_fixed_failure() {
+        let dir = temp_dir("ac3-notify");
+        fs::create_dir_all(&dir).unwrap();
+        let notifier = dir.join("notify-send");
+        fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NOTIFY_CAPTURE\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&notifier, fs::Permissions::from_mode(0o700)).unwrap();
+        let capture = dir.join("capture");
+        let out = Command::new(env!("CARGO_BIN_EXE_voldctl"))
+            .args(["--runtime-dir"])
+            .arg(&dir)
+            .arg("learn")
+            .env("HOME", &dir)
+            .env("PATH", &dir)
+            .env("NOTIFY_CAPTURE", &capture)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("NIRI_SOCKET")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("DAEMON_OFFLINE"));
+        let args = fs::read_to_string(&capture).unwrap_or_default();
+        assert!(args.lines().any(|line| line == "Correction not confirmed"));
+    }
+
+    #[test]
+    fn control_unchanged_candidate_stores_once_and_undoes() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched(&mut d);
+        let before = d.clipboard.regular_reads;
+        let mut checks = 0;
+        assert!(matches!(
+            d.learn_with_focus(|_, _| {
+                checks += 1;
+                true
+            })
+            .as_wire(),
+            ControlResponseWire::Success { .. }
+        ));
+        assert_eq!(checks, 2);
+        assert_eq!(d.clipboard.offers, 2);
+        assert_eq!(d.clipboard.primary_reads, 1);
+        assert_eq!(d.clipboard.regular_reads, before);
+        assert_eq!(
+            d.store.learned_phrases().unwrap(),
+            vec![("blue berry".into(), "blueberry".into())]
+        );
+        assert!(matches!(
+            d.learn_with_focus(|_, _| true).as_wire(),
+            ControlResponseWire::Error { .. }
+        ));
+        assert!(d.store.undo_learned_phrase().unwrap());
+        assert!(d.store.learned_phrases().unwrap().is_empty());
+    }
+
+    fn private_peer_notification(success: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = temp_dir(if success {
+            "ac3-success"
+        } else {
+            "ac3-failure"
+        });
+        fs::create_dir_all(&dir).unwrap();
+        let listener = vold::ipc::bind_private_socket(&dir.join("ctl.sock")).unwrap();
+        let response = if success {
+            ControlResponseWire::Success {
+                ok: true,
+                state: State::Idle,
+                utterance_id: None,
+                data: None,
+            }
+        } else {
+            ControlResponseWire::Error {
+                ok: false,
+                code: "LEARN_DISABLED".into(),
+                exit_code: 1,
+                message: "Learning is disabled".into(),
+            }
+        };
+        let response =
+            serde_json::to_string(&vold_contract::ControlResponse::try_from(response).unwrap())
+                .unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["cmd"],
+                "learn"
+            );
+            writeln!(stream, "{response}").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+        });
+        let notifier = dir.join("notify-send");
+        fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NOTIFY_CAPTURE\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&notifier, fs::Permissions::from_mode(0o700)).unwrap();
+        let capture = dir.join("capture");
+        let out = Command::new(env!("CARGO_BIN_EXE_voldctl"))
+            .arg("--runtime-dir")
+            .arg(&dir)
+            .arg("learn")
+            .env("HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("PATH", &dir)
+            .env("NOTIFY_CAPTURE", &capture)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("NIRI_SOCKET")
+            .output()
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(out.status.code(), Some(if success { 0 } else { 1 }));
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], success);
+        if !success {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("LEARN_DISABLED"));
+        }
+        let args = fs::read_to_string(&capture).unwrap_or_default();
+        let expected = if success {
+            "Correction saved"
+        } else {
+            "Correction not confirmed"
+        };
+        assert!(args.lines().any(|line| line == expected));
+    }
+    #[test]
+    fn test_ac3_success_notification_from_private_peer() {
+        private_peer_notification(true);
+    }
+    #[test]
+    fn test_ac3_failure_notification_from_private_peer() {
+        private_peer_notification(false);
+    }
+}

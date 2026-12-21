@@ -1546,7 +1546,7 @@ mod primary_metadata_tests {
             "/../../packaging/void/niri/vold.kdl"
         ));
         assert!(config.contains("[learning]\nenabled = false"));
-        assert!(niri.contains("// Mod+Alt+L { spawn \"voldctl\" \"learn\"; }"));
+        assert!(niri.contains("// Super+Alt+T { spawn \"voldctl\" \"learn\"; }"));
     }
 
     #[test]
