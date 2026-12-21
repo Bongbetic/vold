@@ -4,12 +4,15 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
+import sys
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = ROOT / 'acceptance/release/package.py'
@@ -156,3 +159,76 @@ class ReleaseAcceptance(unittest.TestCase):
         with redirect_stdout(out), self.assertRaises(subprocess.TimeoutExpired):
             pkg.run_regression(runner=timeout)
         self.assertEqual(out.getvalue(), '')
+
+    def test_ac1_app_assets_use_versioned_cache(self):
+        script = (ROOT / 'scripts/setup-vold.sh').read_text()
+        self.assertTrue('APP_CACHE_DIR="${CACHE_DIR}/app/${VOLD_PKGVER}"' in script, "app cache must be version-specific")
+        app_step = script.split('# Step 2/6', 1)[1].split('# Step 3/6', 1)[0]
+        self.assertIn('mkdir -p "$APP_CACHE_DIR"', app_step)
+        self.assertIn('-o "${APP_CACHE_DIR}/${f}"', app_step)
+        self.assertIn('cd "$APP_CACHE_DIR"', app_step)
+        self.assertIn('-R "$APP_CACHE_DIR"', app_step)
+        self.assertNotIn('$CACHE_DIR/app', app_step)
+
+    def test_ac2_rejects_reindexed_wrong_installed_size(self):
+        pkg = module(self)
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            stage, repo = self.fixture(Path(tmp))
+            archive = repo / ASSETS[0]
+            raw = subprocess.run(['zstd', '-q', '-d', '-c', str(archive)], check=True,
+                                 stdout=subprocess.PIPE).stdout
+            rebuilt = io.BytesIO()
+            with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as original, \
+                 tarfile.open(fileobj=rebuilt, mode='w') as replacement:
+                for item in original:
+                    data = original.extractfile(item).read()
+                    if item.name.removeprefix('./') == 'props.plist':
+                        props = plistlib.loads(data)
+                        self.assertEqual(props['installed_size'], len((stage / 'usr/bin/vold').read_bytes()))
+                        props['installed_size'] = 99
+                        data = plistlib.dumps(props, sort_keys=True)
+                        item.size = len(data)
+                    replacement.addfile(item, io.BytesIO(data))
+            compressed = subprocess.run(['zstd', '-q', '-c'], input=rebuilt.getvalue(),
+                                        stdout=subprocess.PIPE, check=True).stdout
+            archive.write_bytes(compressed)
+            (repo / ASSETS[1]).unlink()
+            subprocess.run(['xbps-rindex', '-a', str(archive)], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            (repo / ASSETS[2]).write_text(''.join(
+                hashlib.sha256((repo / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+                for name in ASSETS[:2]))
+            with self.assertRaises(ValueError):
+                pkg.verified_bundle_bytes(repo, stage)
+
+    def test_ac3_missing_required_suite_is_rejected(self):
+        pkg = module(self)
+        sys.path.insert(0, str(ROOT / 'acceptance/recovery'))
+        import check
+        valid = json.dumps({'complete': True, 'cases': {'adapter': 'pass', 'workspace': 'pass'}})
+        def runner(*args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, valid)
+        def results(files):
+            def walk(suite):
+                for item in suite:
+                    if isinstance(item, unittest.TestSuite):
+                        yield from walk(item)
+                    else:
+                        yield item.id()
+            return {name: 'pass' for i in range(len(files))
+                    for name in walk(unittest.defaultTestLoader.loadTestsFromModule(sys.modules['selected_' + str(i)]))}
+        original_glob = Path.glob
+        def glob_without(missing):
+            def filtered(path, pattern):
+                found = original_glob(path, pattern)
+                if path == ROOT / 'acceptance/release' and pattern == 'test_*.py':
+                    return (item for item in found if item.name != missing)
+                return found
+            return filtered
+        for missing in ('test_package.py', 'test_verifier.py'):
+            with self.subTest(missing=missing), mock.patch.object(Path, 'glob', glob_without(missing)), \
+                 mock.patch.object(check, 'run_python', side_effect=results):
+                out = io.StringIO()
+                with redirect_stdout(out), self.assertRaises(ValueError):
+                    pkg.run_regression(runner=runner)
+                self.assertEqual(out.getvalue(), '')

@@ -76,6 +76,8 @@ def verified_bundle_bytes(repo, stage):
         actual = {k: v for k, v in files.items() if k not in ('props.plist', 'files.plist')}
         if not expected or actual != expected:
             raise ValueError('package payload mismatch')
+        if type(props['installed_size']) is not int or props['installed_size'] != sum(len(data) for _, data in expected.values()):
+            raise ValueError('package installed size mismatch')
         if set(manifest) != {'files', 'dirs'}:
             raise ValueError('unexpected manifest entries')
         directories = set()
@@ -140,6 +142,8 @@ def run_regression(runner=_run):
     sys.path.insert(0, str(recovery))
     import check
     files = sorted((ROOT / 'acceptance/release').glob('test_*.py'))
+    if {path.name for path in files} != {'test_package.py', 'test_verifier.py'} or len(files) != 2:
+        raise ValueError('required release suites missing or unexpected')
     sys.path.insert(0, str(ROOT / 'acceptance/release'))
     expected = set()
     for i, path in enumerate(files):
@@ -153,7 +157,11 @@ def run_regression(runner=_run):
                     yield from walk(item)
                 else:
                     yield item.id()
-        expected.update(walk(unittest.defaultTestLoader.loadTestsFromModule(mod)))
+        suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+        cases = list(walk(suite))
+        if not cases or len(cases) != len(set(cases)) or expected.intersection(cases):
+            raise ValueError('empty or duplicate release suite')
+        expected.update(cases)
     package = check.run_python([str(path) for path in files])
     if not expected or set(package) != expected:
         raise ValueError('package suite incomplete')
