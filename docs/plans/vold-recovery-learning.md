@@ -235,7 +235,7 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 ### Ticket T6: Apply and undo learned phrases
 - Labels: ticket, ready-for-agent
 - Blocked by: T5
-- Touches: literal:crates/vold/src/daemon.rs, literal:crates/vold/src/bin/vold.rs, literal:crates/vold/src/bin/voldctl.rs, literal:crates/vold/src/store/mod.rs, literal:crates/vold/src/store/sqlite.rs, literal:crates/vold/src/cleanup/engine.rs, literal:crates/vold/src/cleanup/rules.rs, literal:crates/vold/src/pipeline/daemon.rs, literal:crates/vold-contract/src/lib.rs, literal:crates/vold/tests/store.rs, literal:crates/vold/tests/pipeline.rs, literal:crates/vold/tests/desktop_integration.rs, literal:README.md, literal:docs/context.md
+- Touches: literal:crates/vold/src/config.rs, literal:crates/vold/src/daemon.rs, literal:crates/vold/src/bin/vold.rs, literal:crates/vold/src/bin/voldctl.rs, literal:crates/vold/src/store/mod.rs, literal:crates/vold/src/store/sqlite.rs, literal:crates/vold/src/cleanup/engine.rs, literal:crates/vold/src/cleanup/rules.rs, literal:crates/vold/src/pipeline/daemon.rs, literal:crates/vold-contract/src/lib.rs, literal:crates/vold/tests/store.rs, literal:crates/vold/tests/pipeline.rs, literal:crates/vold/tests/desktop_integration.rs, literal:README.md, literal:docs/context.md
 - Method: tdd
 - Verification: cargo test --offline --locked -p vold --features native-capture -- --test-threads=1
 - Review depth: deep (security, data, api)
@@ -245,6 +245,7 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 
 **Required verification**
 - Reuse the two failing desktop integration tests from the preserved 62-T6-a1 worktree. Run the strict JUnit gate on desktop_integration.rs, pipeline.rs and store.rs. Keep cleanup.rs unchanged and run it through the full native-capture verification command. Report ignored hardware tests separately.
+- After the failing-test gate, reuse the in-scope implementation from preserved 66-T6-a1. In config.rs, reproduce the enabled learning round-trip failure with a regression test before fixing the TOML writer. Verify atomic save and reload with learning enabled and disabled, an unrelated settings update while enabled, and the disabled default for older files without a learning section. Preserve validation, private permissions and unrelated settings. Use temporary fixtures only.
 - Exercise AC-12 on both cleanup paths using the selected integration files and inline module tests in the listed cleanup sources. Retain the full workspace and hardware qualification requirements in T7.
 
 **Out of Scope**
