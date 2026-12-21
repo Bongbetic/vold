@@ -219,6 +219,15 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 **Scope**
 - Opt in via config and example Niri shortcut invoking voldctl learn. Hold only the last ordinary PASTE_DISPATCHED result (dispatch does not prove insertion) in volatile memory for 60 seconds. Clear on new capture, focus change, lock, expiry or use. Track primary-offer generations without reading content. Reject changed offers during reads, reconnects and uncertain focus. Read fresh Wayland primary selection only on shortcut with deadline, byte limit and same eligible focus before and after. Require full passage with at least one unchanged word on either side of a unique contiguous substitution of 1–8 words per side (128 bytes each maximum), rejecting repeated ambiguous anchors. Never read regular clipboard or send text in arguments. Return text-free outcome.
 
+**Required verification**
+- Reuse the listed public tests from preserved candidate 10d77659e9e1e707898aa45d6df861ec8d3f8207. Establish genuine AC-9 and AC-10 failures on the plan baseline before restoring the listed source and configuration files. Keep prior privacy and persistence coverage. Use separate workspace builds for baseline, reproduction and candidate.
+- Reproduce the blocked write in a private Wayland module fixture before fixing it. During primary-selection processing, dispatch a regular clipboard Send with 65,537 synthetic bytes to a pipe whose reader stays open without draining. Ensure the payload exceeds available pipe space. Bound the fixture independently so a regression cannot hang verification. Do not access the user's clipboard.
+- Keep the Wayland event loop responsive on both data-control backends. A stalled regular transfer must not extend the existing 150 ms learning deadline. Use bounded nonblocking or independently managed writes, limit queued work and release descriptors on completion, cancellation, timeout and reader disconnect. Verify that a healthy reader receives the entire payload and subsequent requests succeed. On learning timeout, store nothing and disclose no text.
+- Correct the commented opt-in Niri example to Mod+Alt+L invoking voldctl learn. Verify the example and preserve the disabled default. Run the complete ticket verification and independent review.
+
+**Out of Scope**
+- Limit new changes relative to the preserved candidate to clipboard write handling, the example shortcut and directly related regression tests within Touches. Leave the live desktop, installed bindings, model selection and T6–T7 unchanged.
+
 **Acceptance Criteria**
 - [ ] AC-9: An eligible selection persists only one normalized changed phrase and replacement in private SQLite across restart, without storing the passage.
 - [ ] AC-10: Disabled, expired, sensitive, command, terminal, changed-focus, stale, unrelated or ambiguous selections leave no learned data or raw text in logs, events or history from learning.
