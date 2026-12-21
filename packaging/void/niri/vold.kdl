@@ -4,7 +4,7 @@ binds {
     Mod+Shift+V { spawn "voldctl" "toggle"; }
     Mod+Alt+V   { spawn "voldctl" "command" "--draft"; }
     Mod+Alt+C   { spawn "voldctl" "command" "--from-clipboard"; }
-    // Mod+Alt+L { spawn "voldctl" "learn"; } // Enable learning in config first.
+    // Super+Alt+T { spawn "voldctl" "learn"; } // Enable learning in config first.
     Mod+Escape  { spawn "voldctl" "cancel"; }
 }
 layer-rule {
