@@ -262,7 +262,7 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 ### Ticket T7: Exercise combined recovery and learning
 - Labels: ticket, ready-for-agent
 - Blocked by: T6
-- Touches: literal:acceptance/recovery/check.py, literal:acceptance/recovery/test_check.py, literal:acceptance/recovery/journey.py, literal:acceptance/m3/harness.py
+- Touches: literal:acceptance/recovery/check.py, literal:acceptance/recovery/test_check.py, literal:acceptance/recovery/journey.py, literal:acceptance/m3/harness.py, literal:crates/vold/src/bin/vold.rs, literal:crates/vold/src/cleanup/engine.rs, literal:crates/vold/src/cleanup/rules.rs, literal:crates/vold/src/config.rs, literal:crates/vold/src/daemon.rs, literal:crates/vold/src/delivery/mod.rs, literal:crates/vold/src/delivery/wayland.rs, literal:crates/vold/src/ipc/control.rs, literal:crates/vold/src/ipc/events.rs, literal:crates/vold/src/pipeline/daemon.rs, literal:crates/vold/src/pipeline/stage.rs, literal:crates/vold/src/session/niri.rs, literal:crates/vold/src/store/sqlite.rs, literal:crates/vold/src/supervision/asr.rs, literal:crates/vold/src/supervision/asr_launch.rs, literal:crates/vold/src/supervision/llama.rs, literal:crates/vold/tests/desktop_integration.rs, literal:crates/vold/tests/pipeline.rs, literal:crates/vold/tests/store.rs
 - Method: tdd
 - Verification: python3 -m unittest discover -s acceptance/recovery
 - Review depth: standard
