@@ -13,6 +13,7 @@ use std::path::Path;
 #[serde(default)]
 pub struct VoldConfig {
     pub general: GeneralConfig,
+    pub learning: LearningConfig,
     pub hardware: HardwareConfig,
     pub asr: AsrConfig,
     pub cleanup_llm: CleanupLlmConfig,
@@ -20,6 +21,12 @@ pub struct VoldConfig {
     pub privacy: PrivacyConfig,
     pub ui: UiConfig,
     pub profiles: ProfilesConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LearningConfig {
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +262,7 @@ impl Default for ProfilesConfig {
 #[serde(default)]
 struct RawVoldConfig {
     general: GeneralConfig,
+    learning: LearningConfig,
     hardware: HardwareConfig,
     asr: AsrConfig,
     cleanup_llm: CleanupLlmConfig,
@@ -269,6 +277,7 @@ impl VoldConfig {
         let raw: RawVoldConfig = toml::from_str(input).map_err(|e| e.to_string())?;
         Ok(Self {
             general: raw.general,
+            learning: raw.learning,
             hardware: raw.hardware,
             asr: raw.asr,
             cleanup_llm: raw.cleanup_llm,

@@ -5,6 +5,9 @@ max_utterance_sec = 120
 idle_unload_sec = 600
 history_enabled = false
 
+[learning]
+enabled = false
+
 [hardware]
 cuda_device = "0"
 

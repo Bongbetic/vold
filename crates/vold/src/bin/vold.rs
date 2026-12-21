@@ -496,47 +496,66 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     #[cfg(feature = "native-capture")]
     let mut last_level_emit: Option<Instant> = None;
     let mut paste_deadline: Option<Instant> = None;
+    let mut last_loop = Instant::now();
+    let mut last_boot = boot_time();
+    let mut learning_clipboard_ready = true;
 
     while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
-        let _ = daemon.clipboard.pump_nonblocking();
+        let now = Instant::now();
+        let boot = boot_time();
+        let elapsed = now.saturating_duration_since(last_loop);
+        if elapsed > Duration::from_secs(2)
+            || match (last_boot, boot) { (Some(a), Some(b)) => b.saturating_sub(a).saturating_sub(elapsed) > Duration::from_secs(1), _ => true }
+        { daemon.clear_learning(); }
+        last_loop = now;
+        last_boot = boot;
+        daemon.expire_learning(now);
+        if daemon.clipboard.pump_nonblocking().is_err() { daemon.clear_learning(); }
         let _ = daemon.events.accept_subscribers();
-        dispatch_control_once(
-            &ctl_server,
-            &mut daemon,
-            |daemon, (wl_display, niri_sock, x11_display)| {
+        dispatch_control_once(&ctl_server, &mut daemon, &mut niri_client, learning_clipboard_ready,
+            |daemon, niri_client, (wl_display, niri_sock, x11_display)| {
                 if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
                     std::env::set_var("DISPLAY", &disp);
                 }
                 if !wl_display.is_empty() {
                     std::env::set_var("WAYLAND_DISPLAY", &wl_display);
-                    if let Ok(new_clip) = WaylandClipboardAdapter::connect() {
-                        daemon.clipboard = new_clip;
-                    }
+                    learning_clipboard_ready = match WaylandClipboardAdapter::connect() {
+                        Ok(new_clip) => { daemon.clipboard = new_clip; true },
+                        Err(_) => false,
+                    };
                 }
+                *niri_client = None;
+                daemon.on_session_update(vold::session::SessionUpdate::SessionDisconnected);
                 if !niri_sock.is_empty() {
                     std::env::set_var("NIRI_SOCKET", &niri_sock);
                     let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
                     cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
-                        Some(Duration::from_millis(
-                            daemon.config.privacy.layer_poll_interval_ms,
-                        ))
-                    } else {
-                        None
-                    };
+                        Some(Duration::from_millis(daemon.config.privacy.layer_poll_interval_ms))
+                    } else { None };
                     if let Ok(client) = NiriSessionClient::connect(cfg) {
                         daemon.session = client.cache().clone();
-                        niri_client = Some(client);
+                        *niri_client = Some(client);
                     }
                 }
-            },
-        );
+            });
+        let mut session_failed = false;
         if let Some(client) = niri_client.as_mut() {
-            while let Ok(Some(update)) = client.next_update() {
-                daemon.on_session_update(update);
+            loop {
+                match client.next_update() {
+                    Ok(Some(update)) => daemon.on_session_update(update),
+                    Ok(None) => break,
+                    Err(_) => { daemon.clear_learning(); session_failed = true; break; }
+                }
             }
-            if let Ok(Some(update)) = client.poll_layers_if_due(Instant::now()) {
-                daemon.on_session_update(update);
+            match client.poll_layers_if_due(Instant::now()) {
+                Ok(Some(update)) => daemon.on_session_update(update),
+                Ok(None) => {},
+                Err(_) => { daemon.clear_learning(); session_failed = true; },
             }
+        }
+        if session_failed {
+            niri_client = None;
+            daemon.on_session_update(vold::session::SessionUpdate::SessionDisconnected);
         }
         if let Some(source) = ptt.as_mut() {
             while let Ok(Some(ev)) = source.next_event() {
@@ -554,6 +573,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         }
                     }
                     PttEvent::DeviceDisconnected | PttEvent::WakeFromSuspend => {
+                        daemon.clear_learning();
                         let _ = daemon.policy.handle_wake_from_suspend();
                     }
                     PttEvent::DeviceRecovered => {
@@ -959,18 +979,53 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     Ok(())
 }
 
+fn boot_time() -> Option<std::time::Duration> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // CLOCK_BOOTTIME includes suspend, unlike Rust's monotonic Instant on Linux.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 || time.tv_sec < 0 || time.tv_nsec < 0 {
+        return None;
+    }
+    Some(std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
+struct LearningControl<'a, C, T, E, F> {
+    daemon: &'a mut vold::daemon::DesktopDaemon<C, T, E>,
+    verify: F,
+}
+
+impl<C, T, E, F> vold::ipc::ControlHandler for LearningControl<'_, C, T, E, F>
+where
+    C: vold::delivery::ClipboardAdapter,
+    T: vold::delivery::DirectTyper,
+    E: vold::ipc::EventSink,
+    F: FnMut(&vold::session::WindowInfo, std::time::Instant) -> bool,
+{
+    fn handle_request(&mut self, request: vold_contract::ControlRequest) -> vold_contract::ControlResponse {
+        if matches!(request.as_wire(), vold_contract::ControlRequestWire::Learn {}) {
+            self.daemon.learn_with_focus(&mut self.verify)
+        } else {
+            vold::ipc::ControlHandler::handle_request(self.daemon, request)
+        }
+    }
+}
+
 fn dispatch_control_once<C, T, E>(
     server: &vold::ipc::ControlServer,
     daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
-    apply: impl FnOnce(&mut vold::daemon::DesktopDaemon<C, T, E>, (String, String, Option<String>)),
+    niri_client: &mut Option<vold::session::NiriSessionClient>,
+    clipboard_ready: bool,
+    apply: impl FnOnce(&mut vold::daemon::DesktopDaemon<C, T, E>, &mut Option<vold::session::NiriSessionClient>, (String, String, Option<String>)),
 ) where
     C: vold::delivery::ClipboardAdapter,
     T: vold::delivery::DirectTyper,
     E: vold::ipc::EventSink,
 {
-    let _ = server.poll_once(daemon);
+    let verify = |window: &vold::session::WindowInfo, deadline| {
+        clipboard_ready && niri_client.as_ref().is_some_and(|client| client.learning_focus_current(window, deadline))
+    };
+    let _ = server.poll_once(&mut LearningControl { daemon, verify });
     if let Some(change) = daemon.take_pending_attach() {
-        apply(daemon, change);
+        apply(daemon, niri_client, change);
     }
 }
 
@@ -1361,6 +1416,7 @@ mod dispatch_tests {
                 client.set_nonblocking(false).unwrap();
             }
             let mut apply = |daemon: &mut vold::daemon::DesktopDaemon<_, _, _>,
+                             _client: &mut Option<vold::session::NiriSessionClient>,
                              change: (String, String, Option<String>)| {
                 applied.push(change.0.clone());
                 daemon.session =
@@ -1379,7 +1435,7 @@ mod dispatch_tests {
                         popup_focus_identifiable: false,
                     });
             };
-            dispatch_control_once(&server, &mut daemon, &mut apply);
+            dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
             assert_eq!(daemon.session.snapshot().focused_output, "first");
             let mut response = Vec::new();
             first_client.read_to_end(&mut response).unwrap();
@@ -1388,7 +1444,7 @@ mod dispatch_tests {
                 parsed.as_wire(),
                 vold_contract::ControlResponseWire::Success { ok: true, .. }
             ));
-            dispatch_control_once(&server, &mut daemon, &mut apply);
+            dispatch_control_once(&server, &mut daemon, &mut None, true, &mut apply);
             assert_eq!(daemon.session.snapshot().focused_output, if is_toggle { "first" } else { "second" });
             response.clear();
             second_client.read_to_end(&mut response).unwrap();

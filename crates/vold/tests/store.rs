@@ -106,3 +106,18 @@ fn v11_dict_add_with_case_persists_flag() {
     assert_eq!(list.len(), 1);
     assert!(!list[0].case_insensitive);
 }
+
+#[test]
+fn test_ac9_private_learned_table_survives_restart() {
+    let (dir, path) = temp_db_path("learn-ac9");
+    drop(SqliteStore::open(&path).unwrap());
+    drop(SqliteStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'learned_phrases'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    drop(conn);
+    let _ = fs::remove_dir_all(dir);
+}
