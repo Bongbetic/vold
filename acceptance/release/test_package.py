@@ -232,3 +232,62 @@ class ReleaseAcceptance(unittest.TestCase):
                 with redirect_stdout(out), self.assertRaises(ValueError):
                     pkg.run_regression(runner=runner)
                 self.assertEqual(out.getvalue(), '')
+
+    def test_ac4_rejects_trailing_archives_and_accepts_padding(self):
+        pkg = module(self)
+        for target in ASSETS[:2]:
+            with self.subTest(target=target), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+                stage, repo = self.fixture(Path(tmp))
+                path = repo / target
+                raw = subprocess.run(['zstd', '-q', '-d', '-c', str(path)], check=True, stdout=subprocess.PIPE).stdout
+                def write_raw(data):
+                    path.write_bytes(subprocess.run(['zstd', '-q', '-c'], input=data, check=True, stdout=subprocess.PIPE).stdout)
+                    if target == ASSETS[0]:
+                        (repo / ASSETS[1]).unlink()
+                        subprocess.run(['xbps-rindex', '-a', str(path)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    (repo / ASSETS[2]).write_text(''.join(hashlib.sha256((repo / name).read_bytes()).hexdigest() + '  ' + name + '\n' for name in ASSETS[:2]))
+                write_raw(raw + bytes(1024))
+                pkg.verified_bundle_bytes(repo, stage)
+                extra = io.BytesIO()
+                with tarfile.open(fileobj=extra, mode='w') as tar:
+                    info = tarfile.TarInfo('hidden'); info.size = 1
+                    tar.addfile(info, io.BytesIO(b'x'))
+                with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as parsed:
+                    list(parsed)
+                    end = parsed.offset
+                write_raw(raw[:end] + bytes(512))
+                with self.assertRaises(ValueError):
+                    pkg.verified_bundle_bytes(repo, stage)
+                write_raw(raw + extra.getvalue())
+                with self.assertRaises(ValueError):
+                    pkg.verified_bundle_bytes(repo, stage)
+
+    def test_ac5_timeout_reaps_owned_nested_sessions(self):
+        import time
+        pkg = module(self)
+        for inherited in (False, True, "early_exit"):
+            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+                marker = Path(tmp) / 'pid'
+                child = ("import os,time; open(%r,'w').write(str(os.getpid())); "
+                         "time.sleep(3)" % str(marker))
+                outer = ("import sys; sys.path.insert(0,%r); import check; "
+                         "check.gate_command([sys.executable,'-c',%r], timeout=20)" %
+                         (str(ROOT / 'acceptance/recovery'), child))
+                if inherited == "early_exit":
+                    outer = ("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r], start_new_session=True); "
+                             "time.sleep(0.3)" % child)
+                elif inherited:
+                    outer = ("import subprocess,sys; subprocess.Popen([sys.executable,'-c',%r], start_new_session=True); "
+                             "import time; time.sleep(30)" % outer)
+                unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
+                try:
+                    started = time.monotonic()
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        pkg._run([sys.executable, '-c', outer], timeout=1)
+                    self.assertLess(time.monotonic() - started, 2.5, 'cleanup exceeded deadline')
+                    self.assertTrue(marker.exists(), 'fixture child did not start')
+                    pid = int(marker.read_text())
+                    self.assertFalse(Path('/proc', str(pid)).exists(), 'owned child remains after timeout')
+                    self.assertIsNone(unrelated.poll())
+                finally:
+                    unrelated.kill(); unrelated.wait(timeout=2)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline release bundle checks and regression adapter."""
 import hashlib
+import ctypes
+import time
 import io
 import json
 import os
@@ -16,6 +18,7 @@ import xml.etree.ElementTree as ET
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
+ENTRY = Path(__file__).resolve()
 ASSETS = ('vold-1.2.0_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
 
 
@@ -31,6 +34,9 @@ def _archive(path):
                 or member.uid != 0 or member.gid != 0 or member.mode & ~0o777):
                 raise ValueError('invalid archive member')
             members[name] = (member.mode, archive.extractfile(member).read())
+    end = archive.offset
+    if len(raw) < end + 1024 or any(raw[end:]):
+        raise ValueError('invalid archive termination')
     return members
 
 
@@ -117,22 +123,63 @@ def _unique(pairs):
     return result
 
 
+def _supervise(command, timeout):
+    # Isolate subreaper state in this short-lived process, not the caller.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), 'cannot enable child subreaper')
+    with tempfile.TemporaryFile(mode='w+t') as out, tempfile.TemporaryFile(mode='w+t') as err:
+        proc = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True)
+        deadline = time.monotonic() + timeout
+        try:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not pid:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                children = Path('/proc/self/task', str(os.getpid()), 'children').read_text().split()
+                for child in children:
+                    try:
+                        os.kill(int(child), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                while True:
+                    try:
+                        pid, _ = os.waitpid(-1, os.WNOHANG)
+                    except ChildProcessError:
+                        pid = 0
+                        break
+                    if not pid:
+                        break
+                if not Path('/proc/self/task', str(os.getpid()), 'children').read_text().strip():
+                    print(json.dumps({'timeout': True}))
+                    return
+                time.sleep(0.01)
+            raise RuntimeError('timed out cleaning owned processes')
+        out.seek(0); err.seek(0)
+        print(json.dumps({'returncode': proc.returncode, 'stdout': out.read(), 'stderr': err.read()}))
+
+
 def _run(command, **kwargs):
     timeout = kwargs.pop('timeout')
-    proc = subprocess.Popen(command, start_new_session=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, **kwargs)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        raise
-    if proc.returncode:
+    result = subprocess.run([sys.executable, str(ENTRY), '--supervise', json.dumps(command), str(timeout)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
+    if result.returncode:
+        raise ValueError('release supervisor failed')
+    response = json.loads(result.stdout)
+    if response.get('timeout'):
+        raise subprocess.TimeoutExpired(command, timeout)
+    if response['returncode']:
         raise ValueError('release subprocess failed')
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(command, response['returncode'], response['stdout'], response['stderr'])
 
 
 def run_regression(runner=_run):
@@ -228,7 +275,9 @@ def build():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 2 and sys.argv[1] == 'regression':
+    if len(sys.argv) == 4 and sys.argv[1] == '--supervise':
+        _supervise(json.loads(sys.argv[2]), float(sys.argv[3]))
+    elif len(sys.argv) == 2 and sys.argv[1] == 'regression':
         run_regression()
     elif len(sys.argv) == 2 and sys.argv[1] == 'build':
         build()
