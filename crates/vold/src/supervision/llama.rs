@@ -23,7 +23,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -207,6 +207,10 @@ fn held_fds(generation: &VerifiedGeneration, assets: &[&str]) -> io::Result<Vec<
     }
     Ok(fds)
 }
+#[cfg(test)]
+thread_local! {
+    static MAPS_BARRIER: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+}
 fn verify_maps(pid: u32, fds: &[OwnedFd], assets: &[&str]) -> io::Result<()> {
     let mut expected = HashSet::new();
     for fd in fds {
@@ -220,6 +224,11 @@ fn verify_maps(pid: u32, fds: &[OwnedFd], assets: &[&str]) -> io::Result<()> {
     for (name, fd) in assets.iter().zip(fds) {
         let meta = File::from(fd.try_clone()?).metadata()?;
         names.insert(*name, (meta.dev(), meta.ino()));
+    }
+    #[cfg(test)]
+    if let Some((entered, release)) = MAPS_BARRIER.with(|barrier| barrier.borrow_mut().take()) {
+        let _ = entered.send(());
+        let _ = release.recv_timeout(Duration::from_secs(5));
     }
     for line in fs::read_to_string(format!("/proc/{pid}/maps"))?.lines() {
         let mut parts = line.split_whitespace();
@@ -467,10 +476,11 @@ fn read_startup(
     stderr: &mut std::process::ChildStderr,
     evidence: &mut CudaEvidence,
     deadline: Deadline,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut buf = [0; 8192];
     loop {
-        check_startup_deadline(deadline)?;
+        check_startup_cancel(deadline, cancel)?;
         match stderr.read(&mut buf) {
             Ok(0) => return Err(invalid()),
             Ok(n) => evidence.consume(&buf[..n])?,
@@ -490,9 +500,46 @@ fn check_startup_deadline(deadline: Deadline) -> io::Result<()> {
         Ok(())
     }
 }
+fn check_startup_cancel(deadline: Deadline, cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "llama startup cancelled"));
+    }
+    check_startup_deadline(deadline)
+}
+// A detached verifier has no authority to spawn a process. Keep its single-flight
+// permit until the filesystem operation actually returns, even after cancellation.
+static VERIFY_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+struct VerifyPermit;
+impl Drop for VerifyPermit {
+    fn drop(&mut self) { VERIFY_IN_PROGRESS.store(false, Ordering::Release); }
+}
+fn verify_generation_cancellable(home: &Path, deadline: Deadline, cancel: Option<&AtomicBool>) -> io::Result<VerifiedGeneration> {
+    check_startup_cancel(deadline, cancel)?;
+    if VERIFY_IN_PROGRESS.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "model verification already running"));
+    }
+    let home = home.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _permit = VerifyPermit;
+        let result = ModelStore::production(&home).and_then(|s| s.verified_generation()).map_err(|_| invalid());
+        let _ = tx.send(result);
+    });
+    loop {
+        check_startup_cancel(deadline, cancel)?;
+        let wait = deadline.0.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
+        match rx.recv_timeout(wait) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("model verification lost")),
+        }
+    }
+}
 /// Keeps the trusted model generation and descriptor view until successful reap.
+type ChildRegistry = std::sync::Arc<std::sync::Mutex<(bool, Vec<std::sync::Arc<std::sync::Mutex<std::process::Child>>>, Vec<(u64, std::fs::File, Option<std::fs::File>)>)>>;
+
 pub struct ManagedLlama {
-    child: Option<Child>,
+    child: Option<std::sync::Arc<std::sync::Mutex<Child>>>,
     generation: Option<VerifiedGeneration>,
     fds: Vec<OwnedFd>,
     tree: LlamaTree,
@@ -503,6 +550,16 @@ pub struct ManagedLlama {
 }
 impl ManagedLlama {
     pub fn spawn(home: &Path, runtime: &Path, deadline: Deadline) -> io::Result<Self> {
+        Self::spawn_inner(home, runtime, deadline, None, None)
+    }
+    pub fn spawn_cancellable(home: &Path, runtime: &Path, deadline: Deadline, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::spawn_inner(home, runtime, deadline, Some(cancel), None)
+    }
+    pub fn spawn_cancellable_registered(home: &Path, runtime: &Path, deadline: Deadline, cancel: &AtomicBool, registry: &ChildRegistry) -> io::Result<Self> {
+        Self::spawn_inner(home, runtime, deadline, Some(cancel), Some(registry))
+    }
+    fn spawn_inner(home: &Path, runtime: &Path, deadline: Deadline, cancel: Option<&AtomicBool>, registry: Option<&ChildRegistry>) -> io::Result<Self> {
+        check_startup_cancel(deadline, cancel)?;
         if !home.is_absolute() {
             return Err(invalid());
         }
@@ -512,11 +569,10 @@ impl ManagedLlama {
                 "llama startup deadline",
             ));
         }
-        let generation = ModelStore::production(home)
-            .and_then(|s| s.verified_generation())
-            .map_err(|_| invalid())?;
-        Self::spawn_verified(generation, runtime, deadline)
+        let generation = verify_generation_cancellable(home, deadline, cancel)?;
+        Self::spawn_verified_inner(generation, runtime, deadline, cancel, registry, || {})
     }
+    #[cfg(test)]
     fn spawn_verified(
         generation: VerifiedGeneration,
         runtime: &Path,
@@ -524,12 +580,17 @@ impl ManagedLlama {
     ) -> io::Result<Self> {
         Self::spawn_verified_with_hook(generation, runtime, deadline, || {})
     }
+    #[cfg(test)]
     fn spawn_verified_with_hook(
         generation: VerifiedGeneration,
         runtime: &Path,
         deadline: Deadline,
-        mut after_health: impl FnMut(),
+        after_health: impl FnMut(),
     ) -> io::Result<Self> {
+        Self::spawn_verified_inner(generation, runtime, deadline, None, None, after_health)
+    }
+    fn spawn_verified_inner(generation: VerifiedGeneration, runtime: &Path, deadline: Deadline, cancel: Option<&AtomicBool>, registry: Option<&ChildRegistry>, mut after_health: impl FnMut()) -> io::Result<Self> {
+        check_startup_cancel(deadline, cancel)?;
         if Instant::now() >= deadline.0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -603,7 +664,7 @@ impl ManagedLlama {
             ]);
         }
         // SAFETY: child-only syscalls; all descriptor numbers were prepared in the parent.
-        unsafe {
+        let customize = move |command: &mut Command| unsafe {
             command.pre_exec(move || {
                 libc::umask(0o177);
                 if libc::syscall(
@@ -622,15 +683,16 @@ impl ManagedLlama {
                 }
                 Ok(())
             });
-        }
-        if Instant::now() >= deadline.0 {
+        };
+        if let Err(error) = check_startup_cancel(deadline, cancel) {
             let _ = tree.cleanup();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "llama startup deadline",
-            ));
+            return Err(error);
         }
-        let mut child = match command.spawn() {
+        let child = match registry {
+            Some(registry) => super::ManagedAsr::spawn_registered_custom(registry, &mut command, customize),
+            None => { customize(&mut command); command.spawn().map(|child| std::sync::Arc::new(std::sync::Mutex::new(child))) },
+        };
+        let child = match child {
             Ok(child) => child,
             Err(e) => {
                 let _ = tree.cleanup();
@@ -639,7 +701,7 @@ impl ManagedLlama {
         };
         let mut observed = None;
         let mut unsafe_observation = false;
-        let mut stderr = child.stderr.take();
+        let mut stderr = child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.stderr.take();
         let mut evidence = CudaEvidence::default();
         let ready = (|| -> io::Result<(u64, u64)> {
             if let Some(pipe) = stderr.as_ref() {
@@ -655,7 +717,8 @@ impl ManagedLlama {
                 return Err(invalid());
             }
             loop {
-                if child.try_wait()?.is_some() {
+                check_startup_cancel(deadline, cancel)?;
+                if child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.try_wait()?.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
                         "llama exited",
@@ -668,7 +731,7 @@ impl ManagedLlama {
                     ));
                 }
                 if let Some(pipe) = stderr.as_mut() {
-                    read_startup(pipe, &mut evidence, deadline)?;
+                    read_startup(pipe, &mut evidence, deadline, cancel)?;
                 }
                 let before = match socket_metadata(&socket) {
                     Ok(id) => id,
@@ -686,15 +749,16 @@ impl ManagedLlama {
                     return Err(invalid());
                 }
                 observed = Some(before);
-                let peer = match connect_socket(&socket, deadline.0) {
+                let connect_deadline = if cancel.is_some() { deadline.0.min(Instant::now() + Duration::from_millis(50)) } else { deadline.0 };
+                let peer = match connect_socket(&socket, connect_deadline) {
                     Ok(peer) => peer,
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused || (cancel.is_some() && e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline.0) => {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
-                if peer_identity(&peer, child.id()).is_err() {
+                if peer_identity(&peer, child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.id()).is_err() {
                     unsafe_observation = true;
                     return Err(invalid());
                 }
@@ -711,14 +775,15 @@ impl ManagedLlama {
                     return Err(invalid());
                 }
                 if LlmTransport::new(&endpoint)
-                    .health(deadline)
+                    .health(if cancel.is_some() { Deadline(deadline.0.min(Instant::now() + Duration::from_millis(100))) } else { deadline })
                     .unwrap_or(false)
                 {
                     after_health();
-                    check_startup_deadline(deadline)?;
-                    if child.try_wait()?.is_some()
-                        || !endpoint_parent_matches(&endpoint, &tree.vold)
-                    {
+                    check_startup_cancel(deadline, cancel)?;
+                    if child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.try_wait()?.is_some() {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "llama exited"));
+                    }
+                    if !endpoint_parent_matches(&endpoint, &tree.vold) {
                         unsafe_observation = true;
                         return Err(invalid());
                     }
@@ -729,15 +794,16 @@ impl ManagedLlama {
                             return Err(invalid());
                         }
                     }
-                    verify_maps(child.id(), &fds, assets)?;
+                    let pid = child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.id();
+                    verify_maps(pid, &fds, assets)?;
                     if let Some(pipe) = stderr.as_mut() {
-                        read_startup(pipe, &mut evidence, deadline)?;
+                        read_startup(pipe, &mut evidence, deadline, cancel)?;
                         if !evidence.complete() {
                             std::thread::sleep(Duration::from_millis(10));
                             continue;
                         }
                     }
-                    if child.try_wait()?.is_some() {
+                    if child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.try_wait()?.is_some() {
                         return Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,
                             "llama exited",
@@ -773,7 +839,7 @@ impl ManagedLlama {
                             })
                             .map_err(|_| invalid())?;
                     }
-                    check_startup_deadline(deadline)?;
+                    check_startup_cancel(deadline, cancel)?;
                     return Ok(before);
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -791,13 +857,29 @@ impl ManagedLlama {
                 cleaned: false,
             }),
             Err(error) => {
-                if child.try_wait().ok().flatten().is_none() {
-                    let _ = child.kill();
+                // Observe an already-present endpoint only while its registered owner
+                // is alive; never infer ownership after the child is reaped.
+                if observed.is_none() && !unsafe_observation && endpoint_parent_matches(&endpoint, &tree.vold) {
+                    if let Ok(mut guard) = child.lock() {
+                        if matches!(guard.try_wait(), Ok(None)) {
+                            if let Ok(id) = socket_metadata(&socket) {
+                                if let Ok(peer) = connect_socket(&socket, Instant::now() + Duration::from_millis(10)) {
+                                    if peer_identity(&peer, guard.id()).is_ok()
+                                        && socket_metadata(&socket).ok() == Some(id)
+                                        && endpoint_parent_matches(&endpoint, &tree.vold)
+                                        && matches!(guard.try_wait(), Ok(None))
+                                    {
+                                        observed = Some(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let reaped = child.wait().is_ok();
+                let reaped = super::ManagedAsr::force_reap_child(&child, Instant::now() + Duration::from_millis(500)).is_ok();
                 if reaped {
                     if !unsafe_observation {
-                        let _ = reclaim(&tree.vold, observed);
+                        let _ = reclaim_checked(&endpoint, &tree.vold, observed);
                     }
                     let _ = tree.cleanup();
                 } else {
@@ -816,7 +898,7 @@ impl ManagedLlama {
     }
     pub(crate) fn exited(&mut self) -> io::Result<bool> {
         match self.child.as_mut() {
-            Some(child) => Ok(child.try_wait()?.is_some()),
+            Some(child) => Ok(child.lock().map_err(|_| io::Error::other("child lock poisoned"))?.try_wait()?.is_some()),
             None => Ok(true),
         }
     }
@@ -824,10 +906,11 @@ impl ManagedLlama {
         let Some(child) = self.child.as_mut() else {
             return false;
         };
-        if !matches!(child.try_wait(), Ok(None)) {
-            return false;
-        }
-        let pid = child.id();
+        let pid = {
+            let Ok(mut child) = child.lock() else { return false; };
+            if !matches!(child.try_wait(), Ok(None)) { return false; }
+            child.id()
+        };
         let parent_ok = || endpoint_parent_matches(&self.endpoint, &self.tree.vold);
         if !parent_ok()
             || !socket_metadata(&self.pinned_socket).is_ok_and(|id| id == self.socket_id)
@@ -863,28 +946,28 @@ impl ManagedLlama {
             && self
                 .child
                 .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+                .is_some_and(|child| child.lock().is_ok_and(|mut child| matches!(child.try_wait(), Ok(None))))
     }
     pub fn terminate(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }
         if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0
-                    && child.try_wait()?.is_none()
-                {
+            let end = Instant::now() + Duration::from_secs(2);
+            {
+                let mut child = child.lock().map_err(|_| io::Error::other("child lock poisoned"))?;
+                if child.try_wait()?.is_none() && unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 && child.try_wait()?.is_none() {
                     return Err(io::Error::last_os_error());
                 }
-                let end = Instant::now() + Duration::from_secs(2);
-                while child.try_wait()?.is_none() && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if child.try_wait()?.is_none() {
-                    child.kill()?;
-                }
             }
-            child.wait()?;
+            loop {
+                {
+                    let mut child = child.lock().map_err(|_| io::Error::other("child lock poisoned"))?;
+                    if child.try_wait()?.is_some() { break; }
+                    if Instant::now() >= end { child.kill()?; }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         self.child = None;
         match socket_metadata(&self.pinned_socket) {
@@ -900,6 +983,12 @@ impl ManagedLlama {
         let _ = (&self.generation, &self.fds);
         Ok(())
     }
+}
+fn reclaim_checked(endpoint: &Path, vold: &File, observed: Option<(u64, u64)>) -> io::Result<()> {
+    if observed.is_none() || !endpoint_parent_matches(endpoint, vold) {
+        return Err(invalid());
+    }
+    reclaim(vold, observed)
 }
 fn reclaim(vold: &File, observed: Option<(u64, u64)>) -> io::Result<()> {
     let path = PathBuf::from(format!("/proc/self/fd/{}/llm.sock", vold.as_raw_fd()));
@@ -938,6 +1027,14 @@ impl Drop for ManagedLlama {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_startup_stops_before_original_deadline() {
+        use super::*;
+        let cancel = AtomicBool::new(true);
+        let err = check_startup_cancel(Deadline(Instant::now() + Duration::from_secs(5)), Some(&cancel)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
     use super::*;
     use crate::{capture::PcmStore, models::Manifest};
     use sha2::{Digest, Sha256};
@@ -1177,14 +1274,35 @@ int main(int argc,char **argv) {
         assert!(reclaim(&vold, Some(first)).is_err());
         assert!(path.exists());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        reclaim(&vold, Some(first)).unwrap();
+        assert!(reclaim_checked(&path, &vold, None).is_err());
+        assert!(path.exists());
+        // A renamed parent and replacement directory must not authorize deletion.
+        let moved = root.with_extension("moved");
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(reclaim_checked(&path, &vold, Some(first)).is_err());
+        assert!(moved.join("llm.sock").exists());
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&moved, &root).unwrap();
+        // Replace the observed socket with a different inode.
+        fs::remove_file(&path).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(reclaim_checked(&path, &vold, Some(first)).is_err());
+        assert!(path.exists());
+        let replacement_id = socket_metadata(&path).unwrap();
+        drop(replacement);
+        reclaim_checked(&path, &vold, Some(replacement_id)).unwrap();
         assert!(!path.exists());
         drop(inherited);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn synthetic_descriptor_worker_uses_verified_files_and_socket() {
-        let root = std::env::temp_dir().join(format!("vold-llama-fixture-{}", std::process::id()));
+    fn synthetic_descriptor_worker_uses_verified_files_and_socket() { synthetic_descriptor_fixture(false); }
+    #[test]
+    fn cancellation_during_maps_reaps_registered_worker() { synthetic_descriptor_fixture(true); }
+    fn synthetic_descriptor_fixture(test_maps_cancellation: bool) {
+        let root = std::env::temp_dir().join(format!("vold-llama-fixture-{}-{}", std::process::id(), test_maps_cancellation));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1269,13 +1387,57 @@ int main(int argc,char**argv) {
         )
         .is_err());
         assert!(!runtime.join("vold/llama-supervisor.lock").exists());
+        if test_maps_cancellation {
+            let registry = super::super::ManagedAsr::new_child_registry();
+            let cancel = AtomicBool::new(false);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let generation = model_store.verified_generation().unwrap();
+            let (reaped, cancelled) = std::thread::scope(|scope| {
+                let launch = scope.spawn(|| {
+                    MAPS_BARRIER.with(|barrier| *barrier.borrow_mut() = Some((entered_tx, release_rx)));
+                    ManagedLlama::spawn_verified_inner(
+                        generation, &runtime, Deadline(Instant::now() + Duration::from_secs(10)),
+                        Some(&cancel), Some(&registry), || {},
+                    )
+                });
+                if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    let _ = release_tx.send(());
+                    let _ = launch.join();
+                    panic!("maps verification was not reached");
+                }
+                cancel.store(true, Ordering::Release);
+                let child = registry.lock().unwrap().1.last().unwrap().clone();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let reap = scope.spawn(move || {
+                    let result = super::super::ManagedAsr::force_reap_child(&child, Instant::now() + Duration::from_secs(2));
+                    let _ = done_tx.send(result.is_ok());
+                });
+                let reaped = done_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+                let _ = release_tx.send(());
+                reap.join().unwrap();
+                let result = launch.join().unwrap();
+                (reaped, result.is_err())
+            });
+            drop(store);
+            fs::remove_dir_all(&root).unwrap();
+            assert!(reaped, "registered child must be reaped while mappings read is stalled");
+            assert!(cancelled, "cancelled startup must not publish a ready worker");
+            return;
+        }
         let generation = model_store.verified_generation().unwrap();
-        let mut worker = ManagedLlama::spawn_verified(
+        let registry = super::super::ManagedAsr::new_child_registry();
+        let mut worker = ManagedLlama::spawn_verified_inner(
             generation,
             &runtime,
             Deadline(Instant::now() + Duration::from_secs(5)),
+            None,
+            Some(&registry),
+            || {},
         )
         .unwrap();
+        let pid = worker.child.as_ref().unwrap().lock().unwrap().id();
+        assert!(registry.lock().unwrap().1.iter().any(|child| child.lock().unwrap().id() == pid), "llama launch must register the exact child");
         assert_eq!(
             unsafe { libc::fcntl(extra.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
             0
@@ -1300,6 +1462,34 @@ int main(int argc,char**argv) {
         worker.terminate().unwrap();
         assert!(!runtime.join("vold/llm.sock").exists());
         drop(worker);
+        // A confirmed exit after health must not be classified as an unsafe socket.
+        let exit_registry = super::super::ManagedAsr::new_child_registry();
+        let generation = model_store.verified_generation().unwrap();
+        let exited = ManagedLlama::spawn_verified_inner(
+            generation, &runtime, Deadline(Instant::now() + Duration::from_secs(5)),
+            None, Some(&exit_registry), || {
+                let child = exit_registry.lock().unwrap().1.last().unwrap().clone();
+                let mut child = child.lock().unwrap();
+                child.kill().unwrap();
+                child.wait().unwrap();
+            },
+        );
+        assert!(matches!(exited, Err(ref e) if e.kind() == io::ErrorKind::ConnectionAborted), "confirmed worker exit must be classified as a process exit");
+        assert!(!runtime.join("vold/llm.sock").exists(), "observed socket must be reclaimed after confirmed exit");
+        let generation = model_store.verified_generation().unwrap();
+        let mut replacement = ManagedLlama::spawn_verified(generation, &runtime, Deadline(Instant::now() + Duration::from_secs(5))).unwrap();
+        replacement.terminate().unwrap();
+        drop(replacement);
+        // Cancellation after the child becomes healthy must still reap the child
+        // and release its socket before a replacement can acquire ownership.
+        let cancel = AtomicBool::new(false);
+        let generation = model_store.verified_generation().unwrap();
+        let cancelled = ManagedLlama::spawn_verified_inner(
+            generation, &runtime, Deadline(Instant::now() + Duration::from_secs(5)),
+            Some(&cancel), None, || cancel.store(true, Ordering::Release),
+        );
+        assert!(matches!(cancelled, Err(ref e) if e.kind() == io::ErrorKind::Interrupted));
+        assert!(!runtime.join("vold/llm.sock").exists());
         let generation = model_store.verified_generation().unwrap();
         let mut crashed = ManagedLlama::spawn_verified(
             generation,
@@ -1308,7 +1498,7 @@ int main(int argc,char**argv) {
         )
         .unwrap();
         assert!(!crashed.exited().unwrap());
-        crashed.child.as_mut().unwrap().kill().unwrap();
+        crashed.child.as_mut().unwrap().lock().unwrap().kill().unwrap();
         let cutoff = Instant::now() + Duration::from_secs(2);
         while !crashed.exited().unwrap() && Instant::now() < cutoff {
             std::thread::sleep(Duration::from_millis(5));
