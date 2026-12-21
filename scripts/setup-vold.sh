@@ -8,11 +8,12 @@ set -euo pipefail
 # and resumes interrupted downloads automatically.
 # ==============================================================================
 
-VOLD_VERSION="1.1.3"
-VOLD_PKGVER="1.1.3_1"
+VOLD_VERSION="1.2.0"
+VOLD_PKGVER="1.2.0_1"
 APP_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v${VOLD_VERSION}"
 MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vold-setup"
+APP_CACHE_DIR="${CACHE_DIR}/app/${VOLD_PKGVER}"
 
 CHECK_ONLY=0
 for arg in "$@"; do
@@ -142,7 +143,7 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
 fi
 
 # ------------------------------------------------------------------------------
-# Step 2/6 — Install the V.O.L.D. app (v1.1.3, ~3.3 MB)
+# Step 2/6 — Install the V.O.L.D. app (v1.2.0, ~3.3 MB)
 # ------------------------------------------------------------------------------
 header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.3 MB)"
 
@@ -156,15 +157,15 @@ else
     say "  V.O.L.D. is not installed yet. This step downloads the small ~3.3 MB app package."
   fi
   if confirm "Download, verify, and install vold-${VOLD_PKGVER} now?"; then
-    mkdir -p "$CACHE_DIR/app"
+    mkdir -p "$APP_CACHE_DIR"
     for f in "vold-${VOLD_PKGVER}.x86_64.xbps" "x86_64-repodata" "SHA256SUMS"; do
       say "  Downloading $f ..."
-      curl -fL -C - --progress-bar "${APP_BASE_URL}/${f}" -o "${CACHE_DIR}/app/${f}"
+      curl -fL -C - --progress-bar "${APP_BASE_URL}/${f}" -o "${APP_CACHE_DIR}/${f}"
     done
     say "  Checking file fingerprints (SHA-256)..."
-    (cd "$CACHE_DIR/app" && sha256sum -c SHA256SUMS)
+    (cd "$APP_CACHE_DIR" && sha256sum -c SHA256SUMS)
     say "  Installing with xbps-install (this will ask for your sudo password)..."
-    sudo xbps-install -R "$CACHE_DIR/app" -y vold
+    sudo xbps-install -R "$APP_CACHE_DIR" -y vold
     say "  [OK] V.O.L.D. app installed!"
   else
     say "  Skipped app install. You can re-run this script anytime."

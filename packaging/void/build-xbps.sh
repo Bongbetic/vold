@@ -2,17 +2,25 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PKGVER="${PKGVER:-1.1.3_1}"
+PKGVER="${PKGVER:-1.2.0_1}"
 ARCH="${ARCH:-$(xbps-uhelper arch)}"
-OUT_DIR="${OUT_DIR:-/tmp/vold-release-v1.0.0}"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/vold-release-target}"
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vold-xbps-stage.XXXXXX")"
-
+OUT_DIR="${OUT_DIR:-${ROOT}/target/release-xbps}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target/release-xbps-build}"
+OWN_STAGE=0
+if [ -z "${TMPDIR:-}" ]; then mkdir -p "${ROOT}/target"; fi
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+if [ -z "${STAGE_DIR:-}" ]; then
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-${ROOT}/target}/vold-xbps-stage.XXXXXX")"
+    OWN_STAGE=1
+fi
 cleanup() {
-    rm -rf "$STAGE_DIR"
+    if [ "$OWN_STAGE" = 1 ]; then rm -rf "$STAGE_DIR"; fi
 }
 trap cleanup EXIT INT TERM
 
+if [ -L "$STAGE_DIR" ] || [ ! -d "$STAGE_DIR" ] || [ -n "$(find "$STAGE_DIR" -mindepth 1 -print -quit)" ]; then
+    echo "Stage must be an empty directory" >&2; exit 1
+fi
 mkdir -p "$OUT_DIR"
 
 export CARGO_TARGET_DIR
@@ -71,11 +79,15 @@ install -Dm644 "${ROOT}/assets/vold-symbol-512.png" \
 install -Dm644 "${ROOT}/packaging/void/README.md" \
     "${STAGE_DIR}/usr/share/doc/vold/README.md"
 
+find "$STAGE_DIR" -exec touch -h -d "@${SOURCE_DATE_EPOCH:-0}" {} +
+
 PKG_FILE="vold-${PKGVER}.${ARCH}.xbps"
 echo "==> Creating ${OUT_DIR}/${PKG_FILE}..."
 (
     cd "$OUT_DIR"
-    rm -f "$PKG_FILE" "${ARCH}-repodata" SHA256SUMS
+    for output in "$PKG_FILE" "${ARCH}-repodata" SHA256SUMS; do
+        if [ -e "$output" ] || [ -L "$output" ]; then echo "Refusing existing output: $output" >&2; exit 1; fi
+    done
     xbps-create \
         -A "$ARCH" \
         -n "vold-${PKGVER}" \
