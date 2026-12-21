@@ -1,19 +1,19 @@
 # V.O.L.D. Void Linux Package & Host Setup
 
-## XBPS Package Installation (`v1.2.0`)
+## XBPS Package Installation (`v1.2.1`)
 
-Use a local XBPS repository directory containing `vold-1.2.0_1.x86_64.xbps`, `x86_64-repodata` and `SHA256SUMS`. Verify the files with `sha256sum -c SHA256SUMS` in that directory. Before an upgrade, stop V.O.L.D. only when idle, make an owner-only SQLite online backup including WAL state, preserve configuration and service files, and verify integrity on a private restore. Keep the existing models and user settings.
+Use a local XBPS repository directory containing `vold-1.2.1_1.x86_64.xbps`, `x86_64-repodata` and `SHA256SUMS`. Verify the files with `sha256sum -c SHA256SUMS` in that directory. Before an upgrade, stop V.O.L.D. only when idle, make an owner-only SQLite online backup including WAL state, preserve configuration and service files, and verify integrity on a private restore. Keep the existing models and user settings.
 
 Set `REPO` to the absolute path of the verified repository and inspect the proposed transaction:
 
 ```sh
-xbps-install -n -i -R "$REPO" vold-1.2.0_1
+xbps-install -n -i -R "$REPO" vold-1.2.1_1
 ```
 
 Proceed only if the dry run upgrades the intended package alone. The operator can then install it with the required privilege:
 
 ```sh
-xbps-install -i -R "$REPO" vold-1.2.0_1
+xbps-install -i -R "$REPO" vold-1.2.1_1
 ```
 
 Restore service supervision and session attachment, then check `xbps-query -p pkgver vold`, `xbps-pkgdb --checks files vold`, `voldctl doctor` and `voldctl status` and verify normal operation.
