@@ -881,10 +881,12 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
         SqliteStore::open_in_memory().unwrap(),
     )
     .unwrap();
-    d.clipboard.inner.simulate_external_copy(vec![ClipboardPayload {
-        mime: "text/plain;charset=utf-8".into(),
-        bytes: b"KEEP_ORIG".to_vec(),
-    }]);
+    d.clipboard
+        .inner
+        .simulate_external_copy(vec![ClipboardPayload {
+            mime: "text/plain;charset=utf-8".into(),
+            bytes: b"KEEP_ORIG".to_vec(),
+        }]);
     d.trigger_ptt_press();
     assert!(d.stage_or_deliver(sample_processed("staged")));
     let outcome = d.finish_pre_paste(Instant::now());
@@ -892,7 +894,9 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
     assert_eq!(d.clipboard.last_target.as_ref(), Some(&expected_target));
     assert_eq!(last_outcome(&d.events), Some(Outcome::TargetLostDiscarded));
     assert_eq!(
-        d.clipboard.inner.current_payload("text/plain;charset=utf-8"),
+        d.clipboard
+            .inner
+            .current_payload("text/plain;charset=utf-8"),
         Some(&b"KEEP_ORIG"[..])
     );
 
@@ -1041,6 +1045,240 @@ fn xwayland_paste_failure_emits_target_lost_and_mid_typing_emits_partial_aborted
     }));
     assert_eq!(
         d_zero.take_pending_attach(),
-        Some(("wayland-1".into(), "/tmp/niri.sock".into(), Some(":0".into())))
+        Some((
+            "wayland-1".into(),
+            "/tmp/niri.sock".into(),
+            Some(":0".into())
+        ))
+    );
+}
+
+#[test]
+fn test_ac3_hung_gpu_probe_keeps_status_and_cancel_responsive() {
+    if std::env::var_os("VOLD_TEST_HUNG_GPU_CHILD").is_none() {
+        let dir = temp_dir("hung-gpu");
+        fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("nvidia-smi");
+        fs::write(
+            &probe,
+            "#!/bin/sh\nprintf started > \"$VOLD_TEST_GPU_MARKER\"\nexec /bin/sleep 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_ac3_hung_gpu_probe_keeps_status_and_cancel_responsive",
+                "--nocapture",
+            ])
+            .env("VOLD_TEST_HUNG_GPU_CHILD", "1")
+            .env("VOLD_TEST_GPU_MARKER", dir.join("started"))
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert!(
+            status.status.success(),
+            "assertion failed: GPU child: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        return;
+    }
+    let mut daemon = make_daemon(
+        win_snap(1, "obsidian", "Notes", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    daemon.handle_request(req(ControlRequestWire::Toggle {}));
+    let start = Instant::now();
+    daemon.handle_request(req(ControlRequestWire::Telemetry {}));
+    assert!(start.elapsed() < Duration::from_millis(250));
+    let marker = PathBuf::from(std::env::var_os("VOLD_TEST_GPU_MARKER").unwrap());
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(marker.exists());
+    let start = Instant::now();
+    let status = daemon.handle_request(req(ControlRequestWire::Status {}));
+    let cancel = daemon.handle_request(req(ControlRequestWire::Cancel {}));
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert!(matches!(
+        status.as_wire(),
+        ControlResponseWire::Success { .. }
+    ));
+    assert!(matches!(
+        cancel.as_wire(),
+        ControlResponseWire::Success { .. }
+    ));
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+#[test]
+fn test_ac3_gpu_probe_single_flight_and_reaping() {
+    if std::env::var_os("VOLD_TEST_GPU_SINGLE_CHILD").is_none() {
+        let dir = temp_dir("gpu-single-flight");
+        fs::create_dir_all(&dir).unwrap();
+        let probe = dir.join("nvidia-smi");
+        fs::write(
+            &probe,
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" >> \"$VOLD_TEST_GPU_PIDS\"\nexec /bin/sleep 4\n",
+        )
+        .unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_ac3_gpu_probe_single_flight_and_reaping",
+                "--nocapture",
+            ])
+            .env("VOLD_TEST_GPU_SINGLE_CHILD", "1")
+            .env("VOLD_TEST_GPU_PIDS", dir.join("pids"))
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            status.status.success(),
+            "assertion failed: GPU child: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        return;
+    }
+    let marker = PathBuf::from(std::env::var_os("VOLD_TEST_GPU_PIDS").unwrap());
+    let mut daemon = make_daemon(
+        win_snap(1, "obsidian", "Notes", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    let start = Instant::now();
+    daemon.handle_request(req(ControlRequestWire::Telemetry {}));
+    let responsive = start.elapsed() < Duration::from_millis(250);
+    if !responsive {
+        assert!(responsive, "telemetry blocked on GPU probe");
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(marker.exists(), "GPU probe did not start");
+    for _ in 0..10 {
+        daemon.handle_request(req(ControlRequestWire::Telemetry {}));
+    }
+    let pids = fs::read_to_string(&marker).unwrap();
+    let first: i32 = pids.lines().next().unwrap().parse().unwrap();
+    assert_eq!(pids.lines().count(), 1, "overlapping GPU probes started");
+    let first_reap_deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut peak = 0;
+    let mut reaped_first = false;
+    let mut starts = 1;
+    while Instant::now() < deadline {
+        daemon.handle_request(req(ControlRequestWire::Telemetry {}));
+        let contents = fs::read_to_string(&marker).unwrap();
+        let pids: Vec<i32> = contents.lines().filter_map(|s| s.parse().ok()).collect();
+        starts = pids.len();
+        let live = pids
+            .iter()
+            .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+            .count();
+        peak = peak.max(live);
+        reaped_first |= Instant::now() < first_reap_deadline
+            && !std::path::Path::new(&format!("/proc/{first}")).exists();
+        if reaped_first && starts >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(peak <= 1, "GPU probes overlapped: peak {peak}");
+    assert!(reaped_first, "timed-out GPU probe was not reaped");
+    assert!(starts >= 2, "later GPU probe did not start");
+    let contents = fs::read_to_string(&marker).unwrap();
+    let second: i32 = contents.lines().nth(1).unwrap().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::path::Path::new(&format!("/proc/{second}")).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !std::path::Path::new(&format!("/proc/{second}")).exists(),
+        "second GPU probe was not reaped"
+    );
+}
+
+#[test]
+fn test_ac10_disabled_learning_is_text_free_and_has_no_side_effects() {
+    let mut daemon = make_daemon(
+        win_snap(1, "notes", "Notes", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    let request = serde_json::from_str::<ControlRequest>(r#"{"cmd":"learn"}"#);
+    assert!(request.is_ok());
+    let before = daemon.events.events.len();
+    let response = daemon.handle_request(request.unwrap());
+    assert_eq!(
+        serde_json::to_value(&response).unwrap(),
+        serde_json::json!({
+            "ok": false, "code": "LEARN_DISABLED", "exit_code": 1, "message": "Learning is disabled"
+        })
+    );
+    assert_eq!(daemon.events.events.len(), before);
+    assert!(daemon.store.history_list(50).unwrap().is_empty());
+    assert!(daemon.store.dict_list().unwrap().is_empty());
+}
+
+fn learned_rule_output(label: &str, enabled: bool, input: &str) -> String {
+    use vold::cleanup::{Cleanup, Profile, RuleCleaner};
+    use vold::supervision::Deadline;
+    let dir = temp_dir(label);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("vold.db");
+    let mut store = SqliteStore::open(&path).unwrap();
+    store.learn_phrase("blue berry", "BlueBerry").unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let mut config =
+        VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap();
+    config.learning.enabled = enabled;
+    let mut daemon = DesktopDaemon::new(
+        config,
+        SessionCache::from_snapshot(win_snap(1, "obsidian", "Notes", "eDP-1")),
+        MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+        RecordingTyper::wtype(),
+        MemoryEvents::default(),
+        store,
+    )
+    .unwrap();
+    daemon.handle_request(req(ControlRequestWire::Toggle {}));
+    let mut cleaner = RuleCleaner::new(Profile::Prompt, daemon.load_rule_entries());
+    let result = cleaner
+        .clean_dictation(1, input, Deadline(Instant::now() + Duration::from_secs(1)))
+        .unwrap()
+        .text()
+        .to_owned();
+    drop(daemon);
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn test_ac11_learned_phrase_survives_restart_and_disabled_leaves_text_alone() {
+    assert_eq!(
+        learned_rule_output("ac11-unrelated", true, "green apple"),
+        "green apple"
+    );
+    assert_eq!(
+        learned_rule_output("ac11-disabled", false, "blue berry"),
+        "blue berry"
+    );
+    assert_eq!(
+        learned_rule_output("ac11-enabled", true, "blue berry"),
+        "BlueBerry"
+    );
+}
+
+#[test]
+fn test_ac12_learned_phrase_preserves_casing_and_punctuation() {
+    assert_eq!(
+        learned_rule_output("ac12-punctuation", true, "(blue berry)!"),
+        "(BlueBerry)!"
     );
 }

@@ -104,7 +104,28 @@ impl std::fmt::Display for DeliveryError {
 
 impl std::error::Error for DeliveryError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryOffer {
+    pub connection_id: u64,
+    pub generation: u64,
+    pub mimes: Vec<String>,
+}
+
 pub trait ClipboardAdapter {
+    /// Metadata only. Implementations must not read selection content here.
+    fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> {
+        Err(DeliveryError::ProtocolUnavailable)
+    }
+    fn read_primary(
+        &mut self,
+        _connection_id: u64,
+        _generation: u64,
+        _max_bytes: usize,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, DeliveryError> {
+        Err(DeliveryError::ProtocolUnavailable)
+    }
+
     fn protocol(&self) -> DataControlProtocol;
     fn inspect_offer(&mut self) -> Result<ClipboardOffer, DeliveryError>;
     fn snapshot_restorable(

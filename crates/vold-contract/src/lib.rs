@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", deny_unknown_fields)]
 pub enum ControlRequestWire {
+    #[serde(rename = "learn")]
+    Learn {},
+    #[serde(rename = "learn_undo")]
+    LearnUndo {},
     #[serde(rename = "toggle")]
     Toggle {},
     #[serde(rename = "stop")]

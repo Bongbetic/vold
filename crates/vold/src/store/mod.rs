@@ -4,6 +4,17 @@ pub mod sqlite;
 pub use sqlite::{normalize_key, SqliteStore};
 
 pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS learned_phrases (
+    spoken_norm TEXT PRIMARY KEY NOT NULL,
+    replacement TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS learned_undo (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    spoken_norm TEXT NOT NULL,
+    previous TEXT
+);
+
 CREATE TABLE IF NOT EXISTS dictionary (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     spoken_norm TEXT NOT NULL UNIQUE,

@@ -146,7 +146,7 @@ pub enum AsrControl {
 /// Owns the worker process and socket for one session. The caller must establish
 /// the child/socket identity and trusted exec contract before construction.
 pub struct AsrSession {
-    child: Option<Child>,
+    child: Option<std::sync::Arc<std::sync::Mutex<Child>>>,
     stream: UnixStream,
     socket_identity: Option<(u64, u64)>,
 }
@@ -159,12 +159,26 @@ pub(super) struct StartupFailure {
 impl AsrSession {
     /// Bind the socket to the exact managed child, and reap on failed startup.
     pub fn connect(child: Child, path: &Path, deadline: Deadline) -> io::Result<Self> {
-        Self::connect_attempt(child, path, deadline).map_err(|failure| failure.error)
+        Self::connect_attempt(child, path, deadline, None).map_err(|failure| failure.error)
     }
     pub(super) fn connect_attempt(
-        mut child: Child,
+        child: Child,
         path: &Path,
         deadline: Deadline,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, StartupFailure> {
+        Self::connect_shared(
+            std::sync::Arc::new(std::sync::Mutex::new(child)),
+            path,
+            deadline,
+            cancel,
+        )
+    }
+    pub(super) fn connect_shared(
+        child: std::sync::Arc<std::sync::Mutex<Child>>,
+        path: &Path,
+        deadline: Deadline,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Self, StartupFailure> {
         let mut observed = None;
         let result = (|| -> io::Result<(UnixStream, (u64, u64))> {
@@ -175,8 +189,22 @@ impl AsrSession {
                 ));
             }
             loop {
-                if child.try_wait()?.is_some() {
-                    return Err(io::Error::other("worker exited"));
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "worker startup cancelled",
+                    ));
+                }
+                if child
+                    .lock()
+                    .map_err(|_| io::Error::other("child lock poisoned"))?
+                    .try_wait()?
+                    .is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "worker exited",
+                    ));
                 }
                 if Instant::now() >= deadline.0 {
                     return Err(io::Error::new(
@@ -196,7 +224,21 @@ impl AsrSession {
                             ));
                         }
                         observed = Some((before.dev(), before.ino()));
-                        let socket = connect_socket(path, deadline.0)?;
+                        let connect_deadline = if cancel.is_some() {
+                            deadline.0.min(Instant::now() + Duration::from_millis(25))
+                        } else {
+                            deadline.0
+                        };
+                        let socket = match connect_socket(path, connect_deadline) {
+                            Err(e)
+                                if cancel.is_some()
+                                    && e.kind() == io::ErrorKind::TimedOut
+                                    && Instant::now() < deadline.0 =>
+                            {
+                                continue
+                            }
+                            result => result?,
+                        };
                         let after = std::fs::symlink_metadata(path)?;
                         if !after.file_type().is_socket()
                             || after.uid() != before.uid()
@@ -226,15 +268,27 @@ impl AsrSession {
                         if rc != 0
                             || size as usize != std::mem::size_of::<libc::ucred>()
                             || peer.uid != unsafe { libc::geteuid() }
-                            || peer.pid != child.id() as libc::pid_t
+                            || peer.pid
+                                != child
+                                    .lock()
+                                    .map_err(|_| io::Error::other("child lock poisoned"))?
+                                    .id() as libc::pid_t
                         {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "worker peer mismatch",
                             ));
                         }
-                        if child.try_wait()?.is_some() {
-                            return Err(io::Error::other("worker exited"));
+                        if child
+                            .lock()
+                            .map_err(|_| io::Error::other("child lock poisoned"))?
+                            .try_wait()?
+                            .is_some()
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "worker exited",
+                            ));
                         }
                         return Ok((socket, (after.dev(), after.ino())));
                     }
@@ -253,11 +307,11 @@ impl AsrSession {
             }),
             Err(error) => {
                 let unsafe_observation = error.kind() == io::ErrorKind::PermissionDenied;
-                let exited = matches!(child.try_wait(), Ok(Some(_)));
-                if !exited {
-                    let _ = child.kill();
-                }
-                let reaped = child.wait().is_ok();
+                let reaped = super::ManagedAsr::force_reap_child(
+                    &child,
+                    Instant::now() + Duration::from_millis(500),
+                )
+                .is_ok();
                 Err(StartupFailure {
                     error,
                     reaped,
@@ -269,7 +323,7 @@ impl AsrSession {
     }
     pub fn new(child: Child, stream: UnixStream) -> Self {
         Self {
-            child: Some(child),
+            child: Some(std::sync::Arc::new(std::sync::Mutex::new(child))),
             stream,
             socket_identity: None,
         }
@@ -279,22 +333,19 @@ impl AsrSession {
     }
     pub(crate) fn exited(&mut self) -> io::Result<bool> {
         match self.child.as_mut() {
-            Some(child) => Ok(child.try_wait()?.is_some()),
+            Some(child) => Ok(child
+                .lock()
+                .map_err(|_| io::Error::other("child lock poisoned"))?
+                .try_wait()?
+                .is_some()),
             None => Ok(true),
         }
     }
     pub fn terminate(&mut self) -> io::Result<()> {
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                if let Err(error) = child.kill() {
-                    if child.try_wait()?.is_none() {
-                        return Err(error);
-                    }
-                }
-            }
-            child.wait()?;
-            self.child = None;
+        if let Some(child) = self.child.as_ref() {
+            super::ManagedAsr::force_reap_child(child, Instant::now() + Duration::from_secs(2))?;
         }
+        self.child = None;
         Ok(())
     }
     fn send(&mut self, request: &AsrRequest, deadline: Instant) -> io::Result<()> {
@@ -307,16 +358,30 @@ impl AsrSession {
         self.stream.write_all(b"\n")
     }
     pub fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
-        self.control(AsrRequest::Warmup {}, deadline, Some(utterance_id))
+        self.control(AsrRequest::Warmup {}, deadline, Some(utterance_id), None)
+    }
+    pub fn warmup_cancellable(
+        &mut self,
+        deadline: Deadline,
+        utterance_id: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrControl> {
+        self.control(
+            AsrRequest::Warmup {},
+            deadline,
+            Some(utterance_id),
+            Some(cancel),
+        )
     }
     pub fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
-        self.control(AsrRequest::Unload {}, deadline, None)
+        self.control(AsrRequest::Unload {}, deadline, None, None)
     }
     fn control(
         &mut self,
         request: AsrRequest,
         deadline: Deadline,
         warmup_id: Option<u64>,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<AsrControl> {
         if self.send(&request, deadline.0).is_err() {
             let timeout = Instant::now() >= deadline.0;
@@ -335,9 +400,19 @@ impl AsrSession {
         let mut bytes = Vec::new();
         loop {
             let now = Instant::now();
-            if now >= deadline.0 {
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            if now >= deadline.0 || cancelled {
                 if let Some(id) = warmup_id {
-                    let end = grace_end(deadline.0, now, true);
+                    let end = if cancelled {
+                        grace_end(deadline.0, now, false).min(
+                            deadline
+                                .0
+                                .checked_sub(Duration::from_millis(50))
+                                .unwrap_or(now),
+                        )
+                    } else {
+                        grace_end(deadline.0, now, true)
+                    };
                     if now < end {
                         let _ = self.send(&AsrRequest::Cancel { utterance_id: id }, end);
                         while Instant::now() < end {
@@ -381,6 +456,8 @@ impl AsrSession {
                 .child
                 .as_mut()
                 .ok_or_else(|| io::Error::other("worker unavailable"))?
+                .lock()
+                .map_err(|_| io::Error::other("child lock poisoned"))?
                 .try_wait()?
                 .is_some()
             {
@@ -424,6 +501,8 @@ impl AsrSession {
                         .child
                         .as_mut()
                         .ok_or_else(|| io::Error::other("worker unavailable"))?
+                        .lock()
+                        .map_err(|_| io::Error::other("child lock poisoned"))?
                         .try_wait()?
                         .is_some()
                     {
@@ -572,6 +651,8 @@ impl AsrSession {
                 .child
                 .as_mut()
                 .ok_or_else(|| io::Error::other("worker unavailable"))?
+                .lock()
+                .map_err(|_| io::Error::other("child lock poisoned"))?
                 .try_wait()?
                 .is_some()
             {
@@ -650,6 +731,8 @@ impl AsrSession {
                         .child
                         .as_mut()
                         .ok_or_else(|| io::Error::other("worker unavailable"))?
+                        .lock()
+                        .map_err(|_| io::Error::other("child lock poisoned"))?
                         .try_wait()?
                         .is_some()
                     {
@@ -703,6 +786,83 @@ impl Drop for AsrSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exited_startup_is_classified_as_crash_and_reaped() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let failure = match AsrSession::connect_attempt(
+            child,
+            Path::new("/nonexistent-vold-test/socket"),
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            None,
+        ) {
+            Ok(_) => panic!("exited startup succeeded"),
+            Err(failure) => failure,
+        };
+        assert!(failure.reaped);
+        assert_eq!(failure.error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+    #[test]
+    fn cancelled_startup_reaps_child_without_waiting_for_deadline() {
+        let child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        let failure = match AsrSession::connect_attempt(
+            child,
+            Path::new("/nonexistent-vold-test/socket"),
+            Deadline(started + Duration::from_secs(5)),
+            Some(&cancel),
+        ) {
+            Ok(_) => panic!("cancelled startup succeeded"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.error.kind(), io::ErrorKind::Interrupted);
+        assert!(failure.reaped);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+    #[test]
+    fn cancelled_hung_warmup_respects_short_deadline_and_reaps() {
+        use std::sync::{atomic::Ordering, Arc};
+        let root =
+            std::env::temp_dir().join(format!("vold-asr-short-deadline-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let socket = root.join("worker.sock");
+        let script = "import os,socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1],0o600); s.listen(1); c,_=s.accept(); c.recv(4096); time.sleep(10)";
+        let child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(&socket)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut session = AsrSession::connect(
+            child,
+            &socket,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            signal.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let result =
+            session.warmup_cancellable(Deadline(start + Duration::from_millis(120)), 7, &cancel);
+        let elapsed = start.elapsed();
+        notifier.join().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "worker must be reaped");
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "shutdown took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn timeout_grace_is_anchored_to_original_deadline() {
         let deadline = Instant::now();

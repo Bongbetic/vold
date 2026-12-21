@@ -13,6 +13,7 @@ use std::path::Path;
 #[serde(default)]
 pub struct VoldConfig {
     pub general: GeneralConfig,
+    pub learning: LearningConfig,
     pub hardware: HardwareConfig,
     pub asr: AsrConfig,
     pub cleanup_llm: CleanupLlmConfig,
@@ -20,6 +21,12 @@ pub struct VoldConfig {
     pub privacy: PrivacyConfig,
     pub ui: UiConfig,
     pub profiles: ProfilesConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LearningConfig {
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +262,7 @@ impl Default for ProfilesConfig {
 #[serde(default)]
 struct RawVoldConfig {
     general: GeneralConfig,
+    learning: LearningConfig,
     hardware: HardwareConfig,
     asr: AsrConfig,
     cleanup_llm: CleanupLlmConfig,
@@ -269,6 +277,7 @@ impl VoldConfig {
         let raw: RawVoldConfig = toml::from_str(input).map_err(|e| e.to_string())?;
         Ok(Self {
             general: raw.general,
+            learning: raw.learning,
             hardware: raw.hardware,
             asr: raw.asr,
             cleanup_llm: raw.cleanup_llm,
@@ -363,6 +372,10 @@ impl VoldConfig {
             self.general.max_utterance_sec,
             self.general.idle_unload_sec,
             self.general.history_enabled,
+        ));
+        s.push_str(&format!(
+            "[learning]\nenabled = {}\n\n",
+            self.learning.enabled
         ));
         s.push_str(&format!(
             "[hardware]\ncuda_device = {}\n\n",
@@ -547,6 +560,35 @@ pub fn parse_ptt_key(name: &str) -> Option<u16> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn learning_configuration_survives_atomic_updates() {
+        let dir = std::env::temp_dir().join(format!("vold-learning-config-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut cfg = VoldConfig::default();
+        assert!(
+            !VoldConfig::from_toml_str("[general]\n")
+                .unwrap()
+                .learning
+                .enabled
+        );
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        cfg.learning.enabled = true;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        cfg.general.idle_unload_sec = 123;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        cfg.learning.enabled = false;
+        cfg.save_atomic(&path).unwrap();
+        assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn save_atomic_enforces_0600_roundtrips_and_rejects_bad_regex() {
