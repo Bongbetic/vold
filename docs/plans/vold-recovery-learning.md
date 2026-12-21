@@ -195,6 +195,16 @@ Track work in GitHub issues and deliver a draft pull request for human review. N
 **Scope**
 - Use existing offline and idle states. Bound outstanding refreshes, discard stale replies and clear transient state on EOF, invalid data and timeout. Exercise actual QML against a simulated socket.
 
+**Required verification**
+- In the failing-test phase, reuse only acceptance/m3/test_harness.py from preserved candidate dcf4e6bcc55457a90e49ef8dc7687633ab0eeec5. Add self-contained test_ac8_ behavioral assertions that fail on the plan baseline without depending on new harness helpers. After that gate restore acceptance/m3/harness.py and the four listed QML files. Update the private fixture in harness.py and reproduce both review findings against the preserved QML before correcting it. Keep previous restart, refresh, stale-reply and idle-silence coverage.
+- Require notice and outcome codes to be strings and own keys of the appropriate allowed-value map before lookup on every surface. Exercise valid strings, single-element arrays including ["COLD_WARMUP"], inherited property names, whitespace and malformed known payloads. Invalid input must clear stale activity and never appear as a valid notification.
+- Model the daemon with exactly one initial snapshot per successful connection. After malformed input following a valid snapshot, leave the server side open. Verify that each client invalidates old state and resubscribes using the existing retry cadence. Only a new connection receives a fresh snapshot. Use distinct utterance_id values and observable state changes to prove recovery. Verify dashboard health and lists refresh and stale callbacks cannot restore old activity.
+- Bound waits using the existing five-second initial snapshot timeout and per-surface retry intervals (one second for the overlay, 1.5 seconds for dashboard, bar and tray) plus a documented scheduling tolerance. Check missing initial snapshots independently. A healthy silent connection must stay open. Repeated malformed input must not cause a tight reconnect loop.
+- Run the ticket unittest command and python3 acceptance/m3/harness.py --private-reconnect. Require ten simulated restart cycles across all four production QML handlers with per-surface evidence. Report any stubbed visual containers separately from full desktop rendering.
+
+**Out of Scope**
+- Keep the existing design, daemon protocol and production configuration. Use private fixtures only. Do not restart the installed desktop or change the other tickets.
+
 **Acceptance Criteria**
 - [ ] AC-8: Across ten daemon restarts the dashboard, bar, tray and overlay follow docs/design.md, clear stale activity and accept the next snapshot without a reload or tight retry loop.
 
