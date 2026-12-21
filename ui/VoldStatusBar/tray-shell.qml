@@ -16,11 +16,37 @@ ShellRoot {
 
     VoldStatusBar {}
 
+    // Check integer tokens before JSON.parse rounds large wire values.
+    function validWire(line) {
+        var i = 0;
+        while (i < line.length) {
+            if (line.charCodeAt(i) !== 34) { i++; continue; }
+            var start = i++;
+            while (i < line.length) {
+                var c = line.charCodeAt(i++);
+                if (c === 92) { i++; continue; }
+                if (c === 34) break;
+            }
+            var token = line.slice(start, i);
+            var j = i;
+            while (j < line.length && /\s/.test(line[j])) j++;
+            if (line.charCodeAt(j) !== 58 || JSON.parse(token) !== "utterance_id") continue;
+            j++;
+            while (j < line.length && /\s/.test(line[j])) j++;
+            var end = j;
+            while (end < line.length && !/\s/.test(line[end]) && line.charCodeAt(end) !== 44 && line.charCodeAt(end) !== 125) end++;
+            var value = line.slice(j, end);
+            if (value !== "null" && (!/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20 || (value.length === 20 && value > "18446744073709551615"))) return false;
+            i = end;
+        }
+        return true;
+    }
+
     function validEvent(e) {
         function uint(v, max) { return typeof v === "number" && isFinite(v) && v >= 0 && Math.floor(v) === v && v <= max; }
         function optional(v, predicate) { return v === null || predicate(v); }
         function str(v) { return typeof v === "string"; }
-        function id(v) { return uint(v, 18446744073709551615); }
+        function id(v) { return uint(v, 18446744073709551616); }
         function u32(v) { return uint(v, 4294967295); }
         function one(v, values) { return values.indexOf(v) !== -1; }
         if (!e || typeof e !== "object" || Array.isArray(e)) return false;
@@ -69,8 +95,10 @@ ShellRoot {
         onConnectedChanged: { if (connected) snapshotTimer.restart(); else { snapshotTimer.stop(); root.clearActivity(); } }
         parser: SplitParser {
             onRead: line => {
+                if (!eventsSocket.connected) return;
                         try {
                     var parsed = JSON.parse(line);
+            if (!root.validWire(line)) throw new Error("invalid wire integer");
             if (!root.validEvent(parsed)) throw new Error("invalid event");
             if (parsed.event === "state_snapshot" && typeof parsed.state === "string") snapshotTimer.stop();
                     var res = Reducer.applyEvent(root.model, parsed, [], Spec);

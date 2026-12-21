@@ -208,18 +208,33 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
         errors = []
         counts = []
         invalid_times = []
-        socket_path = runtime / 'vold/events.sock'
+        socket_paths = [runtime / ('vold/events%d.sock' % i) for i in range(4)]
+        timeout_evidence = {}
         ready = threading.Event()
 
         def serve():
             try:
                 for cycle in range(10):
-                    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    if socket_path.exists():
-                        socket_path.unlink()
-                    server.bind(str(socket_path))
-                    server.listen(8)
-                    server.settimeout(8)
+                    class Servers:
+                        def __init__(self):
+                            self.sockets = []
+                            self.timeout = 8
+                            for path in socket_paths:
+                                if path.exists(): path.unlink()
+                                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                                listener.bind(str(path))
+                                listener.listen(8)
+                                self.sockets.append(listener)
+                        def settimeout(self, timeout): self.timeout = timeout
+                        def accept(self):
+                            ready_sockets = select.select(self.sockets, [], [], self.timeout)[0]
+                            if not ready_sockets: raise socket.timeout()
+                            listener = ready_sockets[0]
+                            peer, _ = listener.accept()
+                            return peer, self.sockets.index(listener)
+                        def close(self):
+                            for listener in self.sockets: listener.close()
+                    server = Servers()
                     ready.set()
                     peers = []
                     try:
@@ -229,17 +244,46 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
                             invalid_times.append(time.time() * 1000)
                             for peer in first:
                                 peer.sendall(b'{bad\n')
-                            waiting = [server.accept()[0] for _ in names]
+                            waiting = {}
+                            for _ in names:
+                                peer, index = server.accept()
+                                waiting[peer] = (index, time.monotonic())
                             for peer in first:
                                 peer.close()
-                            for peer in waiting:
-                                peer.settimeout(7)
-                                if peer.recv(1) != b'':
-                                    raise ValueError('initial snapshot timeout did not close socket')
-                                peer.close()
-                        for _ in names:
-                            peer, _ = server.accept()
-                            peers.append(peer)
+                            disconnected = {}
+                            replacements = {}
+                            deadline = time.monotonic() + 10
+                            # Observe every peer and listener together: sequential recv
+                            # timeouts hide early disconnects and retries. Monotonic
+                            # bounds allow 250 ms early and 2.5 s scheduling tolerance.
+                            while len(replacements) < len(names):
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0: raise ValueError('missing snapshot timing deadline')
+                                readable = select.select(list(waiting) + server.sockets, [], [], remaining)[0]
+                                if not readable: raise ValueError('missing snapshot timing deadline')
+                                for ready_peer in readable:
+                                    now = time.monotonic()
+                                    if ready_peer in waiting:
+                                        index, connected_at = waiting.pop(ready_peer)
+                                        if ready_peer.recv(1) != b'': raise ValueError('unexpected data')
+                                        elapsed = now - connected_at
+                                        if not 4.75 <= elapsed <= 7.5: raise ValueError('surface %d snapshot timeout %.3f' % (index, elapsed))
+                                        disconnected[index] = (now, elapsed)
+                                        ready_peer.close()
+                                    else:
+                                        index = server.sockets.index(ready_peer)
+                                        peer, _ = ready_peer.accept()
+                                        if index not in disconnected: raise ValueError('surface %d retried before disconnect' % index)
+                                        retry = now - disconnected[index][0]
+                                        cadence = 1 if index == 0 else 1.5
+                                        if not cadence - .25 <= retry <= cadence + 2.5: raise ValueError('surface %d timeout retry %.3f' % (index, retry))
+                                        timeout_evidence[names[index]] = {'deadline_seconds': disconnected[index][1], 'retry_seconds': retry}
+                                        replacements[index] = peer
+                            peers = list(replacements.values())
+                        else:
+                            for _ in names:
+                                peer, _ = server.accept()
+                                peers.append(peer)
                         snapshot = {'event': 'state_snapshot', 'state': 'LISTENING_TOGGLE',
                                     'mode': 'toggle', 'utterance_id': cycle + 1,
                                     'profile': 'default', 'app_id': 'code',
@@ -252,6 +296,14 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
                                 raise ValueError('socket disconnected during valid idle silence')
                         time.sleep(1.0)
                         invalid = (b'{"event":"transient_notice","code":["COLD_WARMUP"],"utterance_id":1,"duration_ms":null,"output":""}\n', b'   \n', b'{"event":"unknown"}\n', b'{"event":"state_snapshot","state":"UNKNOWN"}\n', b'{"event":"audio_level","utterance_id":1,"rms":"oops"}\n')[cycle % 5]
+                        if cycle == 0:
+                            maximum = b'{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":18446744073709551615,"duration_ms":null,"output":""}\n'
+                            cleared = b'{"event":"transient_cleared","code":"COLD_WARMUP","utterance_id":18446744073709551615}\n'
+                            for peer in peers: peer.sendall(maximum + cleared)
+                            time.sleep(.2)
+                            invalid = b'{bad\n' + (json.dumps(dict(snapshot, event='state_changed', utterance_id=222)) + '\n').encode()
+                        elif cycle == 1:
+                            invalid = b'{"event":"transient_notice","code":"COLD_WARMUP","utterance_id":18446744073709551616,"duration_ms":null,"output":""}\n'
                         invalid_times.append(time.time() * 1000)
                         for peer in peers:
                             peer.sendall(invalid)
@@ -303,6 +355,7 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
             socket_block = _qml_block(source, sock_start)
             methods = _qml_block(source, source.index('    function clearActivity('))
             methods += '\n' + _qml_block(source, source.index('    function validEvent('))
+            methods += '\n' + _qml_block(source, source.index('    function validWire('))
             if name in ('VoldStatusBar', 'VoldBarWidget'):
                 methods += '\n' + _qml_block(source, source.index('    function handleLine('))
             if name in ('VoldBarWidget', 'VoldDashboardContent'):
@@ -323,7 +376,7 @@ import "StatusSpec.js" as Spec
 import "EventReducer.js" as Reducer
 Item {
     id: root
-    property string socketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/vold/events.sock"
+    property string socketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/vold/eventsINDEX.sock"
     property var model: Reducer.createInitialState()
     property var badge: Reducer.barBadge(model)
     property string profileText: "default"
@@ -401,10 +454,12 @@ ShellRoot {
         for index in range(4):
             if "VALIDATION %d true" % index not in output:
                 raise ValueError("invalid code validation on surface %d" % index)
-            if re.search(r'SURFACE ' + str(index) + r' \w+ notices=[1-9]', output):
-                raise ValueError('invalid notice appeared on surface %d' % index)
+            notice_lines = re.findall(r'SURFACE ' + str(index) + r' \w+ notices=([1-9]\d*) utterance=(\d+)', output)
+            if notice_lines != [('1', '1')]:
+                raise ValueError('u64 boundary notice mismatch on surface %d: %s' % (index, notice_lines))
             utterances = [int(value) for value in re.findall(
                 r'SURFACE ' + str(index) + r' LISTENING_TOGGLE notices=0 utterance=(\d+)', output)]
+            utterances = [value for i, value in enumerate(utterances) if i == 0 or value != utterances[i - 1]]
             expected = [value for cycle in range(10) for value in (cycle + 1, cycle + 101)]
             if utterances != expected:
                 raise ValueError('surface %d utterances: %s' % (index, utterances))
@@ -439,7 +494,7 @@ ShellRoot {
         if sum('LISTENING_TOGGLE false 3.0 / 4.0 GiB' in line for line in bar_reads) < 20:
             raise ValueError('bar did not restore telemetry on the same socket: ' + repr(bar_reads))
         return {'restarts': len(counts), 'connections_per_restart': counts,
-                'transitions_per_surface': 40, 'surface_evidence': surface_summary, 'invalid_frames': len(invalid_times), 'snapshot_timeout': True, 'idle_silence': True}
+                'transitions_per_surface': 40, 'surface_evidence': surface_summary, 'invalid_frames': len(invalid_times), 'snapshot_timeout': timeout_evidence, 'idle_silence': True}
 
 
 
