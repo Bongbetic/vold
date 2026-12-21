@@ -407,6 +407,42 @@ fn extract_plain_text_bytes(snapshot: &ClipboardSnapshot) -> Option<Vec<u8>> {
     None
 }
 
+// This state is deliberately volatile and never serialized or logged.
+struct LearningCandidate {
+    text: String,
+    window: crate::session::WindowInfo,
+    offer: crate::delivery::PrimaryOffer,
+    created_at: Instant,
+}
+
+/// Extract a single unambiguous substitution surrounded by unchanged words.
+fn correction_phrase(original: &str, selected: &str) -> Option<(String, String)> {
+    let old: Vec<&str> = original.split_whitespace().collect();
+    let new: Vec<&str> = selected.split_whitespace().collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    if prefix == 0 { return None; }
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    if suffix == 0 { return None; }
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    if a.is_empty() || b.is_empty() || a.len() > 8 || b.len() > 8
+        || a.iter().chain(b).any(|word| crate::store::sqlite::normalize_key(word).is_err()) { return None; }
+    // A shared word inside the changed spans makes a multi-edit interpretation possible.
+    if a.iter().any(|word| b.contains(word)) { return None; }
+    let left = old[prefix - 1];
+    let right = old[old.len() - suffix];
+    if !left.chars().any(char::is_alphanumeric) || !right.chars().any(char::is_alphanumeric) { return None; }
+    if old.iter().filter(|&&word| word == left).count() != 1
+        || new.iter().filter(|&&word| word == left).count() != 1
+        || old.iter().filter(|&&word| word == right).count() != 1
+        || new.iter().filter(|&&word| word == right).count() != 1 { return None; }
+    let spoken = a.join(" ");
+    let replacement = b.join(" ");
+    if spoken.len() > 128 || replacement.len() > 128 { return None; }
+    Some((spoken, replacement))
+}
+
 pub struct DesktopDaemon<C, T, E> {
     pub config: VoldConfig,
     pub policy: PolicyEngine,
@@ -416,6 +452,7 @@ pub struct DesktopDaemon<C, T, E> {
     pub events: E,
     pub store: SqliteStore,
     pub pending_restore: PendingRestoreManager,
+    learning_candidate: Option<LearningCandidate>,
     staged: Option<StagedDispatch>,
     cmd_clip: Option<CommandClipSession>,
     attached_session: Option<(String, String, Option<String>)>,
@@ -455,6 +492,7 @@ where
             events,
             store,
             pending_restore: PendingRestoreManager::new(),
+            learning_candidate: None,
             staged: None,
             cmd_clip: None,
             attached_session: None,
@@ -557,7 +595,61 @@ where
         self.staged.is_some()
     }
 
+    fn learning_window_eligible(&self, window: &crate::session::WindowInfo) -> bool {
+        let snapshot = self.session.snapshot();
+        let config = self.config.to_policy_config();
+        let Ok(compiled) = crate::policy::CompiledPolicyRules::compile(&config) else { return false; };
+        let Some(app_id) = window.app_id.as_deref().filter(|s| !s.is_empty()) else { return false; };
+        self.session.is_connected() && snapshot.focused_window.as_ref() == Some(window)
+            && !crate::policy::has_ambiguous_layer_for_window(&config, &snapshot)
+            && !crate::policy::is_sensitive_window(&config, &compiled, window)
+            && !crate::policy::is_terminal_app(&config, app_id)
+    }
+
+    pub fn learn_with_focus(&mut self, mut verify: impl FnMut(&crate::session::WindowInfo, Instant) -> bool) -> ControlResponse {
+        let candidate = self.learning_candidate.take();
+        if !self.config.learning.enabled {
+            return err_response("LEARN_DISABLED", ExitCode::General, "Learning is disabled");
+        }
+        let failed = || err_response("LEARN_UNAVAILABLE", ExitCode::General, "Learning unavailable");
+        let Some(candidate) = candidate else { return failed(); };
+        let deadline = Instant::now() + Duration::from_millis(150);
+        if Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
+            || !self.learning_window_eligible(&candidate.window)
+            || !verify(&candidate.window, deadline) || Instant::now() >= deadline { return failed(); }
+        let Ok(offer) = self.clipboard.primary_offer() else { return failed(); };
+        if Instant::now() >= deadline || offer.connection_id != candidate.offer.connection_id
+            || offer.generation <= candidate.offer.generation
+            || is_secret_offer(&crate::delivery::ClipboardOffer { mimes: offer.mimes.clone() }, &self.config.privacy.secret_clipboard_mimes)
+            || !has_text_mime(&crate::delivery::ClipboardOffer { mimes: offer.mimes.clone() })
+        { return failed(); }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return failed(); }
+        let Ok(bytes) = self.clipboard.read_primary(offer.connection_id, offer.generation, 64 * 1024, remaining) else { return failed(); };
+        if bytes.len() > 64 * 1024 || Instant::now() >= deadline || Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
+            || !self.learning_window_eligible(&candidate.window)
+            || !verify(&candidate.window, deadline) || Instant::now() >= deadline
+            || Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) { return failed(); }
+        let Ok(selection) = std::str::from_utf8(&bytes) else { return failed(); };
+        if selection.chars().any(char::is_control) { return failed(); }
+        let Some((spoken, replacement)) = correction_phrase(&candidate.text, selection) else { return failed(); };
+        if Instant::now() >= deadline || Instant::now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) { return failed(); }
+        if self.store.learn_phrase(&spoken, &replacement).is_err() { return failed(); }
+        ok_response(self.policy.state(), None)
+    }
+
+    pub fn clear_learning(&mut self) {
+        self.learning_candidate = None;
+    }
+
+    pub fn expire_learning(&mut self, now: Instant) {
+        if self.learning_candidate.as_ref().is_some_and(|c| now.saturating_duration_since(c.created_at) >= Duration::from_secs(60)) {
+            self.clear_learning();
+        }
+    }
+
     pub fn tick_pending_restore(&mut self, now: Instant) -> Result<bool, DeliveryError> {
+        self.expire_learning(now);
         let restored = self.pending_restore.poll_due(now, &mut self.clipboard)?;
         if !self.pending_restore.is_pending() {
             self.policy.set_pending_restore(false);
@@ -576,8 +668,13 @@ where
     }
 
     pub fn on_session_update(&mut self, update: SessionUpdate) {
+        let before = self.session.snapshot();
+        let invalidates = matches!(&update, SessionUpdate::WindowFocusChanged(None) | SessionUpdate::SessionDisconnected | SessionUpdate::SessionReattached);
         self.session.apply_update(update);
         let snap = self.session.snapshot();
+        if invalidates || before != snap || !self.session.is_connected() {
+            self.clear_learning();
+        }
         self.policy.on_session_update(&snap);
     }
 
@@ -693,6 +790,7 @@ where
     }
 
     fn trigger_mode(&mut self, mode: Mode) -> ControlResponse {
+        self.clear_learning();
         let snapshot = self.session.snapshot();
         let effect = if mode == Mode::CommandClip {
             // SRS §4.1 / AT-26b: flush pending_restore synchronously before probing clipboard.
@@ -1099,6 +1197,24 @@ where
         } else {
             decision.outcome
         };
+        self.clear_learning();
+        if outcome == Outcome::PasteDispatched && action_res.is_ok()
+            && self.config.learning.enabled && !staged.sensitive
+            && matches!(staged.mode, Mode::Ptt | Mode::Toggle) && self.session.is_connected()
+        {
+            let snap = self.session.snapshot();
+            if let Some(window) = snap.focused_window {
+                if self.learning_window_eligible(&window) {
+                    {
+                            if let Ok(offer) = self.clipboard.primary_offer() {
+                                self.learning_candidate = Some(LearningCandidate {
+                                    text: staged.text.clone(), window, offer, created_at: Instant::now(),
+                                });
+                            }
+                    }
+                }
+            }
+        }
         self.policy
             .set_pending_restore(self.pending_restore.is_pending());
         self.record_history_if_allowed(
@@ -1188,6 +1304,7 @@ where
 {
     fn handle_request(&mut self, request: ControlRequest) -> ControlResponse {
         match request.as_wire() {
+            ControlRequestWire::Learn {} => self.learn_with_focus(|_, _| false),
             ControlRequestWire::Toggle {} => {
                 if self.policy.state() == State::ListeningToggle {
                     if let Some(uid) = self.policy.handle_stop() {
@@ -1262,6 +1379,7 @@ where
                 niri_socket,
                 display,
             } => {
+                self.clear_learning();
                 self.attached_session = Some((
                     wayland_display.clone(),
                     niri_socket.clone(),
@@ -1590,6 +1708,170 @@ where
                     })),
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod correction_phrase_tests {
+    use super::correction_phrase;
+
+    #[test]
+    fn extracts_only_bounded_unambiguous_substitutions() {
+        assert_eq!(correction_phrase("a blue berry pie", "a blueberry pie"), Some(("blue berry".into(), "blueberry".into())));
+        for (a, b) in [("blue berry pie", "blueberry pie"), ("a blue berry", "a blueberry"), ("a blue berry pie", "a blue berry pie"), ("a x a y z", "a q a r z"), ("a x q x z", "a y q y z"), ("a x a z", "a y a z")] {
+            assert_eq!(correction_phrase(a, b), None, "{a:?} -> {b:?}");
+        }
+        assert_eq!(correction_phrase("left color word right", "left ! right"), None);
+        assert_eq!(correction_phrase(&format!("a {} z", "x".repeat(129)), "a y z"), None);
+        assert_eq!(correction_phrase("a one two three four five six seven eight nine z", "a y z"), None);
+    }
+}
+
+#[cfg(test)]
+mod learning_integration_tests {
+    use super::*;
+    use crate::delivery::{ClipboardOffer, DirectTypeBackend, MockClipboardAdapter, PrimaryOffer};
+    use crate::ipc::IpcError;
+    use crate::session::{SessionSnapshot, WindowInfo};
+    use vold_contract::{ControlResponseWire, DataControlProtocol};
+
+    struct Clip {
+        inner: MockClipboardAdapter,
+        offer: PrimaryOffer,
+        selection: Vec<u8>,
+        read_failure: bool,
+        ignore_max: bool,
+        delay_read: bool,
+        change_during_read: bool,
+        regular_reads: usize,
+    }
+    impl ClipboardAdapter for Clip {
+        fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> { Ok(self.offer.clone()) }
+        fn read_primary(&mut self, id: u64, generation: u64, max: usize, _: Duration) -> Result<Vec<u8>, DeliveryError> {
+            if self.delay_read { std::thread::sleep(Duration::from_millis(160)); }
+            if self.change_during_read { self.offer.generation += 1; }
+            if self.read_failure || id != self.offer.connection_id || generation != self.offer.generation || (!self.ignore_max && self.selection.len() > max) { return Err(DeliveryError::OwnershipLost); }
+            Ok(self.selection.clone())
+        }
+        fn protocol(&self) -> DataControlProtocol { self.inner.protocol() }
+        fn inspect_offer(&mut self) -> Result<ClipboardOffer, DeliveryError> { self.regular_reads += 1; self.inner.inspect_offer() }
+        fn snapshot_restorable(&mut self, m: &[String], n: usize) -> Result<ClipboardSnapshot, DeliveryError> { self.regular_reads += 1; self.inner.snapshot_restorable(m,n) }
+        fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError> { self.inner.stage_secret(text) }
+        fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError> { self.inner.publish_recovery(text) }
+        fn ownership(&self, id: u64) -> SourceOwnership { self.inner.ownership(id) }
+        fn restore(&mut self, id: u64, snapshot: &ClipboardSnapshot) -> Result<(), DeliveryError> { self.inner.restore(id,snapshot) }
+        fn clear_if_owned(&mut self, id: u64) -> Result<(), DeliveryError> { self.inner.clear_if_owned(id) }
+        fn emit_paste(&mut self, shortcut: PasteShortcut) -> Result<(), DeliveryError> { self.inner.emit_paste(shortcut) }
+    }
+    struct Typer;
+    impl DirectTyper for Typer {
+        fn backend(&self) -> Option<DirectTypeBackend> { None }
+        fn type_chunk(&mut self, _: &str) -> Result<(), DeliveryError> { Err(DeliveryError::BackendUnavailable) }
+    }
+    #[derive(Default)]
+    struct Events(Vec<Event>);
+    impl EventSink for Events {
+        fn publish(&mut self, e: &Event) -> Result<(), IpcError> { self.0.push(e.clone()); Ok(()) }
+    }
+    type Daemon = DesktopDaemon<Clip, Typer, Events>;
+    fn make(store: SqliteStore) -> Daemon {
+        let mut config = VoldConfig::default();
+        config.learning.enabled = true;
+        let window = WindowInfo { id: 1, app_id: Some("obsidian".into()), title: Some("Notes".into()), output: Some("test".into()), pid: None, is_xwayland: false };
+        let session = SessionCache::from_snapshot(SessionSnapshot { focused_window: Some(window), focused_output: "test".into(), mapped_layers: vec![], focused_layer: None, popup_focus_identifiable: false });
+        let clipboard = Clip { inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1), offer: PrimaryOffer { connection_id: 1, generation: 1, mimes: vec!["text/plain".into()] }, selection: b"a blueberry pie".to_vec(), read_failure: false, ignore_max: false, delay_read: false, change_during_read: false, regular_reads: 0 };
+        DesktopDaemon::new(config, session, clipboard, Typer, Events::default(), store).unwrap()
+    }
+    fn request(wire: ControlRequestWire) -> ControlRequest { ControlRequest::try_from(wire).unwrap() }
+    fn dispatched(d: &mut Daemon) {
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        d.handle_request(request(ControlRequestWire::Stop {}));
+        assert!(d.stage_or_deliver(ProcessedUtterance { raw_asr: "a blue berry pie".into(), final_text: "a blue berry pie".into(), fallback_used: false, fallback_reason: None, fallback_chunks: 0, total_chunks: 1 }));
+        assert_eq!(d.finish_pre_paste(Instant::now()), Some(Outcome::PasteDispatched));
+        assert!(d.learning_candidate.is_some());
+        d.clipboard.offer.generation += 1;
+    }
+    fn ok(r: ControlResponse) -> bool { matches!(r.as_wire(), ControlResponseWire::Success { .. }) }
+    #[test]
+    fn selection_byte_limit_accepts_eligible_boundary_only() {
+        for (size, accepted) in [(65536, true), (65537, false)] {
+            let mut d = make(SqliteStore::open_in_memory().unwrap());
+            dispatched(&mut d);
+            let spaces = " ".repeat(size - "a blueberry pie".len());
+            d.learning_candidate.as_mut().unwrap().text = format!("a blue berry{spaces} pie");
+            d.clipboard.selection = format!("a blueberry{spaces} pie").into_bytes();
+            assert_eq!(d.clipboard.selection.len(), size);
+            d.clipboard.ignore_max = true;
+            assert_eq!(ok(d.learn_with_focus(|_, _| true)), accepted, "size {size}");
+        }
+    }
+
+    #[test]
+    fn learning_persists_only_correction_and_is_one_shot() {
+        let dir = std::env::temp_dir().join(format!("vold-learning-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let mut d = make(SqliteStore::open(&path).unwrap());
+        dispatched(&mut d);
+        let events = d.events.0.len(); let reads = d.clipboard.regular_reads;
+        let mut checks = 0;
+        let response = d.learn_with_focus(|_, _| { checks += 1; true });
+        assert!(ok(response.clone())); assert_eq!(checks, 2);
+        let rendered = serde_json::to_string(&response).unwrap();
+        assert!(!rendered.contains("blue"));
+        assert_eq!(events, d.events.0.len()); assert_eq!(reads, d.clipboard.regular_reads);
+        assert!(d.store.history_list(10).unwrap().is_empty());
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        drop(d);
+        let reopened = rusqlite::Connection::open(&path).unwrap();
+        let entries: Vec<(String, String)> = reopened.prepare("SELECT spoken_norm, replacement FROM learned_phrases").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(entries, vec![("blue berry".into(), "blueberry".into())]);
+        drop(reopened); std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn learning_rejects_stale_denied_and_invalid_selections() {
+        for case in 0..25 {
+            let dir = std::env::temp_dir().join(format!("vold-learning-negative-{}-{case}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let mut d = make(SqliteStore::open(&path).unwrap()); dispatched(&mut d);
+            match case {
+                0 => d.clipboard.offer.generation -= 1,
+                1 => d.clipboard.offer.connection_id += 1,
+                2 => d.clipboard.read_failure = true,
+                3 => d.config.learning.enabled = false,
+                4 => d.learning_candidate.as_mut().unwrap().created_at = Instant::now() - Duration::from_secs(61),
+                5 => d.on_session_update(SessionUpdate::WindowFocusChanged(None)),
+                6 => { d.trigger_ptt_press(); },
+                7 => d.clipboard.selection = b"unrelated words".to_vec(),
+                8 => d.clipboard.offer.mimes.push(crate::delivery::SECRET_CLIPBOARD_MIME.into()),
+                11 => { d.on_session_update(SessionUpdate::WindowFocusChanged(None)); d.on_session_update(SessionUpdate::WindowFocusChanged(Some(1))); },
+                12 => { let mut win = d.session.snapshot().focused_window.unwrap(); win.app_id = Some("foot".into()); d.on_session_update(SessionUpdate::WindowOpenedOrChanged(win)); },
+                13 => { let mut win = d.session.snapshot().focused_window.unwrap(); win.title = Some("Password".into()); d.on_session_update(SessionUpdate::WindowOpenedOrChanged(win)); },
+                14 => { d.handle_request(request(ControlRequestWire::Command { mode: CommandMode::Draft })); },
+                15 => d.on_session_update(SessionUpdate::LayersChanged(vec![crate::session::LayerSurfaceInfo { namespace: "lock".into(), output: "test".into(), interactivity: vold_contract::LayerInteractivity::Exclusive }])),
+                16 => d.clipboard.offer.mimes = vec!["image/png".into()],
+                17 => { d.clipboard.ignore_max = true; d.clipboard.selection = vec![b'x'; 65537]; },
+                18 => d.clipboard.delay_read = true,
+                19 => { d.learning_candidate.as_mut().unwrap().text = ". blue berry !".into(); d.clipboard.selection = b". blueberry !".to_vec(); },
+                20 => d.learning_candidate.as_mut().unwrap().created_at = Instant::now() - Duration::from_millis(59900),
+                21 => d.clipboard.change_during_read = true,
+                22 => d.clipboard.selection = vec![0xff],
+                23 => { d.learning_candidate.as_mut().unwrap().text = "a blue a pie".into(); d.clipboard.selection = b"a red a pie".to_vec(); },
+                24 => d.clipboard.selection = b"a blueberry\npie".to_vec(),
+                _ => {},
+            }
+            let reads = d.clipboard.regular_reads; let mut checks = 0;
+            let result = d.learn_with_focus(|_, _| { checks += 1; if case == 20 && checks == 2 { std::thread::sleep(Duration::from_millis(120)); } if case == 9 { false } else { case != 10 || checks == 1 } });
+            assert!(!ok(result), "case {case}");
+            assert_eq!(reads, d.clipboard.regular_reads); assert!(d.store.history_list(10).unwrap().is_empty());
+            drop(d);
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let count: i64 = db.query_row("SELECT count(*) FROM learned_phrases", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0, "case {case}");
+            drop(db); std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }

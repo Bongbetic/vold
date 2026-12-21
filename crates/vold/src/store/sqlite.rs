@@ -76,6 +76,41 @@ impl SqliteStore {
         Ok(Self { conn })
     }
 
+    /// Persist only a bounded phrase pair, never the surrounding passage.
+    pub fn learn_phrase(&mut self, spoken: &str, replacement: &str) -> Result<(), StoreError> {
+        fn valid(s: &str) -> bool {
+            !s.trim().is_empty()
+                && s.len() <= 128
+                && (1..=8).contains(&s.split_whitespace().count())
+                && s.split_whitespace().all(|word| normalize_key(word).is_ok())
+        }
+        if !valid(spoken) || !valid(replacement) {
+            return Err(StoreError::InvalidInput);
+        }
+        let normalized: String = spoken.nfkc().flat_map(char::to_lowercase).collect();
+        let key = normalized.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+        if key.is_empty() { return Err(StoreError::InvalidInput); }
+        if key.len() > 128 || key.split_whitespace().count() > 8 {
+            return Err(StoreError::InvalidInput);
+        }
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM learned_phrases WHERE spoken_norm = ?1)",
+                params![key],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let count: i64 = tx
+            .query_row("SELECT count(*) FROM learned_phrases", [], |r| r.get(0))
+            .map_err(db_err)?;
+        if !exists && count >= 1024 {
+            return Err(StoreError::InvalidInput);
+        }
+        tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, replacement]).map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     pub fn journal_mode(&self) -> Result<String, StoreError> {
         self.conn
             .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
@@ -324,5 +359,61 @@ impl VoldStore for SqliteStore {
             .execute("DELETE FROM history", [])
             .map_err(db_err)?;
         Ok(deleted as u64)
+    }
+}
+
+#[cfg(test)]
+mod learned_tests {
+    use super::*;
+
+    #[test]
+    fn learned_keys_preserve_internal_punctuation_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("vold-key-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store.learn_phrase("‘Ｒｅ-sign’", "renew").unwrap();
+            store.learn_phrase("re sign", "redo").unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let rows: Vec<(String, String)> = store.conn.prepare("SELECT spoken_norm, replacement FROM learned_phrases ORDER BY spoken_norm").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, vec![("re sign".into(), "redo".into()), ("re-sign".into(), "renew".into())]);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn learning_limits_are_enforced() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        assert!(store.learn_phrase("valid", "!").is_err());
+        assert!(store.learn_phrase("valid", &"x".repeat(129)).is_err());
+        assert!(store.learn_phrase("valid", "one two three four five six seven eight nine").is_err());
+        let expanded = "Ⅷ".repeat(33);
+        assert!(expanded.len() <= 128);
+        assert!(normalize_key(&expanded).unwrap().len() > 128);
+        assert!(store.learn_phrase(&expanded, "valid").is_err());
+        for i in 0..1024 { store.learn_phrase(&format!("key{i}"), "valid").unwrap(); }
+        assert!(store.learn_phrase("overflow", "valid").is_err());
+        assert!(store.learn_phrase("key0", "updated").is_ok());
+    }
+
+    #[test]
+    fn learned_phrase_survives_reopen_without_passage_or_history() {
+        let dir = std::env::temp_dir().join(format!("vold-learned-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store.learn_phrase("BLUE berry", "Blueberry").unwrap();
+            store.learn_phrase("blue berry", "blueBerry").unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let rows: Vec<(String, String)> = store.conn.prepare("SELECT spoken_norm, replacement FROM learned_phrases").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, vec![("blue berry".into(), "blueBerry".into())]);
+        assert!(store.history_list(10).unwrap().is_empty());
+        assert!(store.dict_list().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

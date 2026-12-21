@@ -1160,3 +1160,18 @@ fn test_ac3_gpu_probe_single_flight_and_reaping() {
     }
     assert!(!std::path::Path::new(&format!("/proc/{second}")).exists(), "second GPU probe was not reaped");
 }
+
+#[test]
+fn test_ac10_disabled_learning_is_text_free_and_has_no_side_effects() {
+    let mut daemon = make_daemon(win_snap(1, "notes", "Notes", "eDP-1"), RecordingTyper::wtype());
+    let request = serde_json::from_str::<ControlRequest>(r#"{"cmd":"learn"}"#);
+    assert!(request.is_ok());
+    let before = daemon.events.events.len();
+    let response = daemon.handle_request(request.unwrap());
+    assert_eq!(serde_json::to_value(&response).unwrap(), serde_json::json!({
+        "ok": false, "code": "LEARN_DISABLED", "exit_code": 1, "message": "Learning is disabled"
+    }));
+    assert_eq!(daemon.events.events.len(), before);
+    assert!(daemon.store.history_list(50).unwrap().is_empty());
+    assert!(daemon.store.dict_list().unwrap().is_empty());
+}
