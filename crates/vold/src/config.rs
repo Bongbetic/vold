@@ -373,7 +373,10 @@ impl VoldConfig {
             self.general.idle_unload_sec,
             self.general.history_enabled,
         ));
-        s.push_str(&format!("[learning]\nenabled = {}\n\n", self.learning.enabled));
+        s.push_str(&format!(
+            "[learning]\nenabled = {}\n\n",
+            self.learning.enabled
+        ));
         s.push_str(&format!(
             "[hardware]\ncuda_device = {}\n\n",
             esc(&self.hardware.cuda_device),
@@ -563,13 +566,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vold-learning-config-{}", std::process::id()));
         let path = dir.join("config.toml");
         let mut cfg = VoldConfig::default();
-        assert!(!VoldConfig::from_toml_str("[general]\n").unwrap().learning.enabled);
+        assert!(
+            !VoldConfig::from_toml_str("[general]\n")
+                .unwrap()
+                .learning
+                .enabled
+        );
         cfg.save_atomic(&path).unwrap();
         assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
         cfg.learning.enabled = true;
         cfg.save_atomic(&path).unwrap();
         assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         cfg.general.idle_unload_sec = 123;
         cfg.save_atomic(&path).unwrap();
         assert_eq!(VoldConfig::load_or_default(&path).unwrap(), cfg);

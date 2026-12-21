@@ -12,9 +12,9 @@ use super::{
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 #[cfg(test)]
 use std::os::fd::IntoRawFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use vold_contract::DataControlProtocol;
 use wayland_client::backend::ObjectId;
@@ -90,33 +90,56 @@ fn create_pipe() -> Result<(File, OwnedFd), DeliveryError> {
     Ok((read_file, write_fd))
 }
 
-fn validate_primary_identity(state: &WaylandState, connection_id: u64, generation: u64) -> Result<(), DeliveryError> {
-    if state.device_finished || state.primary_overflow || state.connection_id != connection_id || state.primary_generation != generation {
+fn validate_primary_identity(
+    state: &WaylandState,
+    connection_id: u64,
+    generation: u64,
+) -> Result<(), DeliveryError> {
+    if state.device_finished
+        || state.primary_overflow
+        || state.connection_id != connection_id
+        || state.primary_generation != generation
+    {
         return Err(DeliveryError::OwnershipLost);
     }
     Ok(())
 }
 
 fn read_primary_pipe<F: FnMut() -> Result<(), DeliveryError>>(
-    read_file: &mut File, max_bytes: usize, deadline: std::time::Instant, mut validate: F,
+    read_file: &mut File,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+    mut validate: F,
 ) -> Result<Vec<u8>, DeliveryError> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if std::time::Instant::now() >= deadline { return Err(DeliveryError::Io("primary read timed out".into())); }
+        if std::time::Instant::now() >= deadline {
+            return Err(DeliveryError::Io("primary read timed out".into()));
+        }
         validate()?;
         match read_file.read(&mut chunk) {
             Ok(0) => return Ok(bytes),
             Ok(n) => {
-                if bytes.len().saturating_add(n) > max_bytes { return Err(DeliveryError::OfferTooLarge); }
+                if bytes.len().saturating_add(n) > max_bytes {
+                    return Err(DeliveryError::OfferTooLarge);
+                }
                 bytes.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let millis = remaining.as_millis().min(10).max(1) as i32;
-                let mut pfd = libc::pollfd { fd: read_file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd: read_file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 let result = unsafe { libc::poll(&mut pfd, 1, millis) };
-                if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { return Err(DeliveryError::Io("primary poll failed".into())); }
+                if result < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    return Err(DeliveryError::Io("primary poll failed".into()));
+                }
             }
             Err(e) => return Err(DeliveryError::Io(e.kind().to_string())),
         }
@@ -230,7 +253,13 @@ struct WaylandState {
 impl WaylandState {
     fn new() -> Self {
         Self {
-            connection_id: NEXT_CONNECTION_ID.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).expect("Wayland connection identities exhausted"),
+            connection_id: NEXT_CONNECTION_ID
+                .try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |n| n.checked_add(1),
+                )
+                .expect("Wayland connection identities exhausted"),
             primary_generation: 0,
             primary_overflow: false,
             device_finished: false,
@@ -256,12 +285,25 @@ impl WaylandState {
     }
 
     fn primary_metadata(&self) -> Result<super::PrimaryOffer, DeliveryError> {
-        if self.device_finished || self.primary_overflow { return Err(DeliveryError::ProtocolUnavailable); }
-        let mimes = self.primary_offer.as_ref().map(|offer| {
-            let id = match offer { ActiveOffer::Ext(o) => o.id(), ActiveOffer::Wlr(o) => o.id() };
-            self.offer_mimes.get(&id).cloned().unwrap_or_default()
-        }).unwrap_or_default();
-        Ok(super::PrimaryOffer { connection_id: self.connection_id, generation: self.primary_generation, mimes })
+        if self.device_finished || self.primary_overflow {
+            return Err(DeliveryError::ProtocolUnavailable);
+        }
+        let mimes = self
+            .primary_offer
+            .as_ref()
+            .map(|offer| {
+                let id = match offer {
+                    ActiveOffer::Ext(o) => o.id(),
+                    ActiveOffer::Wlr(o) => o.id(),
+                };
+                self.offer_mimes.get(&id).cloned().unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Ok(super::PrimaryOffer {
+            connection_id: self.connection_id,
+            generation: self.primary_generation,
+            mimes,
+        })
     }
 
     fn set_primary_offer(&mut self, offer: Option<ActiveOffer>) {
@@ -284,31 +326,61 @@ impl WaylandState {
     }
 
     fn cancel_all_transfers(&self) {
-        for token in self.transfers.lock().unwrap().drain().map(|(_, token)| token) {
-            if let Some(token) = token.upgrade() { token.store(true, std::sync::atomic::Ordering::Release); }
+        for token in self
+            .transfers
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, token)| token)
+        {
+            if let Some(token) = token.upgrade() {
+                token.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
     fn cancel_transfers(&self, source_id: u64) {
         if let Some(token) = self.transfers.lock().unwrap().remove(&source_id) {
-            if let Some(token) = token.upgrade() { token.store(true, std::sync::atomic::Ordering::Release); }
+            if let Some(token) = token.upgrade() {
+                token.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
     fn handle_send(&self, source_id: u64, mime_type: &str, fd: OwnedFd) {
         use std::sync::atomic::Ordering;
-        if self.device_finished { return; }
-        let Some(bytes) = self.source_payloads.get(&source_id).and_then(|p| p.get(mime_type)) else { return; };
-        if self.transfer_count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 8).then_some(n + 1)).is_err() { return; }
+        if self.device_finished {
+            return;
+        }
+        let Some(bytes) = self
+            .source_payloads
+            .get(&source_id)
+            .and_then(|p| p.get(mime_type))
+        else {
+            return;
+        };
+        if self
+            .transfer_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return;
+        }
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
             self.transfer_count.fetch_sub(1, Ordering::AcqRel);
             return;
         }
         let token = {
             let mut transfers = self.transfers.lock().unwrap();
             transfers.retain(|_, token| token.strong_count() > 0);
-            if let Some(token) = transfers.get(&source_id).and_then(|token| token.upgrade()) { token } else {
+            if let Some(token) = transfers.get(&source_id).and_then(|token| token.upgrade()) {
+                token
+            } else {
                 let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 transfers.insert(source_id, std::sync::Arc::downgrade(&token));
                 token
@@ -317,26 +389,45 @@ impl WaylandState {
         let count = self.transfer_count.clone();
         let bytes = bytes.clone();
         let spawn_count = self.transfer_count.clone();
-        if std::thread::Builder::new().name("vold-clipboard-send".into()).spawn(move || {
-            struct CountGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for CountGuard { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
-            let _guard = CountGuard(count);
-            let mut file = File::from(fd);
-            let mut offset = 0;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while offset < bytes.len() && !token.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                match file.write(&bytes[offset..]) {
-                    Ok(0) => break,
-                    Ok(n) => offset += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let mut pollfd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-                        unsafe { libc::poll(&mut pollfd, 1, 10); }
+        if std::thread::Builder::new()
+            .name("vold-clipboard-send".into())
+            .spawn(move || {
+                struct CountGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for CountGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
                     }
-                    Err(_) => break,
                 }
-            }
-        }).is_err() { spawn_count.fetch_sub(1, Ordering::AcqRel); }
+                let _guard = CountGuard(count);
+                let mut file = File::from(fd);
+                let mut offset = 0;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while offset < bytes.len()
+                    && !token.load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    match file.write(&bytes[offset..]) {
+                        Ok(0) => break,
+                        Ok(n) => offset += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            let mut pollfd = libc::pollfd {
+                                fd: file.as_raw_fd(),
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            unsafe {
+                                libc::poll(&mut pollfd, 1, 10);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .is_err()
+        {
+            spawn_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn handle_cancelled(&mut self, source_id: u64) {
@@ -353,7 +444,9 @@ impl WaylandState {
 }
 
 impl Drop for WaylandState {
-    fn drop(&mut self) { self.cancel_all_transfers(); }
+    fn drop(&mut self) {
+        self.cancel_all_transfers();
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
@@ -404,9 +497,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicBool>> for WaylandState {
-    fn event(_state: &mut Self, _proxy: &wl_callback::WlCallback, _event: wl_callback::Event,
-        done: &std::sync::Arc<std::sync::atomic::AtomicBool>, _conn: &Connection, _qh: &QueueHandle<Self>) {
+impl Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicBool>>
+    for WaylandState
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        _event: wl_callback::Event,
+        done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
         done.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -708,17 +809,29 @@ impl WaylandClipboardAdapter {
 
     fn sync_until(&mut self, deadline: std::time::Instant) -> Result<(), DeliveryError> {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.connection.display().sync(&self.queue.handle(), done.clone());
+        self.connection
+            .display()
+            .sync(&self.queue.handle(), done.clone());
         loop {
             self.pump_nonblocking()?;
-            if done.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
-            if std::time::Instant::now() >= deadline { return Err(DeliveryError::Io("primary sync timed out".into())); }
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(DeliveryError::Io("primary sync timed out".into()));
+            }
             if let Some(guard) = self.queue.prepare_read() {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let millis = remaining.as_millis().min(10).max(1) as i32;
-                let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 let result = unsafe { libc::poll(&mut pfd, 1, millis) };
-                if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                if result < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
                     return Err(DeliveryError::Io("primary sync poll failed".into()));
                 }
                 if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -755,7 +868,9 @@ impl WaylandClipboardAdapter {
             }
         };
 
-        if let Some(previous) = self.state.active_source_id { self.state.cancel_transfers(previous); }
+        if let Some(previous) = self.state.active_source_id {
+            self.state.cancel_transfers(previous);
+        }
         self.state.source_payloads.insert(source_id, payloads);
         self.state.active_source_id = Some(source_id);
         self.state.active_source = Some(owned);
@@ -772,16 +887,33 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         self.state.primary_metadata()
     }
 
-    fn read_primary(&mut self, connection_id: u64, generation: u64, max_bytes: usize, timeout: std::time::Duration) -> Result<Vec<u8>, DeliveryError> {
-        let deadline = std::time::Instant::now().checked_add(timeout).ok_or(DeliveryError::ProtocolUnavailable)?;
+    fn read_primary(
+        &mut self,
+        connection_id: u64,
+        generation: u64,
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, DeliveryError> {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(DeliveryError::ProtocolUnavailable)?;
         self.sync_until(deadline)?;
         let metadata = self.state.primary_metadata()?;
-        if metadata.connection_id != connection_id || metadata.generation != generation { return Err(DeliveryError::OwnershipLost); }
-        let mime = TEXT_MIMES.iter().find(|mime| metadata.mimes.iter().any(|m| m == **mime)).ok_or(DeliveryError::ProtocolUnavailable)?.to_string();
+        if metadata.connection_id != connection_id || metadata.generation != generation {
+            return Err(DeliveryError::OwnershipLost);
+        }
+        let mime = TEXT_MIMES
+            .iter()
+            .find(|mime| metadata.mimes.iter().any(|m| m == **mime))
+            .ok_or(DeliveryError::ProtocolUnavailable)?
+            .to_string();
         let (mut read_file, write_fd) = create_pipe()?;
         let raw_fd = read_file.as_raw_fd();
         let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 { return Err(DeliveryError::Io("pipe configuration failed".into())); }
+        if flags < 0 || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(DeliveryError::Io("pipe configuration failed".into()));
+        }
         match self.state.primary_offer.as_ref() {
             Some(ActiveOffer::Ext(o)) => o.receive(mime, write_fd.as_fd()),
             Some(ActiveOffer::Wlr(o)) => o.receive(mime, write_fd.as_fd()),
@@ -794,7 +926,9 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         })?;
         self.sync_until(deadline)?;
         let after = self.state.primary_metadata()?;
-        if after.connection_id != connection_id || after.generation != generation { return Err(DeliveryError::OwnershipLost); }
+        if after.connection_id != connection_id || after.generation != generation {
+            return Err(DeliveryError::OwnershipLost);
+        }
         Ok(bytes)
     }
 
@@ -1235,7 +1369,12 @@ mod primary_metadata_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut state = WaylandState::new();
-            state.source_payloads.insert(1, [("text/plain".to_string(), vec![b'x'; 65_537])].into_iter().collect());
+            state.source_payloads.insert(
+                1,
+                [("text/plain".to_string(), vec![b'x'; 65_537])]
+                    .into_iter()
+                    .collect(),
+            );
             state.handle_send(1, "text/plain", writer);
             let _ = tx.send(());
         });
@@ -1253,30 +1392,65 @@ mod primary_metadata_tests {
         let worker = std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
             let mut state = WaylandState::new();
-            state.source_payloads.insert(1, [("text/plain".to_string(), vec![b'x'; 65_537])].into_iter().collect());
+            state.source_payloads.insert(
+                1,
+                [("text/plain".to_string(), vec![b'x'; 65_537])]
+                    .into_iter()
+                    .collect(),
+            );
             let (mut primary_reader, _primary_writer) = nonblocking_pipe();
             let mut writer = Some(stalled_writer);
             let start = std::time::Instant::now();
-            let result = read_primary_pipe(&mut primary_reader, 1024, start + std::time::Duration::from_millis(150), || {
-                if let Some(fd) = writer.take() { state.handle_send(1, "text/plain", fd); }
-                Ok(())
-            });
+            let result = read_primary_pipe(
+                &mut primary_reader,
+                1024,
+                start + std::time::Duration::from_millis(150),
+                || {
+                    if let Some(fd) = writer.take() {
+                        state.handle_send(1, "text/plain", fd);
+                    }
+                    Ok(())
+                },
+            );
             let called = writer.is_none();
             let elapsed = start.elapsed();
             let _ = tx.send((result.is_err(), called, elapsed));
-            if elapsed >= std::time::Duration::from_millis(200) { return; }
+            if elapsed >= std::time::Duration::from_millis(200) {
+                return;
+            }
             state.handle_cancelled(1);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while state.transfer_count.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+            while state.transfer_count.load(Ordering::Acquire) != 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
             let _ = cancel_tx.send(state.transfer_count.load(Ordering::Acquire) == 0);
-            state.source_payloads.insert(2, [("text/plain".to_string(), vec![b'y'; 65_537])].into_iter().collect());
+            state.source_payloads.insert(
+                2,
+                [("text/plain".to_string(), vec![b'y'; 65_537])]
+                    .into_iter()
+                    .collect(),
+            );
             let (mut reader, writer) = nonblocking_pipe();
             state.handle_send(2, "text/plain", writer);
-            let bytes = read_primary_pipe(&mut reader, 65_537, std::time::Instant::now() + std::time::Duration::from_secs(1), || Ok(())).unwrap();
+            let bytes = read_primary_pipe(
+                &mut reader,
+                65_537,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                || Ok(()),
+            )
+            .unwrap();
             assert_eq!(bytes, vec![b'y'; 65_537]);
         });
         let result = rx.recv_timeout(std::time::Duration::from_millis(200));
-        let cancelled = if result.is_ok() { cancel_rx.recv_timeout(std::time::Duration::from_millis(1100)).ok() } else { None };
+        let cancelled = if result.is_ok() {
+            cancel_rx
+                .recv_timeout(std::time::Duration::from_millis(1100))
+                .ok()
+        } else {
+            None
+        };
         drop(stalled_reader);
         worker.join().unwrap();
         assert_eq!(cancelled, Some(true));
@@ -1294,8 +1468,15 @@ mod primary_metadata_tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut state = WaylandState::new();
-            state.source_payloads.insert(1, [("text/plain".to_string(), vec![b'x'; 65_537])].into_iter().collect());
-            for writer in writers { state.handle_send(1, "text/plain", writer); }
+            state.source_payloads.insert(
+                1,
+                [("text/plain".to_string(), vec![b'x'; 65_537])]
+                    .into_iter()
+                    .collect(),
+            );
+            for writer in writers {
+                state.handle_send(1, "text/plain", writer);
+            }
             let count = state.transfer_count.load(Ordering::Acquire);
             let _ = tx.send((count, state.transfer_count.clone()));
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -1305,7 +1486,9 @@ mod primary_metadata_tests {
         let (count, remaining) = count.unwrap();
         assert_eq!(count, 8);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while remaining.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+        while remaining.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         let done = remaining.load(Ordering::Acquire) == 0;
         let _ = release_tx.send(());
         worker.join().unwrap();
@@ -1319,13 +1502,27 @@ mod primary_metadata_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut state = WaylandState::new();
-            state.source_payloads.insert(1, [("text/plain".to_string(), vec![b'x'; 65_537])].into_iter().collect());
+            state.source_payloads.insert(
+                1,
+                [("text/plain".to_string(), vec![b'x'; 65_537])]
+                    .into_iter()
+                    .collect(),
+            );
             state.handle_send(1, "text/plain", writer);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while state.transfer_count.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(5)); }
+            while state.transfer_count.load(Ordering::Acquire) != 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let expired = state.transfer_count.load(Ordering::Acquire) == 0;
             state.finish_device();
-            state.source_payloads.insert(1, [("text/plain".to_string(), b"ok".to_vec())].into_iter().collect());
+            state.source_payloads.insert(
+                1,
+                [("text/plain".to_string(), b"ok".to_vec())]
+                    .into_iter()
+                    .collect(),
+            );
             let (mut reader, writer) = create_pipe().unwrap();
             state.handle_send(1, "text/plain", writer);
             let mut bytes = Vec::new();
@@ -1340,8 +1537,14 @@ mod primary_metadata_tests {
 
     #[test]
     fn learning_example_is_opt_in_with_correct_binding() {
-        let config = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/reference.toml"));
-        let niri = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/void/niri/vold.kdl"));
+        let config = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/reference.toml"
+        ));
+        let niri = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/void/niri/vold.kdl"
+        ));
         assert!(config.contains("[learning]\nenabled = false"));
         assert!(niri.contains("// Mod+Alt+L { spawn \"voldctl\" \"learn\"; }"));
     }
@@ -1363,14 +1566,19 @@ mod primary_metadata_tests {
     fn default_adapter_primary_access_is_closed() {
         let mut mock = MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1);
         assert!(mock.primary_offer().is_err());
-        assert!(mock.read_primary(0, 0, 100, std::time::Duration::from_millis(1)).is_err());
+        assert!(mock
+            .read_primary(0, 0, 100, std::time::Duration::from_millis(1))
+            .is_err());
     }
     fn nonblocking_pipe() -> (File, OwnedFd) {
         let (read, write) = create_pipe().unwrap();
         let fd = read.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert!(flags >= 0);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
         (read, write)
     }
 
@@ -1378,12 +1586,38 @@ mod primary_metadata_tests {
     fn primary_pipe_enforces_byte_limit_and_deadline() {
         let (mut read, write) = nonblocking_pipe();
         write_all_and_close(write, b"1234");
-        assert_eq!(read_primary_pipe(&mut read, 4, std::time::Instant::now() + std::time::Duration::from_secs(1), || Ok(())).unwrap(), b"1234");
+        assert_eq!(
+            read_primary_pipe(
+                &mut read,
+                4,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                || Ok(())
+            )
+            .unwrap(),
+            b"1234"
+        );
         let (mut read, write) = nonblocking_pipe();
         write_all_and_close(write, b"12345");
-        assert_eq!(read_primary_pipe(&mut read, 4, std::time::Instant::now() + std::time::Duration::from_secs(1), || Ok(())).unwrap_err(), DeliveryError::OfferTooLarge);
+        assert_eq!(
+            read_primary_pipe(
+                &mut read,
+                4,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                || Ok(())
+            )
+            .unwrap_err(),
+            DeliveryError::OfferTooLarge
+        );
         let (mut read, _write) = nonblocking_pipe();
-        assert!(matches!(read_primary_pipe(&mut read, 4, std::time::Instant::now() + std::time::Duration::from_millis(10), || Ok(())), Err(DeliveryError::Io(_))));
+        assert!(matches!(
+            read_primary_pipe(
+                &mut read,
+                4,
+                std::time::Instant::now() + std::time::Duration::from_millis(10),
+                || Ok(())
+            ),
+            Err(DeliveryError::Io(_))
+        ));
     }
 
     #[test]
@@ -1393,16 +1627,33 @@ mod primary_metadata_tests {
         let generation = state.primary_generation;
         let (mut read, _write) = nonblocking_pipe();
         state.set_primary_offer(None);
-        assert_eq!(read_primary_pipe(&mut read, 4, std::time::Instant::now() + std::time::Duration::from_secs(1), || validate_primary_identity(&state, id, generation)).unwrap_err(), DeliveryError::OwnershipLost);
-        assert_eq!(validate_primary_identity(&state, id + 1, state.primary_generation), Err(DeliveryError::OwnershipLost));
+        assert_eq!(
+            read_primary_pipe(
+                &mut read,
+                4,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                || validate_primary_identity(&state, id, generation)
+            )
+            .unwrap_err(),
+            DeliveryError::OwnershipLost
+        );
+        assert_eq!(
+            validate_primary_identity(&state, id + 1, state.primary_generation),
+            Err(DeliveryError::OwnershipLost)
+        );
     }
 
     #[test]
     fn primary_default_does_not_fall_back_to_clipboard() {
         let mut mock = MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1);
-        mock.simulate_external_copy(vec![ClipboardPayload { mime: "text/plain".into(), bytes: b"private".to_vec() }]);
+        mock.simulate_external_copy(vec![ClipboardPayload {
+            mime: "text/plain".into(),
+            bytes: b"private".to_vec(),
+        }]);
         assert!(mock.primary_offer().is_err());
-        assert!(mock.read_primary(1, 1, 1024, std::time::Duration::from_millis(10)).is_err());
+        assert!(mock
+            .read_primary(1, 1, 1024, std::time::Duration::from_millis(10))
+            .is_err());
         assert_eq!(mock.inspect_count, 0);
     }
 
@@ -1414,9 +1665,15 @@ mod primary_metadata_tests {
         assert_eq!(baseline.generation, 0);
         state.finish_device();
         assert!(state.primary_metadata().is_err());
-        assert!(validate_primary_identity(&state, baseline.connection_id, baseline.generation).is_err());
+        assert!(
+            validate_primary_identity(&state, baseline.connection_id, baseline.generation).is_err()
+        );
         let reconnected = WaylandState::new();
-        assert!(validate_primary_identity(&reconnected, baseline.connection_id, baseline.generation).is_err());
+        assert!(validate_primary_identity(
+            &reconnected,
+            baseline.connection_id,
+            baseline.generation
+        )
+        .is_err());
     }
-
 }

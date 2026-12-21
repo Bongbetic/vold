@@ -283,12 +283,20 @@ mod tests {
         let mut server = EventBroadcaster::bind(&path).unwrap();
         let original = encode_event(server.latest_snapshot()).unwrap();
         let event = Event::redacted(EventWire::StateChanged {
-            state: State::Idle, mode: None, utterance_id: None, profile: None,
-            app_id: None, sensitive: false, output: "x".repeat(MAX_NDJSON_LINE_BYTES),
-        }).unwrap();
+            state: State::Idle,
+            mode: None,
+            utterance_id: None,
+            profile: None,
+            app_id: None,
+            sensitive: false,
+            output: "x".repeat(MAX_NDJSON_LINE_BYTES),
+        })
+        .unwrap();
         assert!(server.publish(&event).is_err());
         let mut client = UnixStream::connect(&path).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         assert_eq!(server.accept_subscribers().unwrap(), 1);
         let mut received = vec![0; original.len()];
         client.read_exact(&mut received).unwrap();

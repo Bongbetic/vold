@@ -65,7 +65,12 @@ pub enum StageOutcome {
 pub trait StageAsr {
     fn exited(&mut self) -> io::Result<bool>;
     fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl>;
-    fn warmup_cancellable(&mut self, deadline: Deadline, id: u64, _cancel: &AtomicBool) -> io::Result<AsrControl> {
+    fn warmup_cancellable(
+        &mut self,
+        deadline: Deadline,
+        id: u64,
+        _cancel: &AtomicBool,
+    ) -> io::Result<AsrControl> {
         self.warmup(deadline, id)
     }
     fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl>;
@@ -110,8 +115,15 @@ impl StageAsr for ManagedAsr {
             .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
             .warmup(deadline, utterance_id)
     }
-    fn warmup_cancellable(&mut self, deadline: Deadline, id: u64, cancel: &AtomicBool) -> io::Result<AsrControl> {
-        self.session().ok_or_else(|| io::Error::other("ASR worker unavailable"))?.warmup_cancellable(deadline, id, cancel)
+    fn warmup_cancellable(
+        &mut self,
+        deadline: Deadline,
+        id: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrControl> {
+        self.session()
+            .ok_or_else(|| io::Error::other("ASR worker unavailable"))?
+            .warmup_cancellable(deadline, id, cancel)
     }
     fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {
         self.session()
@@ -205,7 +217,12 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
     pub fn warmup(&mut self, deadline: Deadline, utterance_id: u64) -> io::Result<AsrControl> {
         self.asr.warmup(deadline, utterance_id)
     }
-    pub fn warmup_cancellable(&mut self, deadline: Deadline, id: u64, cancel: &AtomicBool) -> io::Result<AsrControl> {
+    pub fn warmup_cancellable(
+        &mut self,
+        deadline: Deadline,
+        id: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<AsrControl> {
         self.asr.warmup_cancellable(deadline, id, cancel)
     }
     pub fn unload(&mut self, deadline: Deadline) -> io::Result<AsrControl> {

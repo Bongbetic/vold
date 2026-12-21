@@ -83,17 +83,27 @@ impl SqliteStore {
                 && s.len() <= 128
                 && (1..=8).contains(&s.split_whitespace().count())
                 && s.split_whitespace().all(|word| normalize_key(word).is_ok())
-                && s.split_whitespace().collect::<Vec<_>>().windows(2).all(|pair| {
-                    let core = |c: char| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c);
-                    pair[0].chars().last().is_some_and(core) && pair[1].chars().next().is_some_and(core)
-                })
+                && s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .all(|pair| {
+                        let core = |c: char| {
+                            c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+                        };
+                        pair[0].chars().last().is_some_and(core)
+                            && pair[1].chars().next().is_some_and(core)
+                    })
         }
         if !valid(spoken) || !valid(replacement) {
             return Err(StoreError::InvalidInput);
         }
         let normalized: String = spoken.nfkc().flat_map(char::to_lowercase).collect();
-        let key = normalized.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
-        if key.is_empty() { return Err(StoreError::InvalidInput); }
+        let key = normalized
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_string();
+        if key.is_empty() {
+            return Err(StoreError::InvalidInput);
+        }
         if key.len() > 128 || key.split_whitespace().count() > 8 {
             return Err(StoreError::InvalidInput);
         }
@@ -111,31 +121,57 @@ impl SqliteStore {
         if !exists && count >= 1024 {
             return Err(StoreError::InvalidInput);
         }
-        let previous: Option<String> = tx.query_row("SELECT replacement FROM learned_phrases WHERE spoken_norm = ?1", params![key], |r| r.get(0)).optional().map_err(db_err)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT replacement FROM learned_phrases WHERE spoken_norm = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
         tx.execute("INSERT OR REPLACE INTO learned_undo (singleton, spoken_norm, previous) VALUES (1, ?1, ?2)", params![key, previous]).map_err(db_err)?;
         tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, replacement]).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
 
     pub fn learned_phrases(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT spoken_norm, replacement FROM learned_phrases ORDER BY spoken_norm").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT spoken_norm, replacement FROM learned_phrases ORDER BY spoken_norm")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
     pub fn undo_learned_phrase(&mut self) -> Result<bool, StoreError> {
         let tx = self.conn.transaction().map_err(db_err)?;
-        let undo: Option<(String, Option<String>)> = tx.query_row("SELECT spoken_norm, previous FROM learned_undo WHERE singleton = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db_err)?;
+        let undo: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT spoken_norm, previous FROM learned_undo WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
         if let Some((key, previous)) = undo {
             if let Some(value) = previous {
                 tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, value]).map_err(db_err)?;
             } else {
-                tx.execute("DELETE FROM learned_phrases WHERE spoken_norm = ?1", params![key]).map_err(db_err)?;
+                tx.execute(
+                    "DELETE FROM learned_phrases WHERE spoken_norm = ?1",
+                    params![key],
+                )
+                .map_err(db_err)?;
             }
-            tx.execute("DELETE FROM learned_undo WHERE singleton = 1", []).map_err(db_err)?;
+            tx.execute("DELETE FROM learned_undo WHERE singleton = 1", [])
+                .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(true)
-        } else { Ok(false) }
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {
@@ -407,7 +443,10 @@ mod learned_tests {
         {
             let mut store = SqliteStore::open(&path).unwrap();
             assert!(store.undo_learned_phrase().unwrap());
-            assert_eq!(store.learned_phrases().unwrap(), vec![("blue berry".into(), "First".into())]);
+            assert_eq!(
+                store.learned_phrases().unwrap(),
+                vec![("blue berry".into(), "First".into())]
+            );
             assert!(!store.undo_learned_phrase().unwrap());
             assert_eq!(store.dict_list().unwrap()[0].canonical, "Manual");
             store.learn_phrase("red berry", "RedBerry").unwrap();
@@ -415,7 +454,10 @@ mod learned_tests {
         {
             let mut store = SqliteStore::open(&path).unwrap();
             assert!(store.undo_learned_phrase().unwrap());
-            assert_eq!(store.learned_phrases().unwrap(), vec![("blue berry".into(), "First".into())]);
+            assert_eq!(
+                store.learned_phrases().unwrap(),
+                vec![("blue berry".into(), "First".into())]
+            );
             assert!(!store.undo_learned_phrase().unwrap());
             assert_eq!(store.dict_list().unwrap()[0].canonical, "Manual");
         }
@@ -433,8 +475,21 @@ mod learned_tests {
             store.learn_phrase("re sign", "redo").unwrap();
         }
         let store = SqliteStore::open(&path).unwrap();
-        let rows: Vec<(String, String)> = store.conn.prepare("SELECT spoken_norm, replacement FROM learned_phrases ORDER BY spoken_norm").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-        assert_eq!(rows, vec![("re sign".into(), "redo".into()), ("re-sign".into(), "renew".into())]);
+        let rows: Vec<(String, String)> = store
+            .conn
+            .prepare("SELECT spoken_norm, replacement FROM learned_phrases ORDER BY spoken_norm")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("re sign".into(), "redo".into()),
+                ("re-sign".into(), "renew".into())
+            ]
+        );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -447,15 +502,30 @@ mod learned_tests {
         {
             let mut store = SqliteStore::open(&path).unwrap();
             assert!(store.learn_phrase("silent. Rain", "Climate").is_err());
-            assert!(store.learn_phrase("silent rain", "Climate. Change").is_err());
+            assert!(store
+                .learn_phrase("silent rain", "Climate. Change")
+                .is_err());
             store.conn.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES ('silent. rain', 'Climate')", []).unwrap();
             store.learn_phrase("silent rain", "Weather").unwrap();
             assert!(store.undo_learned_phrase().unwrap());
         }
         let store = SqliteStore::open(&path).unwrap();
-        let entries: Vec<_> = store.learned_phrases().unwrap().into_iter().map(|(a, b)| crate::cleanup::Entry::learned(&a, &b)).collect();
-        let prepared = crate::cleanup::PreparedText::new("silent rain", crate::cleanup::Profile::Prompt, &entries).unwrap();
-        assert_eq!(prepared.finish(prepared.input(), "stop").unwrap(), "silent rain");
+        let entries: Vec<_> = store
+            .learned_phrases()
+            .unwrap()
+            .into_iter()
+            .map(|(a, b)| crate::cleanup::Entry::learned(&a, &b))
+            .collect();
+        let prepared = crate::cleanup::PreparedText::new(
+            "silent rain",
+            crate::cleanup::Profile::Prompt,
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.finish(prepared.input(), "stop").unwrap(),
+            "silent rain"
+        );
         assert_eq!(prepared.fallback().unwrap(), "silent rain");
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -463,10 +533,37 @@ mod learned_tests {
 
     #[test]
     fn protected_forms_survive_restart_in_both_cleanup_paths() {
-        let dir = std::env::temp_dir().join(format!("vold-protected-restart-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("vold-protected-restart-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("store.sqlite");
-        let words = ["quadrillionths", "thirds", "fifths", "twentieths", "hundredths", "thousandths", "millionths", "quadrillion", "quadrillionth", "quintillions", "sextillionth", "milliards", "trillions", "hundreds", "thousands", "wonʼt", "don‘t", "twenty‐one", "twenty‑one", "twenty‒one", "twenty–one", "twenty—one", "twenty−one", "won‛t", "don‚t"];
+        let words = [
+            "quadrillionths",
+            "thirds",
+            "fifths",
+            "twentieths",
+            "hundredths",
+            "thousandths",
+            "millionths",
+            "quadrillion",
+            "quadrillionth",
+            "quintillions",
+            "sextillionth",
+            "milliards",
+            "trillions",
+            "hundreds",
+            "thousands",
+            "wonʼt",
+            "don‘t",
+            "twenty‐one",
+            "twenty‑one",
+            "twenty‒one",
+            "twenty–one",
+            "twenty—one",
+            "twenty−one",
+            "won‛t",
+            "don‚t",
+        ];
         for word in words {
             for (source, replacement, input) in [(word, "Alpha", word), ("Alpha", word, "Alpha")] {
                 {
@@ -474,9 +571,23 @@ mod learned_tests {
                     store.learn_phrase(source, replacement).unwrap();
                 }
                 let mut store = SqliteStore::open(&path).unwrap();
-                let entries: Vec<_> = store.learned_phrases().unwrap().into_iter().map(|(a, b)| crate::cleanup::Entry::learned(&a, &b)).collect();
-                let prepared = crate::cleanup::PreparedText::new(input, crate::cleanup::Profile::Document, &entries).unwrap();
-                assert_eq!(prepared.finish(prepared.input(), "stop").unwrap(), format!("{input} "), "{word}");
+                let entries: Vec<_> = store
+                    .learned_phrases()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(a, b)| crate::cleanup::Entry::learned(&a, &b))
+                    .collect();
+                let prepared = crate::cleanup::PreparedText::new(
+                    input,
+                    crate::cleanup::Profile::Document,
+                    &entries,
+                )
+                .unwrap();
+                assert_eq!(
+                    prepared.finish(prepared.input(), "stop").unwrap(),
+                    format!("{input} "),
+                    "{word}"
+                );
                 assert_eq!(prepared.fallback().unwrap(), format!("{input} "), "{word}");
                 assert!(store.undo_learned_phrase().unwrap());
             }
@@ -485,10 +596,24 @@ mod learned_tests {
                 store.learn_phrase(word, "Alpha").unwrap();
             }
             let mut store = SqliteStore::open(&path).unwrap();
-            let entries: Vec<_> = store.learned_phrases().unwrap().into_iter().map(|(a, b)| crate::cleanup::Entry::learned(&a, &b)).collect();
+            let entries: Vec<_> = store
+                .learned_phrases()
+                .unwrap()
+                .into_iter()
+                .map(|(a, b)| crate::cleanup::Entry::learned(&a, &b))
+                .collect();
             let input = format!("five {word} of a gram");
-            let prepared = crate::cleanup::PreparedText::new(&input, crate::cleanup::Profile::Document, &entries).unwrap();
-            assert_eq!(prepared.finish(prepared.input(), "stop").unwrap(), format!("{input} "), "{word}");
+            let prepared = crate::cleanup::PreparedText::new(
+                &input,
+                crate::cleanup::Profile::Document,
+                &entries,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.finish(prepared.input(), "stop").unwrap(),
+                format!("{input} "),
+                "{word}"
+            );
             assert_eq!(prepared.fallback().unwrap(), format!("{input} "), "{word}");
             assert!(store.undo_learned_phrase().unwrap());
         }
@@ -500,15 +625,32 @@ mod learned_tests {
         let dir = std::env::temp_dir().join(format!("vold-hyphen-positive-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("store.sqlite");
-        for (source, replacement) in [("blue berry", "BlueBerry"), ("re‐sign", "renew"), ("renew", "re‐sign")] {
+        for (source, replacement) in [
+            ("blue berry", "BlueBerry"),
+            ("re‐sign", "renew"),
+            ("renew", "re‐sign"),
+        ] {
             {
                 let mut store = SqliteStore::open(&path).unwrap();
                 store.learn_phrase(source, replacement).unwrap();
             }
             let mut store = SqliteStore::open(&path).unwrap();
-            let entries: Vec<_> = store.learned_phrases().unwrap().into_iter().map(|(a, b)| crate::cleanup::Entry::learned(&a, &b)).collect();
-            let prepared = crate::cleanup::PreparedText::new(source, crate::cleanup::Profile::Document, &entries).unwrap();
-            assert_eq!(prepared.finish(prepared.input(), "stop").unwrap(), format!("{replacement} "));
+            let entries: Vec<_> = store
+                .learned_phrases()
+                .unwrap()
+                .into_iter()
+                .map(|(a, b)| crate::cleanup::Entry::learned(&a, &b))
+                .collect();
+            let prepared = crate::cleanup::PreparedText::new(
+                source,
+                crate::cleanup::Profile::Document,
+                &entries,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.finish(prepared.input(), "stop").unwrap(),
+                format!("{replacement} ")
+            );
             assert_eq!(prepared.fallback().unwrap(), format!("{replacement} "));
             assert!(store.undo_learned_phrase().unwrap());
         }
@@ -520,19 +662,27 @@ mod learned_tests {
         let mut store = SqliteStore::open_in_memory().unwrap();
         assert!(store.learn_phrase("valid", "!").is_err());
         assert!(store.learn_phrase("valid", &"x".repeat(129)).is_err());
-        assert!(store.learn_phrase("valid", "one two three four five six seven eight nine").is_err());
+        assert!(store
+            .learn_phrase("valid", "one two three four five six seven eight nine")
+            .is_err());
         let expanded = "Ⅷ".repeat(33);
         assert!(expanded.len() <= 128);
         assert!(normalize_key(&expanded).unwrap().len() > 128);
         assert!(store.learn_phrase(&expanded, "valid").is_err());
-        for i in 0..1024 { store.learn_phrase(&format!("key{i}"), "valid").unwrap(); }
+        for i in 0..1024 {
+            store.learn_phrase(&format!("key{i}"), "valid").unwrap();
+        }
         assert!(store.learn_phrase("overflow", "valid").is_err());
         assert!(store.learn_phrase("key0", "updated").is_ok());
     }
 
     #[test]
     fn learned_phrase_survives_reopen_without_passage_or_history() {
-        let dir = std::env::temp_dir().join(format!("vold-learned-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "vold-learned-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("store.sqlite");
         {
@@ -541,7 +691,14 @@ mod learned_tests {
             store.learn_phrase("blue berry", "blueBerry").unwrap();
         }
         let store = SqliteStore::open(&path).unwrap();
-        let rows: Vec<(String, String)> = store.conn.prepare("SELECT spoken_norm, replacement FROM learned_phrases").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        let rows: Vec<(String, String)> = store
+            .conn
+            .prepare("SELECT spoken_norm, replacement FROM learned_phrases")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
         assert_eq!(rows, vec![("blue berry".into(), "blueBerry".into())]);
         assert!(store.history_list(10).unwrap().is_empty());
         assert!(store.dict_list().unwrap().is_empty());

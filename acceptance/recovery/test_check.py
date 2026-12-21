@@ -827,6 +827,137 @@ server.accept()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
 
+    def test_ac13_outer_timeout_stops_nested_journey_processes_only(self):
+        import check
+        import signal
+
+        self.assertTrue(callable(getattr(check, "gate_command", None)))
+        journey = Path(__file__).with_name("journey.py")
+        self.assertTrue(journey.is_file())
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = Path(directory)
+            pids = root / "pids"
+            marker = root / "marker"
+            grandchild = (
+                "import pathlib,sys,time; time.sleep(2.5); "
+                "pathlib.Path(sys.argv[1]).write_text('alive'); time.sleep(10)"
+            )
+            child = (
+                "import os,pathlib,subprocess,sys,time; "
+                "p=subprocess.Popen([sys.executable,'-c',sys.argv[3],sys.argv[2]]); "
+                "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {p.pid}'); "
+                "time.sleep(10)"
+            )
+            runner = (
+                "import sys; sys.path.insert(0,sys.argv[1]); import journey; "
+                "journey.run([sys.executable,'-c',sys.argv[4],sys.argv[2],"
+                "sys.argv[3],sys.argv[5]], timeout=10)"
+            )
+            unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    check.gate_command(
+                        [sys.executable, "-c", runner, str(journey.parent), str(pids),
+                         str(marker), child, grandchild], timeout=1.5,
+                    )
+                self.assertTrue(pids.exists(), "nested processes did not start before timeout")
+                owned = [int(pid) for pid in pids.read_text().split()]
+                self.assertEqual(len(owned), 2)
+                time.sleep(1.5)
+                self.assertFalse(marker.exists(), "nested grandchild survived outer timeout")
+                for pid in owned:
+                    proc_stat = Path(f"/proc/{pid}/stat")
+                    self.assertTrue(
+                        not proc_stat.exists() or proc_stat.read_text().split(") ", 1)[1][0] == "Z",
+                        f"test-owned process {pid} survived outer timeout",
+                    )
+                self.assertIsNone(unrelated.poll(), "unrelated process was terminated")
+            finally:
+                if pids.exists():
+                    try:
+                        os.killpg(int(pids.read_text().split()[0]), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                unrelated.kill()
+                unrelated.wait(timeout=2)
+
+    def test_ac13_early_child_exit_cleans_pipe_holding_worker(self):
+        import check
+        import signal
+
+        self.assertTrue(callable(getattr(check, "gate_command", None)))
+        journey = Path(__file__).with_name("journey.py")
+        self.assertTrue(journey.is_file())
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+                root = Path(directory)
+                pidfile, marker = root / "pid", root / "marker"
+                worker = "import pathlib,sys,time; time.sleep(1); pathlib.Path(sys.argv[1]).touch()"
+                child = ("import pathlib,subprocess,sys; "
+                         "p=subprocess.Popen([sys.executable,'-c',sys.argv[3],sys.argv[2]]); "
+                         "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); sys.exit(int(sys.argv[4]))")
+                runner = ("import subprocess,sys; sys.path.insert(0,sys.argv[1]); import journey; "
+                          "journey.run([sys.executable,'-c',sys.argv[4],sys.argv[2],sys.argv[3],"
+                          "sys.argv[5],sys.argv[6]], timeout=3, stdout=subprocess.PIPE, stderr=subprocess.PIPE)")
+                unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+                try:
+                    try:
+                        check.gate_command([sys.executable, "-c", runner, str(journey.parent),
+                                            str(pidfile), str(marker), child, worker, str(exit_code)], timeout=0.5)
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+                        pass
+                    self.assertTrue(pidfile.exists(), "worker did not start")
+                    time.sleep(1.2)
+                    self.assertFalse(marker.exists(), "worker survived early child exit")
+                    proc = Path(f"/proc/{pidfile.read_text()}/stat")
+                    self.assertTrue(not proc.exists() or proc.read_text().split(") ", 1)[1][0] == "Z")
+                    self.assertIsNone(unrelated.poll(), "unrelated process was terminated")
+                finally:
+                    if pidfile.exists():
+                        try:
+                            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    unrelated.kill()
+                    unrelated.wait(timeout=2)
+
+    def test_ac13_journey_reports_complete_sanitized_recovery(self):
+        journey = Path(__file__).with_name("journey.py")
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory)
+            command = [sys.executable, str(journey), "--cycles"]
+            for count in ("0", "101"):
+                result = subprocess.run(
+                    command + [count], env=env, capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+            result = subprocess.run(
+                command + ["2"], env=env, capture_output=True, timeout=450,
+            )
+            self.assertEqual(result.returncode, 0, "journey failed")
+            report = json.loads(result.stdout)
+            self.assertEqual(report.get("complete"), True)
+            self.assertEqual(report.get("cycles"), 2)
+            self.assertEqual(report.get("deliveries"), 2)
+            for key in ("leaked_children", "fd_growth", "duplicates", "disclosures"):
+                self.assertEqual(report.get(key), 0, key)
+            self.assertLessEqual(
+                set(report),
+                {"complete", "cycles", "deliveries", "leaked_children", "fd_growth",
+                 "duplicates", "disclosures", "timings"},
+            )
+            self.assertEqual(result.stderr, b"")
+
+    def test_declared_gate_commands_are_available(self):
+        result = subprocess.run(
+            [sys.executable, Path(__file__).with_name("check.py"), "--help"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        for gate in ("regression", "integration", "security", "e2e"):
+            with self.subTest(gate=gate):
+                self.assertIn(gate, result.stdout)
+
     def test_gate_report(self):
 
         self.assertEqual(
