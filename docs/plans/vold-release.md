@@ -49,13 +49,16 @@ Upgrade the app only. Keep your existing models and configuration. Download vold
 ## End-to-End Verification
 python3 acceptance/recovery/check.py e2e
 
+## Architecture Review
+- Reviewer: GPT-6.3 Astra Medium
+
 ## Readiness
 ```json
 {
   "risk": "critical",
   "reason": "A privileged desktop upgrade touches a service with private SQLite state and publishes downloadable binaries.",
   "checks": {
-    "regression": {"command":"python3 acceptance/release/package.py regression","cases":{"adapter":["AC-3"],"workspace":["AC-3"],"package":["AC-1","AC-2"]}},
+    "regression": {"command":"python3 acceptance/release/package.py regression","cases":{"adapter":["AC-3"],"workspace":["AC-3"],"package":["AC-1","AC-2","AC-4","AC-5"]}},
     "integration": {"command":"python3 acceptance/recovery/check.py integration","cases":{"control":["AC-3"],"models":["AC-3"],"gui":["AC-3"],"learning":["AC-3"]}},
     "security": {"command":"python3 acceptance/recovery/check.py security","cases":{"privacy":["AC-3"]}},
     "e2e": {"command":"python3 acceptance/recovery/check.py e2e","cases":{"recovery":["AC-3"]}},
@@ -115,3 +118,23 @@ python3 acceptance/recovery/check.py e2e
 - [ ] AC-1: Release surfaces agree on v1.2.0 and revision 1, retain existing model URLs, document opt-in, undo, backup and upgrade, and offer the three correct app assets.
 - [ ] AC-2: Two clean builds yield identical complete bundle bytes with the expected native binaries, UI and reference files, correct checksums and no models, user data or private evidence. Corrupt or incomplete output is refused.
 - [ ] AC-3: The new regression adapter proves complete workspace and package results and fails closed on missing or failed evidence. Existing recovery, GUI, privacy, learning, 100-cycle journey and status latency gates remain required.
+
+### Ticket T2: Reject hidden archive data and stop owned regression descendants
+- Labels: ticket, ready-for-agent
+- Blocked by: T1
+- Touches: literal:acceptance/release/package.py, literal:acceptance/release/test_package.py
+- Method: tdd
+- Verification: python3 -m unittest discover -s acceptance/release
+- Review depth: deep (security, data)
+
+**Scope**
+- Keep the reviewed T1 work at 3f36121d. Add only the two final-review regressions below. Demonstrate both failures against that implementation before fixing them. Preserve all original criteria, checks, limits and release boundaries.
+- Exercise the real package and repository index separately. Append a second archive after the first end marker, recompress and refresh all affected metadata and checksums so failure depends on the trailing bytes. Verify complete tar termination after the last parsed member and permit legitimate zero padding.
+- Use a short test timeout and the actual recovery gate_command with a synchronized synthetic child in a new session. Use a second subtest with a nested session inheriting the outer output pipes. Bound the fixture itself even on failure. In both cases prove termination and reaping before return and verify a separately launched unrelated process survives. Bound cleanup under one deadline, including successive adoptions and pipe handling. Use exact ownership, such as an isolated per-invocation Linux child subreaper, and avoid stale PID signals. Preserve timeout propagation and successful output.
+
+**Out of Scope**
+- No changes to the recovery runner, other suites, host configuration, release assets, runtime, dependencies or rollout steps. Never target processes by name, user or global group.
+
+**Acceptance Criteria**
+- [ ] AC-4: Validation rejects non-padding bytes after the end of either decompressed XBPS archive even with refreshed metadata and checksums. Valid padded archives still pass.
+- [ ] AC-5: On timeout the release runner stops and reaps its own descendants across nested sessions within bounded cleanup time, leaves unrelated processes running and propagates timeout without success output.
