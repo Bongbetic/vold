@@ -14,7 +14,7 @@
   <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[Download V.O.L.D. v1.1.3](https://github.com/Bongbetic/vold/releases/tag/v1.1.3)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[Download V.O.L.D. v1.2.0](https://github.com/Bongbetic/vold/releases/tag/v1.2.0)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
@@ -72,19 +72,21 @@ Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
 
 ### Step 1: Install the V.O.L.D. App (~3.3 MB)
 
-This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.1.3 release page](https://github.com/Bongbetic/vold/releases/tag/v1.1.3).
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.2.0 release page](https://github.com/Bongbetic/vold/releases/tag/v1.2.0).
 
 Copy and paste into your terminal:
 
 ```sh
 mkdir -p ~/vold-install && cd ~/vold-install
 
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.3/vold-1.1.3_1.x86_64.xbps
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.3/x86_64-repodata
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.1.3/SHA256SUMS
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/vold-1.2.0_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/SHA256SUMS
 
 sha256sum -c SHA256SUMS
-sudo xbps-install -R "$PWD" -y vold
+xbps-install -n -i -R "$PWD" vold-1.2.0_1
+# After reviewing the transaction and making a verified backup, run with operator privilege:
+xbps-install -i -R "$PWD" vold-1.2.0_1
 ```
 
 **What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.
