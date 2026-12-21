@@ -3092,3 +3092,168 @@ fn config_validate_rejects_zero_warmup_timeout_and_keeps_default() {
     cfg.asr.warmup_timeout_ms = 0;
     assert!(cfg.validate().is_err());
 }
+
+mod recovery_regressions {
+use super::home;
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::{Duration, Instant}};
+use vold::{capture::{CaptureSource, SourceError, SpeechDetector}, cleanup::Profile,
+    pipeline::{DaemonPipeline, StageCancellation, StageOutcome, StartOutcome}, supervision::Deadline};
+struct Source;
+impl CaptureSource for Source {
+    fn start(&mut self) -> Result<(), SourceError> { Ok(()) }
+    fn finish(&mut self) -> Result<Vec<i16>, SourceError> { Ok(vec![1; 2400]) }
+    fn cancel(&mut self) -> Result<(), SourceError> { Ok(()) }
+}
+struct Vad;
+impl SpeechDetector for Vad {
+    fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> { Ok(samples.to_vec()) }
+}
+fn fixture() -> (PathBuf, PathBuf, PathBuf, DaemonPipeline<Source, Vad>) {
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    let marker = root.join("first");
+    let launches = root.join("launches");
+    let code = format!(r##"#!/usr/sbin/python3
+import json,os,socket
+open({launches:?},'a').write('launch\n')
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+f.readline();f.write(b'{{"op":"warmup","status":"ready"}}\n');q=json.loads(f.readline())
+if not os.path.exists({marker:?}):
+ open({marker:?},'w').close()
+else:
+ f.write(json.dumps({{'status':'ok','utterance_id':q['utterance_id'],'text':'recovered','latency_ms':1}}).encode()+b'\n');f.readline()
+"##, marker=marker.to_str().unwrap(), launches=launches.to_str().unwrap());
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let daemon = DaemonPipeline::open(&root, &runtime, &script, Source, Vad, Profile::Default, vec![], deadline()).unwrap();
+    (root, script, launches, daemon)
+}
+fn deadline() -> Deadline { Deadline(Instant::now() + Duration::from_secs(2)) }
+
+#[test]
+fn test_ac7_shutdown_cancels_hung_warmup_before_deadline() {
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    let marker = root.join("warmup");
+    let pidfile = root.join("pid");
+    let code = format!(r##"#!/usr/sbin/python3
+import os,socket,time
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0)
+open({pid:?},'w').write(str(os.getpid()))
+f.readline();open({marker:?},'w').close();time.sleep(10)
+"##, pid=pidfile.to_str().unwrap(), marker=marker.to_str().unwrap());
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut daemon = DaemonPipeline::open(&root, &runtime, &script, Source, Vad, Profile::Default, vec![], Deadline(Instant::now()+Duration::from_secs(3))).unwrap();
+    daemon.prewarm(Deadline(Instant::now()+Duration::from_secs(3)), false).unwrap();
+    let until = Instant::now()+Duration::from_secs(2);
+    while !marker.exists() { assert!(Instant::now()<until); std::thread::sleep(Duration::from_millis(5)); }
+    let pid: libc::pid_t = std::fs::read_to_string(pidfile).unwrap().parse().unwrap();
+    let before = Instant::now();
+    daemon.shutdown().unwrap();
+    let elapsed = before.elapsed();
+    let gone = unsafe { libc::kill(pid, 0) } == -1;
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(gone);
+    assert!(elapsed < Duration::from_millis(800));
+}
+
+#[test]
+fn test_ac5_inference_disconnect_recovers_next_dictation() {
+    let (root, _script, _launches, mut daemon) = fixture();
+    daemon.start(900, deadline()).unwrap();
+    let first = daemon.finish_dictation(900, &StageCancellation::default());
+    assert!(!matches!(first, Ok(StageOutcome::Delivered { .. })));
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        daemon.tick(Instant::now(), deadline()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon.start(901, deadline()).unwrap();
+    let second = daemon.finish_dictation(901, &StageCancellation::default());
+    assert!(matches!(second, Ok(StageOutcome::Delivered { .. })));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn test_ac6_expired_retry_deadlines_do_not_count_as_worker_crashes() {
+    let (root, _script, launches, mut daemon) = fixture();
+    daemon.start(900, deadline()).unwrap();
+    let first = daemon.finish_dictation(900, &StageCancellation::default());
+    assert!(!matches!(first, Ok(StageOutcome::Delivered { .. })));
+    for id in 901..905 {
+        let short = Deadline(Instant::now() + Duration::from_millis(5));
+        let start = daemon.start(id, short).unwrap();
+        assert_eq!(std::fs::read_to_string(&launches).unwrap().lines().count(), 1);
+        assert!(!matches!(start, StartOutcome::AsrCrashed));
+        assert!(matches!(start, StartOutcome::Recording));
+        let _ = daemon.finish_dictation(id, &StageCancellation::default());
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(matches!(daemon.start(905, deadline()).unwrap(), StartOutcome::Recording));
+    assert!(matches!(daemon.finish_dictation(905, &StageCancellation::default()), Ok(StageOutcome::Delivered { .. })));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn test_ac5_reopens_after_temporary_worker_launch_failure() {
+    let (root, script, _launches, mut daemon) = fixture();
+    daemon.start(900, deadline()).unwrap();
+    let first = daemon.finish_dictation(900, &StageCancellation::default());
+    assert!(!matches!(first, Ok(StageOutcome::Delivered { .. })));
+    let saved = root.join("asr.saved");
+    std::fs::rename(&script, &saved).unwrap();
+    let failed = root.join("failed-launch");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", failed.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    daemon.tick(Instant::now(), deadline()).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !failed.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    assert!(failed.exists());
+    let settled = Instant::now() + Duration::from_secs(3);
+    while daemon.destination().is_none() && Instant::now() < settled {
+        daemon.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(daemon.destination().is_some());
+    std::fs::rename(&saved, &script).unwrap();
+    daemon.reset_asr_breaker();
+    daemon.start(901, deadline()).unwrap();
+    let second = daemon.finish_dictation(901, &StageCancellation::default());
+    assert!(matches!(second, Ok(StageOutcome::Delivered { .. })));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+
+
+#[test]
+fn test_ac5_retry_timeout_does_not_delay_recovery() {
+    let (root, _script, launches, mut daemon) = fixture();
+    daemon.start(900, deadline()).unwrap();
+    let first = daemon.finish_dictation(900, &StageCancellation::default());
+    assert!(!matches!(first, Ok(StageOutcome::Delivered { .. })));
+    let short = Deadline(Instant::now() + Duration::from_millis(5));
+    assert!(matches!(daemon.start(901, short).unwrap(), StartOutcome::Recording));
+    let _ = daemon.finish_dictation(901, &StageCancellation::default());
+    assert_eq!(std::fs::read_to_string(&launches).unwrap().lines().count(), 1);
+    std::thread::sleep(Duration::from_millis(1100));
+    let retry = Deadline(Instant::now() + Duration::from_millis(700));
+    assert!(matches!(daemon.start(902, retry).unwrap(), StartOutcome::Recording));
+    let result = daemon.finish_dictation(902, &StageCancellation::default());
+    assert!(matches!(result, Ok(StageOutcome::Delivered { .. })));
+    daemon.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+}

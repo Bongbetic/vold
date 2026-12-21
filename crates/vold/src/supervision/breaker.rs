@@ -4,7 +4,7 @@ use std::{
 };
 
 /// Tracks unexpected exits for one child; reported CUDA errors are not exits.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CrashWindow {
     exits: VecDeque<Instant>,
     open: bool,
@@ -37,13 +37,16 @@ impl CrashWindow {
 }
 
 /// Backoff and circuit state belongs to a single supervised worker.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct WorkerRecovery {
     window: CrashWindow,
     failures: u32,
     retry: Option<Instant>,
 }
 impl WorkerRecovery {
+    pub fn into_parts(self) -> (CrashWindow, u32, Option<Instant>) {
+        (self.window, self.failures, self.retry)
+    }
     pub fn record_crash(&mut self, now: Instant) {
         if self.window.record_exit(now) {
             self.retry = None;
