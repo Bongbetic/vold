@@ -58,7 +58,7 @@ python3 acceptance/recovery/check.py e2e
   "risk": "critical",
   "reason": "A privileged desktop upgrade touches a service with private SQLite state and publishes downloadable binaries.",
   "checks": {
-    "regression": {"command":"python3 acceptance/release/package.py regression","cases":{"adapter":["AC-3"],"workspace":["AC-3"],"package":["AC-1","AC-2","AC-4","AC-5"]}},
+    "regression": {"command":"python3 acceptance/release/package.py regression","cases":{"adapter":["AC-3"],"workspace":["AC-3"],"package":["AC-1","AC-2","AC-4","AC-5","AC-6"]}},
     "integration": {"command":"python3 acceptance/recovery/check.py integration","cases":{"control":["AC-3"],"models":["AC-3"],"gui":["AC-3"],"learning":["AC-3"]}},
     "security": {"command":"python3 acceptance/recovery/check.py security","cases":{"privacy":["AC-3"]}},
     "e2e": {"command":"python3 acceptance/recovery/check.py e2e","cases":{"recovery":["AC-3"]}},
@@ -138,3 +138,21 @@ python3 acceptance/recovery/check.py e2e
 **Acceptance Criteria**
 - [ ] AC-4: Validation rejects non-padding bytes after the end of either decompressed XBPS archive even with refreshed metadata and checksums. Valid padded archives still pass.
 - [ ] AC-5: On timeout the release runner stops and reaps its own descendants across nested sessions within bounded cleanup time, leaves unrelated processes running and propagates timeout without success output.
+
+### Ticket T3: Reap exited descendants while the supervised command is running
+- Labels: ticket, ready-for-agent
+- Blocked by: T2
+- Touches: literal:acceptance/release/package.py, literal:acceptance/release/test_package.py
+- Method: tdd
+- Verification: python3 -m unittest discover -s acceptance/release
+- Review depth: deep (security, data)
+
+**Scope**
+- Preserve T1 and T2 at 8a9a7756. Reproduce the regression first. Run the existing test_python_timeout_stops_only_the_selected_process_group and test_stalled_rust_selection_stops_cargo_and_test_child cases through the actual release supervisor with their existing assertions intact and require both to run and pass. Keep the fixture bounded and isolated.
+- Reap adopted children promptly throughout supervised execution, including while the direct command is alive. Retain the direct command status, complete output, existing deadlines, exact ownership and bounded timeout cleanup. Verify a failing direct command cannot be masked by a successful descendant and a successful command retains delayed output. Run the complete release regression on the assembled result.
+
+**Out of Scope**
+- No changes to recovery, other suites, timeouts, checks, runtime, dependencies, release assets, host configuration or rollout.
+
+**Acceptance Criteria**
+- [ ] AC-6: Both existing Python and Rust recovery timeout cases pass under the release supervisor. Exited adopted descendants are reaped while the direct command is still running. Its exit status and output remain authoritative.
