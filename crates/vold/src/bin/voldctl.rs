@@ -11,6 +11,41 @@ use vold_contract::{
     HistoryAction, SnippetAction,
 };
 
+fn notify_learning(confirmed: bool) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let message = if confirmed {
+        "Correction saved"
+    } else {
+        "Correction not confirmed"
+    };
+    let Ok(mut child) = Command::new("notify-send")
+        .args(["-e", "-t", "1500", message])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+            ),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
 fn models(args: &[OsString], home: &Path) -> Result<(), ModelError> {
     if args[0] == "install" {
         if args.get(1).is_some_and(|arg| arg == "--cuda-qwen-1.5b") {
@@ -377,5 +412,266 @@ fn main() {
         }
     };
 
-    std::process::exit(send_daemon_request(ctl_socket, wire));
+    let is_learn = matches!(&wire, ControlRequestWire::Learn {});
+    let code = send_daemon_request(ctl_socket, wire);
+    if is_learn {
+        notify_learning(code == 0);
+    }
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod learning_notification_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn notifier_timeout_reaps_owned_child_and_preserves_unrelated_process() {
+        let dir = std::env::temp_dir().join(format!("vold-notify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notifier = dir.join("notify-send");
+        let pidfile = dir.join("pid");
+        std::fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$NOTIFY_PIDFILE\"\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", &dir);
+        std::env::set_var("NOTIFY_PIDFILE", &pidfile);
+        let args_file = dir.join("args");
+        std::env::set_var("NOTIFY_ARGS_FILE", &args_file);
+        std::fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NOTIFY_ARGS_FILE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        notify_learning(true);
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "-e\n-t\n1500\nCorrection saved\n"
+        );
+        notify_learning(false);
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "-e\n-t\n1500\nCorrection not confirmed\n"
+        );
+        std::fs::write(
+            &notifier,
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"$NOTIFY_PIDFILE\"\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut unrelated = OwnedChild(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let start = Instant::now();
+        notify_learning(true);
+        let elapsed = start.elapsed();
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().parse().unwrap();
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+        drop(unrelated);
+        std::fs::remove_file(&notifier).unwrap();
+        notify_learning(false);
+        std::fs::write(&notifier, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        notify_learning(false);
+        if let Some(path) = old_path {
+            std::env::set_var("PATH", path);
+        } else {
+            std::env::remove_var("PATH");
+        }
+        std::env::remove_var("NOTIFY_PIDFILE");
+        std::env::remove_var("NOTIFY_ARGS_FILE");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn private_peers_preserve_cli_results_and_send_only_fixed_notifications() {
+        use std::io::{BufRead, BufReader, Write};
+        let exe = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("voldctl");
+        for (case, command, response, expected_exit, expected_error, expected_notice) in [
+            (
+                "success",
+                "learn",
+                Some(r#"{"ok":true,"state":"IDLE","utterance_id":null}"#),
+                0,
+                "",
+                Some("Correction saved"),
+            ),
+            (
+                "disabled",
+                "learn",
+                Some(
+                    r#"{"ok":false,"code":"LEARN_DISABLED","exit_code":1,"message":"Learning is disabled"}"#,
+                ),
+                1,
+                "LEARN_DISABLED",
+                Some("Correction not confirmed"),
+            ),
+            (
+                "unavailable",
+                "learn",
+                Some(
+                    r#"{"ok":false,"code":"LEARN_UNAVAILABLE","exit_code":1,"message":"Learning unavailable"}"#,
+                ),
+                1,
+                "LEARN_UNAVAILABLE",
+                Some("Correction not confirmed"),
+            ),
+            (
+                "malformed",
+                "learn",
+                Some("not json"),
+                1,
+                "MALFORMED_RESPONSE",
+                Some("Correction not confirmed"),
+            ),
+            (
+                "false_success",
+                "learn",
+                Some(r#"{"ok":false,"state":"IDLE","utterance_id":null}"#),
+                1,
+                "MALFORMED_RESPONSE",
+                Some("Correction not confirmed"),
+            ),
+            (
+                "offline",
+                "learn",
+                None,
+                3,
+                "DAEMON_OFFLINE",
+                Some("Correction not confirmed"),
+            ),
+            (
+                "undo",
+                "undo",
+                Some(r#"{"ok":true,"state":"IDLE","utterance_id":null}"#),
+                0,
+                "",
+                None,
+            ),
+            (
+                "status",
+                "status",
+                Some(r#"{"ok":true,"state":"IDLE","utterance_id":null}"#),
+                0,
+                "",
+                None,
+            ),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("vold-cli-peer-{}-{case}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let notifier = bin.join("notify-send");
+            std::fs::write(
+                &notifier,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$NOTIFY_ARGS_FILE\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let capture = dir.join("notice");
+            let listener =
+                response.map(|_| vold::ipc::bind_private_socket(&dir.join("ctl.sock")).unwrap());
+            let peer = listener.as_ref().map(|listener| {
+                let server = listener.try_clone().unwrap();
+                let response = response.unwrap();
+                std::thread::spawn(move || {
+                    let (mut stream, _) = server.accept().unwrap();
+                    let mut request = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut request)
+                        .unwrap();
+                    let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
+                    let expected = if command == "undo" {
+                        "learn_undo"
+                    } else {
+                        command
+                    };
+                    assert_eq!(parsed["cmd"], expected);
+                    writeln!(stream, "{response}").unwrap();
+                })
+            });
+            let mut cli = Command::new(&exe);
+            cli.arg("--runtime-dir").arg(&dir);
+            if command == "undo" {
+                cli.args(["learn", "--undo"]);
+            } else {
+                cli.arg(command);
+            }
+            let output = cli
+                .env("HOME", &dir)
+                .env("XDG_RUNTIME_DIR", &dir)
+                .env("PATH", &bin)
+                .env("NOTIFY_ARGS_FILE", &capture)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("NIRI_SOCKET")
+                .output()
+                .unwrap();
+            if let Some(peer) = peer {
+                peer.join().unwrap();
+            }
+            if let Some(listener) = listener {
+                listener.set_nonblocking(true).unwrap();
+                assert!(listener.accept().is_err());
+            }
+            assert_eq!(output.status.code(), Some(expected_exit), "{case}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr,
+                if expected_error.is_empty() {
+                    String::new()
+                } else {
+                    format!("{expected_error}\n")
+                },
+                "{case}"
+            );
+            if expected_exit == 0
+                || expected_error == "LEARN_DISABLED"
+                || expected_error == "LEARN_UNAVAILABLE"
+            {
+                let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let expected: serde_json::Value = serde_json::from_str(response.unwrap()).unwrap();
+                assert_eq!(actual, expected, "{case}");
+            } else {
+                assert!(output.stdout.is_empty(), "{case}");
+            }
+            if let Some(message) = expected_notice {
+                assert_eq!(
+                    std::fs::read_to_string(&capture).unwrap_or_default(),
+                    format!("-e\n-t\n1500\n{message}\n"),
+                    "{case}"
+                );
+            } else {
+                assert!(!capture.exists(), "{case}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

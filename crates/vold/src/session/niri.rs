@@ -123,6 +123,16 @@ fn learning_layer_interactivity_known(layer: &NiriLayer) -> bool {
     )
 }
 
+fn reject_unknown_layers(layers: &[NiriLayer]) -> Result<(), SessionError> {
+    if layers
+        .iter()
+        .any(|layer| !learning_layer_interactivity_known(layer))
+    {
+        return Err(SessionError::Protocol("unknown layer interactivity".into()));
+    }
+    Ok(())
+}
+
 fn to_layer_surface(layer: NiriLayer) -> LayerSurfaceInfo {
     LayerSurfaceInfo {
         namespace: layer.namespace,
@@ -571,6 +581,7 @@ impl NiriSessionClient {
         let layers_val = self.send_query(socket_path, "Layers")?;
         let raw_layers: Vec<NiriLayer> = serde_json::from_value(layers_val)
             .map_err(|_| SessionError::Protocol("invalid Layers payload".into()))?;
+        reject_unknown_layers(&raw_layers)?;
         Ok(raw_layers.into_iter().map(to_layer_surface).collect())
     }
 
@@ -669,6 +680,11 @@ impl NiriSessionClient {
                 let is_focused = win.is_focused;
                 let info = to_window_info(win, &self.cache.workspace_outputs);
                 let id = info.id;
+                if is_focused == Some(false)
+                    && self.cache.snapshot().focused_window.as_ref().map(|w| w.id) == Some(id)
+                {
+                    updates.push(SessionUpdate::WindowFocusChanged(None));
+                }
                 updates.push(SessionUpdate::WindowOpenedOrChanged(info));
                 if is_focused == Some(true) {
                     updates.push(SessionUpdate::WindowFocusChanged(Some(id)));
@@ -710,6 +726,7 @@ impl NiriSessionClient {
                     .ok_or_else(|| SessionError::Protocol("missing LayersChanged layers".into()))?;
                 let raw_layers: Vec<NiriLayer> = serde_json::from_value(arr.clone())
                     .map_err(|_| SessionError::Protocol("invalid LayersChanged".into()))?;
+                reject_unknown_layers(&raw_layers)?;
                 self.layer_events_seen = true;
                 updates.push(SessionUpdate::LayersChanged(
                     raw_layers.into_iter().map(to_layer_surface).collect(),
@@ -723,9 +740,10 @@ impl NiriSessionClient {
             })?)
             .filter(|v| !v.is_null())
             .map(|v| {
-                serde_json::from_value::<NiriLayer>(v.clone())
-                    .map(to_layer_surface)
-                    .map_err(|_| SessionError::Protocol("invalid FocusedLayerChanged".into()))
+                let layer = serde_json::from_value::<NiriLayer>(v.clone())
+                    .map_err(|_| SessionError::Protocol("invalid FocusedLayerChanged".into()))?;
+                reject_unknown_layers(std::slice::from_ref(&layer))?;
+                Ok::<_, SessionError>(to_layer_surface(layer))
             })
             .transpose()?;
             updates.push(SessionUpdate::FocusedLayerChanged(layer));
@@ -796,6 +814,25 @@ mod learning_focus_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
 
+    fn bounded_accept(listener: &UnixListener) -> UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("fixture accept failed: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn learning_requires_known_layer_interactivity() {
         for (raw, expected) in [
@@ -812,7 +849,59 @@ mod learning_focus_tests {
                 keyboard_interactivity: raw.map(str::to_string),
             };
             assert_eq!(learning_layer_interactivity_known(&layer), expected);
+            assert_eq!(
+                reject_unknown_layers(std::slice::from_ref(&layer)).is_ok(),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn unknown_layers_fail_hydration_and_polling() {
+        let path =
+            std::env::temp_dir().join(format!("vold-layer-unknown-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = std::thread::spawn(move || {
+            for reply in [
+                r#"{"Ok":{"Workspaces":[]}}"#,
+                r#"{"Ok":{"Windows":[]}}"#,
+                r#"{"Ok":{"FocusedWindow":null}}"#,
+                r#"{"Ok":{"FocusedOutput":null}}"#,
+                r#"{"Ok":{"Layers":[{"namespace":"vold-overlay","output":"test"}]}}"#,
+                r#"{"Ok":{"Layers":[{"namespace":"vold-overlay","output":"test","keyboard_interactivity":"unexpected"}]}}"#,
+            ] {
+                let mut stream = bounded_accept(&listener);
+                let mut request = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        assert!(NiriSessionClient::connect(NiriClientConfig::new(path.clone())).is_err());
+        let mut cache = SessionCache::new(false);
+        cache.apply_update(SessionUpdate::Snapshot(SessionSnapshot {
+            focused_window: None,
+            focused_output: "test".into(),
+            mapped_layers: vec![],
+            focused_layer: None,
+            popup_focus_identifiable: false,
+        }));
+        let mut config = NiriClientConfig::new(path.clone());
+        config.layer_poll_interval = Some(Duration::ZERO);
+        let mut client = NiriSessionClient {
+            config,
+            cache,
+            event_reader: None,
+            event_line_buf: String::new(),
+            ipc_query_count: Arc::new(AtomicU64::new(0)),
+            layer_events_seen: false,
+            last_layer_poll: None,
+            pending_updates: vec![],
+        };
+        assert!(client.poll_layers_if_due(Instant::now()).is_err());
+        worker.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -853,6 +942,9 @@ mod learning_focus_tests {
             r#"{"WindowFocusChanged":{"id":"bad"}}"#,
             r#"{"LayersChanged":{}}"#,
             r#"{"LayersChanged":{"layers":[{}]}}"#,
+            r#"{"LayersChanged":{"layers":[{"namespace":"vold-overlay","output":"test"}]}}"#,
+            r#"{"LayersChanged":{"layers":[{"namespace":"other","output":"test","keyboard_interactivity":"unknown"}]}}"#,
+            r#"{"FocusedLayerChanged":{"layer":{"namespace":"vold-overlay","output":"test"}}}"#,
             r#"{"FocusedLayerChanged":{}}"#,
             r#"{"FocusedLayerChanged":{"layer":{}}}"#,
         ] {
@@ -908,6 +1000,32 @@ mod learning_focus_tests {
         });
         assert!(client.learning_focus_current(&expected, Instant::now() + Duration::from_secs(1)));
         success.join().unwrap();
+        let unknown_listener = listener.try_clone().unwrap();
+        let unknown = std::thread::spawn(move || {
+            for (query, reply) in [
+                (
+                    "FocusedWindow",
+                    r#"{"Ok":{"FocusedWindow":{"id":7,"app_id":"editor","title":"document","is_focused":true}}}"#,
+                ),
+                (
+                    "Layers",
+                    r#"{"Ok":{"Layers":[{"namespace":"vold-overlay","output":"test"}]}}"#,
+                ),
+            ] {
+                let mut stream = bounded_accept(&unknown_listener);
+                let mut request = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
+                assert!(request.contains(query), "unexpected query: {request}");
+                writeln!(stream, "{reply}").unwrap();
+                let mut byte = [0; 1];
+                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            }
+        });
+        assert!(!client.learning_focus_current(&expected, Instant::now() + Duration::from_secs(1)));
+        unknown.join().unwrap();
+        listener.set_nonblocking(false).unwrap();
         for size in [65536usize, 65537] {
             let server = listener.try_clone().unwrap();
             let worker = std::thread::spawn(move || {

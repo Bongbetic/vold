@@ -12,7 +12,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Architecture Snapshot
 
-- Opt-in learned phrase pairs live separately in private SQLite storage, apply only to eligible dictation, and support one-step transactional undo. Manual entries take precedence.
+- Opt-in learned phrase pairs live separately in private SQLite storage, apply only to eligible dictation, and support one-step transactional undo. Manual entries take precedence. The learning candidate survives only the specified overlay removal and exact dirty-title transitions; the optional Super+Alt+T shortcut reports a fixed local notification.
 
 - Rust workspace has vold, vold-contract and vold-asr packages. Shared wire types and M1 interfaces landed in #2. SRS v3.6: [SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md](<SRS - V.O.L.D Void Oriented Linux Dictation v3.6.md>).
 - M2 modules landed in `#10`, `#12`–`#16`: `session` (Niri JSON-over-UDS event cache + `evdev` PTT filter), `policy` (single-owner SRS §4.1 state machine, §8.5 defaults, irreversible latches, `REQ-PRV-04`, `REQ-INJ-05`, `AT-06i`), `delivery` (`ext`/`wlr` data-control adapter + source-ID ownership checks + chunked `wtype`/`ydotool` typing), `ipc` (`ctl.sock` / `events.sock` `0700`/`0600`, `Event::redacted`, open-notice clearing), `store` (SQLite WAL §8.4, disabled/sensitive-guarded history), `client` (`UdsControlClient` + offline-first `LocalDoctor`), `config/reference.toml`, `packaging/void/`, and `acceptance/m2/`.
