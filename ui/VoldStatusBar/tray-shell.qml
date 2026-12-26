@@ -89,6 +89,17 @@ ShellRoot {
     }
 
     Timer {
+        interval: 100
+        repeat: true
+        running: root.model.active_notices.some(n => !!n.expires)
+        onTriggered: root.model = Reducer.expireNotices(root.model, Spec, Date.now())
+    }
+
+    Timer {
+        id: outcomeTimer
+        onTriggered: { root.model = Reducer.dismissOutcome(root.model, Spec); root.badge = Reducer.barBadge(root.model); }
+    }
+    Timer {
         id: snapshotTimer
         interval: 5000
         onTriggered: {
@@ -112,6 +123,10 @@ ShellRoot {
             if (parsed.event === "state_snapshot" && typeof parsed.state === "string") snapshotTimer.stop();
                     var res = Reducer.applyEvent(root.model, parsed, [], Spec);
                     root.model = res.model;
+            if (res.outcome_duration_ms > 0) {
+                outcomeTimer.interval = res.outcome_duration_ms;
+                outcomeTimer.restart();
+            }
                     root.badge = Reducer.barBadge(root.model);
                 } catch (err) { root.clearActivity(); eventsSocket.connected = false; }
             }
@@ -206,8 +221,10 @@ ShellRoot {
         visible: root.dashboardOpen
         onVisibleChanged: root.dashboardOpen = visible
 
-        VoldDashboardContent {
+        Loader {
             anchors.fill: parent
+            active: dashWin.visible
+            sourceComponent: Component { VoldDashboardContent {} }
         }
     }
 }

@@ -543,6 +543,10 @@ fn system_direct_typer_routes_xwayland_and_verifies_window_class_with_timeout() 
     // supports_target requires non-empty DISPLAY for xdotool-only routing.
     std::env::remove_var("DISPLAY");
     assert!(!xdotool_only.supports_target(&xw_target));
+    // A Wayland helper may exit 0 without inserting anything into an X client.
+    let mut both_missing_display = SystemDirectTyper::from_available_with_xdotool(true, true, true);
+    assert!(!both_missing_display.supports_target(&xw_target));
+    assert!(both_missing_display.supports_target(&native_target));
     assert!(!xdotool_only.supports_target(&native_target));
 
     std::env::set_var("DISPLAY", "");
@@ -572,6 +576,20 @@ fn system_direct_typer_routes_xwayland_and_verifies_window_class_with_timeout() 
             log_file.display()
         ),
     );
+
+    let mut no_xdotool = SystemDirectTyper::from_available_with_xdotool(true, true, false);
+    assert!(!no_xdotool.supports_target(&xw_target));
+    assert_eq!(
+        no_xdotool.type_chunk_for_target("ignored", &xw_target),
+        Err(DeliveryError::BackendUnavailable)
+    );
+    std::env::remove_var("DISPLAY");
+    assert_eq!(
+        both_missing_display.type_chunk_for_target("ignored", &xw_target),
+        Err(DeliveryError::BackendUnavailable)
+    );
+    assert!(!log_file.exists());
+    std::env::set_var("DISPLAY", ":77");
 
     // Native Wayland keeps wtype > ydotool priority even with xdotool installed and DISPLAY set.
     let mut both = SystemDirectTyper::from_available_with_xdotool(true, true, true);

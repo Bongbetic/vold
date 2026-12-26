@@ -8,8 +8,8 @@ set -euo pipefail
 # and resumes interrupted downloads automatically.
 # ==============================================================================
 
-VOLD_VERSION="1.2.0"
-VOLD_PKGVER="1.2.0_1"
+VOLD_VERSION="1.3.3"
+VOLD_PKGVER="1.3.3_1"
 APP_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v${VOLD_VERSION}"
 MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vold-setup"
@@ -97,30 +97,16 @@ else
   say "  [OK] Free disk space in $HOME: ${AVAIL_GB} GB"
 fi
 
-if require_cmd wtype; then
-  say "  [OK] Found wtype (types dictated words into your apps)"
-else
-  say "  [MISSING] wtype (needed to type text into your apps)"
-  if (( CHECK_ONLY == 0 )); then
-    if confirm "Install wtype now using sudo xbps-install?"; then
-      sudo xbps-install -Sy wtype
-    else
-      say "  Skipped wtype. You can install it later with: sudo xbps-install -Sy wtype"
-    fi
+say "  Paste support comes with the app. No GTK editor or custom wrapper is required."
+for helper in wtype xdotool; do
+  if require_cmd "$helper"; then
+    say "  [OK] Found $helper"
+  else
+    say "  [INFO] XBPS will install $helper as a package dependency."
   fi
-fi
-
-if require_cmd xdotool; then
-  say "  [OK] Found xdotool (types dictated words into XWayland apps)"
-else
-  say "  [MISSING] xdotool (needed for XWayland typing fallback)"
-  if (( CHECK_ONLY == 0 )); then
-    if confirm "Install xdotool now using sudo xbps-install?"; then
-      sudo xbps-install -Sy xdotool
-    else
-      say "  Skipped xdotool. You can install it later with: sudo xbps-install -Sy xdotool"
-    fi
-  fi
+done
+if [[ -z "${DISPLAY:-}" ]]; then
+  say "  [INFO] XWayland paste needs DISPLAY in the desktop session. Native Wayland paste works without it."
 fi
 
 if (( CHECK_ONLY == 1 )); then
@@ -143,9 +129,9 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
 fi
 
 # ------------------------------------------------------------------------------
-# Step 2/6 — Install the V.O.L.D. app (v1.2.0, ~3.3 MB)
+# Step 2/6 — Install the V.O.L.D. app (v1.3.3, ~3.7 MB)
 # ------------------------------------------------------------------------------
-header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.3 MB)"
+header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.7 MB)"
 
 INSTALLED_VER="$(xbps-query -p pkgver vold 2>/dev/null || true)"
 if [[ "$INSTALLED_VER" == "vold-${VOLD_PKGVER}" ]]; then
@@ -154,7 +140,7 @@ else
   if [[ -n "$INSTALLED_VER" ]]; then
     say "  Currently installed: $INSTALLED_VER (will update to vold-${VOLD_PKGVER})."
   else
-    say "  V.O.L.D. is not installed yet. This step downloads the small ~3.3 MB app package."
+    say "  V.O.L.D. is not installed yet. This step downloads the small ~3.7 MB app package."
   fi
   if confirm "Download, verify, and install vold-${VOLD_PKGVER} now?"; then
     mkdir -p "$APP_CACHE_DIR"
@@ -165,7 +151,7 @@ else
     say "  Checking file fingerprints (SHA-256)..."
     (cd "$APP_CACHE_DIR" && sha256sum -c SHA256SUMS)
     say "  Installing with xbps-install (this will ask for your sudo password)..."
-    sudo xbps-install -R "$APP_CACHE_DIR" -y vold
+    sudo xbps-install -R "$APP_CACHE_DIR" -y "vold-${VOLD_PKGVER}"
     say "  [OK] V.O.L.D. app installed!"
   else
     say "  Skipped app install. You can re-run this script anytime."

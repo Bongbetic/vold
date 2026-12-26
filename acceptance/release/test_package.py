@@ -16,7 +16,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = ROOT / 'acceptance/release/package.py'
-ASSETS = ('vold-1.2.0_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
+ASSETS = ('vold-1.3.3_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
 
 
 def module(test):
@@ -30,9 +30,9 @@ def module(test):
 class ReleaseAcceptance(unittest.TestCase):
     def test_ac1_release_metadata_and_documents(self):
         template = (ROOT / 'packaging/void/xbps/template').read_text()
-        self.assertIn('\nversion=1.2.0\n', '\n' + template)
+        self.assertIn('\nversion=1.3.3\n', '\n' + template)
         self.assertIn('\nrevision=1\n', '\n' + template)
-        notes = ROOT / 'docs/releases/v1.2.0.md'
+        notes = ROOT / 'docs/releases/v1.3.3.md'
         self.assertTrue(notes.is_file(), 'release notes missing')
         text = notes.read_text().lower()
         for term in ('opt-in', 'undo', 'backup', 'upgrade', *ASSETS):
@@ -41,22 +41,41 @@ class ReleaseAcceptance(unittest.TestCase):
     def test_ac1_all_app_surfaces_and_model_links(self):
         readme = (ROOT / 'README.md').read_text()
         for asset in ASSETS:
-            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.2.0/' + asset, readme)
+            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.3.3/' + asset, readme)
         for asset in ('MODELS-SHA256SUMS', 'vold-models-asr-vad-v1.0.0.tar.zst',
                       'vold-models-llm-cuda-v1.0.0.tar.zst',
                       'vold-runtime-ort-cuda12-v1.0.0.tar.zst',
                       'vold-runtime-cudnn9-v1.0.0.tar.zst'):
             self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.0.0/' + asset, readme)
         setup = (ROOT / 'scripts/setup-vold.sh').read_text()
-        self.assertIn('VOLD_VERSION="1.2.0"', setup)
-        self.assertIn('VOLD_PKGVER="1.2.0_1"', setup)
+        self.assertNotIn('Install wtype now', setup)
+        self.assertNotIn('Install xdotool now', setup)
+        self.assertIn('sudo xbps-install -R "$APP_CACHE_DIR" -y "vold-${VOLD_PKGVER}"', setup)
+        self.assertIn('VOLD_VERSION="1.3.3"', setup)
+        self.assertIn('VOLD_PKGVER="1.3.3_1"', setup)
         self.assertIn('MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"', setup)
-        self.assertEqual(json.loads((ROOT / 'ui/VoldStatusBar/plugin.json').read_text())['version'], '1.2.0')
-        self.assertIn('V.O.L.D. v1.2.0', (ROOT / 'ui/VoldStatusBar/VoldDashboardContent.qml').read_text())
-        self.assertIn('1.2.0_1', (ROOT / 'packaging/void/build-xbps.sh').read_text())
+        self.assertEqual(json.loads((ROOT / 'ui/VoldStatusBar/plugin.json').read_text())['version'], '1.3.3')
+        self.assertIn('V.O.L.D. v1.3.3', (ROOT / 'ui/VoldStatusBar/VoldDashboardContent.qml').read_text())
+        self.assertIn('1.3.3_1', (ROOT / 'packaging/void/build-xbps.sh').read_text())
         packaging = (ROOT / 'packaging/void/README.md').read_text()
-        for term in ('1.2.0', '1.2.0_1', 'backup', 'upgrade'):
+        for term in ('1.3.3', '1.3.3_1', 'backup', 'upgrade'):
             self.assertIn(term, packaging.lower())
+
+    def test_check_only_without_editor_or_paste_tools(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            home = Path(tmp)
+            for cmd in ('curl', 'tar', 'zstd', 'sha256sum', 'xbps-install',
+                        'xbps-query', 'df', 'awk'):
+                (home / cmd).symlink_to('/usr/bin/' + cmd)
+            before = set(home.iterdir())
+            run = subprocess.run(['/bin/bash', ROOT / 'scripts/setup-vold.sh', '--check-only'],
+                                 cwd=tmp, env={'HOME': tmp, 'PATH': tmp}, timeout=5,
+                                 capture_output=True, text=True, check=True)
+            for helper in ('wtype', 'xdotool'):
+                self.assertIn(f'XBPS will install {helper}', run.stdout)
+            self.assertIn('No GTK editor', run.stdout)
+            self.assertIn('all basic tools are ready', run.stdout)
+            self.assertEqual(before, set(home.iterdir()))
 
     def fixture(self, root):
         stage = root / 'stage'
@@ -66,7 +85,7 @@ class ReleaseAcceptance(unittest.TestCase):
         binary = stage / 'usr/bin/vold'
         binary.write_bytes(b'fixture binary\n')
         binary.chmod(0o755)
-        subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.0_1',
+        subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.3.3_1',
                         '-s', 'fixture', str(stage)], cwd=repo, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         subprocess.run(['xbps-rindex', '-a', str(repo / ASSETS[0])], check=True,
@@ -115,7 +134,7 @@ class ReleaseAcceptance(unittest.TestCase):
                 elif damage == 'extra_payload':
                     (stage / 'usr/bin/unlisted').write_bytes(b'extra')
                     (repo / ASSETS[0]).unlink()
-                    subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.0_1',
+                    subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.3.3_1',
                                     '-s', 'fixture', str(stage)], cwd=repo, check=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     (stage / 'usr/bin/unlisted').unlink()

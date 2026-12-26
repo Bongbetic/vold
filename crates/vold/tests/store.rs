@@ -124,3 +124,47 @@ fn test_ac9_private_learned_table_survives_restart() {
     drop(conn);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn pre_group_undo_survives_upgrade_and_new_teach_replaces_all_undo_rows() {
+    let (dir, path) = temp_db_path("teach-upgrade");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE learned_phrases (spoken_norm TEXT PRIMARY KEY NOT NULL, replacement TEXT NOT NULL);
+         CREATE TABLE learned_undo (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), spoken_norm TEXT NOT NULL, previous TEXT);
+         INSERT INTO learned_phrases VALUES ('cash', 'cache');
+         INSERT INTO learned_undo VALUES (1, 'cash', 'prior');"
+    ).unwrap();
+    drop(db);
+    let mut store = SqliteStore::open(&path).unwrap();
+    assert!(store.learned_undo_available().unwrap());
+    assert!(store.undo_learned_phrase().unwrap());
+    assert_eq!(
+        store.learned_phrases().unwrap(),
+        [("cash".into(), "prior".into())]
+    );
+    store.learn_phrase("cash", "cache").unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO learned_phrases VALUES ('male', 'mail');
+         INSERT INTO learned_undo_extra (spoken_norm,previous) VALUES ('male',NULL);",
+    )
+    .unwrap();
+    drop(db);
+    store.learn_phrase("flower", "flour").unwrap();
+    drop(store);
+    let mut store = SqliteStore::open(&path).unwrap();
+    assert!(store.undo_learned_phrase().unwrap());
+    assert_eq!(
+        store.learned_phrases().unwrap(),
+        [
+            ("cash".into(), "cache".into()),
+            ("male".into(), "mail".into())
+        ]
+    );
+    assert!(!store.undo_learned_phrase().unwrap());
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -17,7 +17,7 @@ PluginComponent {
     property string socketPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/vold/events.sock"
     property var model: Reducer.createInitialState()
     property var badge: Reducer.barBadge(root.model)
-    property string vramText: "CUDA RTX"
+    property string vramText: "—"
     property string profileText: "default"
 
     function handleLine(line) {
@@ -29,6 +29,10 @@ PluginComponent {
             if (parsed.event === "state_snapshot" && typeof parsed.state === "string") { snapshotTimer.stop(); if (root.recoveryRefreshPending) { root.recoveryRefreshPending = false; root.refreshTelemetry(); } }
             var res = Reducer.applyEvent(root.model, parsed, [], Spec);
             root.model = res.model;
+            if (res.outcome_duration_ms > 0) {
+                outcomeTimer.interval = res.outcome_duration_ms;
+                outcomeTimer.restart();
+            }
             root.badge = Reducer.barBadge(root.model);
             if (root.model.profile && root.model.profile.length > 0) {
                 root.profileText = root.model.profile;
@@ -61,14 +65,14 @@ PluginComponent {
         root.refreshEpoch++;
         telemetryProcDeadline.stop();
         if (telemetryProc.running) telemetryProc.running = false;
-        root.vramText = "CUDA RTX";
+        root.vramText = "—";
         root.profileText = "default";
     }
 
     Timer {
         id: telemetryProcDeadline
         interval: 5000
-        onTriggered: { root.vramText = "CUDA RTX"; telemetryProc.epoch = -1; if (telemetryProc.running) telemetryProc.running = false; }
+        onTriggered: { root.vramText = "—"; telemetryProc.epoch = -1; if (telemetryProc.running) telemetryProc.running = false; }
     }
 
     // Check integer tokens before JSON.parse rounds large wire values.
@@ -146,6 +150,17 @@ PluginComponent {
     }
 
     Timer {
+        interval: 100
+        repeat: true
+        running: root.model.active_notices.some(n => !!n.expires)
+        onTriggered: root.model = Reducer.expireNotices(root.model, Spec, Date.now())
+    }
+
+    Timer {
+        id: outcomeTimer
+        onTriggered: { root.model = Reducer.dismissOutcome(root.model, Spec); root.badge = Reducer.barBadge(root.model); }
+    }
+    Timer {
         id: snapshotTimer
         interval: 5000
         onTriggered: {
@@ -193,7 +208,7 @@ PluginComponent {
         stdout: StdioCollector {
             onStreamFinished: {
                 if (telemetryProc.epoch !== root.refreshEpoch) return;
-                root.vramText = "CUDA RTX";
+                root.vramText = "—";
                 try {
                     var parsed = JSON.parse(text);
                     if (parsed && parsed.data && parsed.data.gpu && typeof parsed.data.gpu.used_mib === "number" && isFinite(parsed.data.gpu.used_mib) && typeof parsed.data.gpu.total_mib === "number" && isFinite(parsed.data.gpu.total_mib)) {
@@ -374,48 +389,13 @@ PluginComponent {
                     }
                 }
 
-                GridLayout {
+                Rectangle {
                     width: parent.width
-                    columns: 2
-                    columnSpacing: 6
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 26
-                        color: "#1f1f1f"
-                        border.color: "#393939"
-                        border.width: 1
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Run Doctor"
-                            color: "#c6c6c6"
-                            font.family: Spec.TOKENS.fontSans
-                            font.pixelSize: 11
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: root.runCmd(["voldctl", "doctor"])
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 26
-                        color: "#1f1f1f"
-                        border.color: "#393939"
-                        border.width: 1
-                        Text {
-                            anchors.centerIn: parent
-                            text: "Restart Service"
-                            color: "#c6c6c6"
-                            font.family: Spec.TOKENS.fontSans
-                            font.pixelSize: 11
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            onClicked: root.runCmd(["sv", "restart", Quickshell.env("HOME") + "/.local/service/vold"])
-                        }
-                    }
+                    visible: root.model.status_known && root.model.state.indexOf("LISTENING_") === 0
+                    height: 32
+                    color: "#0f62fe"
+                    Text { anchors.centerIn: parent; text: "Stop & send"; color: "#ffffff"; font.family: Spec.TOKENS.fontSans; font.pixelSize: 13 }
+                    MouseArea { anchors.fill: parent; onClicked: root.runCmd(["voldctl","stop"]) }
                 }
 
                 Rectangle {

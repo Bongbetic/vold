@@ -137,7 +137,7 @@ pub mod models {
     mod validation;
     pub use manifest::{Manifest, ModelError, ModelStatus, ModelStore};
     use std::path::{Path, PathBuf};
-    pub use transaction::VerifiedGeneration;
+    pub use transaction::{VerifiedAssets, VerifiedGeneration};
     pub struct ModelArtifact {
         pub name: String,
         pub revision: String,
@@ -166,6 +166,7 @@ pub mod cleanup {
         CancellationHandle, ChatCompletion, ChatMessage, LlmTransport, TransportError,
     };
     mod rules;
+    pub(crate) use rules::learned_pair_eligible;
     pub use rules::{Entry, PreparationError, PreparedText, Profile, RuleCleaner};
     pub mod validation;
     use crate::supervision::Deadline;

@@ -2,6 +2,14 @@
 
 Status: active
 
+## Teach feedback
+
+Show two example corrections inside one selected passage. State the eight-edit limit, unchanged context and group Undo scope. Keep notification titles useful when the desktop hides the body. Never show the actual selection or learned text.
+
+## Desktop update approved 2026-12-26
+
+The v1.3.0 dashboard uses the existing Carbon palette. [Overview](releases/v1.3.0/recording.png) keeps live levels, controls and recent results separate from service health. [Recovery](releases/v1.3.0/recovery.png) offers an explicit reset when retries stop. [Teach](releases/v1.3.0/teach.png) uses a fixed example and reason codes. Diagnostics omits text and selection data. Scrolling and keyboard navigation keep the same controls available in smaller windows. The images show the native components with synthetic data.
+
 ## Approved Prototype
 
 Preview: `.bong/prototypes/vold-status-bar.html`
@@ -41,6 +49,7 @@ Typography:
 All 36 SRS v3.6 §5 rows are locked verbatim in `.bong/prototypes/vold-status-bar.html` and implemented in `ui/VoldStatusBar/StatusSpec.js`:
 - 3 active states: `LISTENING_PTT` / `LISTENING_TOGGLE`, `LISTENING_CMD_*`, `TRANSCRIBING` / `FORMATTING` (with ordered `chunk_progress` `Formatting k/n...`).
 - 3 transient notices: `COLD_WARMUP` (`duration_ms: null`), `MAX_UTTERANCE_WARNING` (`2,000 ms`), `BUSY` (`1,500 ms`).
+- During startup or recovery, replay persistent `COLD_WARMUP` for worker ID zero after the snapshot. Show it under active recording, processing and result text, with a single copy at idle. Clear it on readiness, intentional unload or failure. Show `SPEECH_PAUSED` or `CLEANUP_PAUSED` for five seconds on a worker pause.
 - 30 outcomes with exact copy, icon, accent, destination, and duration (`1,200 ms`–`4,500 ms`).
 - Secondary `Fallback` badge renders strictly when `fallback_used === true`.
 - `utterance_completed` independently drops every open notice for that `utterance_id`.

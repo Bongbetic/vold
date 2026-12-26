@@ -2,7 +2,7 @@
   "id": "voldStatusBar",
   "name": "V.O.L.D.",
   "description": "Offline CUDA voice dictation overlay, bar controls, launcher provider, and 7-tab dashboard",
-  "version": "1.2.0",
+  "version": "1.3.3",
   "license": "MIT",
   "author": "Bongbetic",
   "icon": "mic",

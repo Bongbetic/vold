@@ -11,15 +11,17 @@ import "EventReducer.js" as Reducer
 DashCardComponent {
     id: root
 
-    property string stateText: "IDLE"
-    property string stateColor: "#42be65"
-    property string modelText: "Parakeet 0.6B + Qwen 1.5B"
-    property string vramText: "CUDA RTX"
-    property string countsText: "0 / 0 entries"
-    property string pttText: "KEY_F13"
+    property string stateText: "UNKNOWN"
+    property string stateColor: "#8d8d8d"
+    property string modelText: "Unknown"
+    property string vramText: "—"
+    property string countsText: "—"
+    property string pttText: "—"
 
     function refresh() {
         if (!telProc.running) {
+            telProc.expired = false;
+            readLimit.restart();
             telProc.running = true;
         }
     }
@@ -33,20 +35,41 @@ DashCardComponent {
         onTriggered: root.refresh()
     }
 
+    function clearStatus() {
+        root.stateText = "UNKNOWN";
+        root.stateColor = "#8d8d8d";
+        root.modelText = "Unknown";
+        root.vramText = "—";
+        root.countsText = "—";
+        root.pttText = "—";
+    }
+    Timer {
+        id: readLimit
+        interval: 3500
+        onTriggered: { telProc.expired = true; telProc.running = false; root.clearStatus(); }
+    }
     Process {
         id: telProc
+        property bool expired: false
+        onExited: code => { readLimit.stop(); if (code !== 0) root.clearStatus(); }
         command: ["voldctl", "telemetry"]
         stdout: StdioCollector {
             onStreamFinished: {
+                root.clearStatus();
+                if (telProc.expired) return;
                 try {
                     var parsed = JSON.parse(text);
                     if (!parsed || !parsed.data) return;
                     var d = parsed.data;
-                    root.stateText = String(d.state || "IDLE");
-                    root.stateColor = root.stateText === "IDLE" ? "#42be65" : "#4589ff";
-                    root.modelText = d.model_profile || root.modelText;
+                    var h = d.health;
+                    if (!h || !h.phase || typeof h.session !== "boolean") return;
+                    var state = Reducer.applyEvent(Reducer.createInitialState(), {event:"state_snapshot", state:h.phase}, [], Spec).model;
+                    var badge = Reducer.barBadge(state);
+                    root.stateText = !h.session ? "OFFLINE" : h.asr === "paused" ? "PAUSED" : h.asr === "retrying" ? "RETRYING" : badge.chip;
+                    root.stateColor = !h.session || h.asr === "paused" ? "#ff8389" : h.asr === "retrying" ? "#f1c21b" : badge.dotColor;
+                    root.modelText = h.model_profile || "Unknown";
                     root.countsText = (d.dict_count || 0) + " / " + (d.snippet_count || 0) + " entries";
-                    root.pttText = d.ptt_key || "KEY_F13";
+                    root.pttText = d.ptt_key || "—";
                     if (d.gpu) {
                         root.vramText = (d.gpu.used_mib / 1024.0).toFixed(1) + " / " + (d.gpu.total_mib / 1024.0).toFixed(1) + " GiB";
                     }

@@ -6,7 +6,9 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
-use vold::models::{ModelStore, VerifiedGeneration};
+#[cfg(test)]
+use vold::models::VerifiedGeneration;
+use vold::models::{ModelStore, VerifiedAssets};
 
 pub(crate) const NATIVE_LIBRARIES: &[&str] = &[
     "libonnxruntime.so.1.22.0",
@@ -34,7 +36,7 @@ pub(crate) const NATIVE_LIBRARIES: &[&str] = &[
 
 /// Keeps the verified files and shared installer lock alive for every borrowed path.
 pub struct ProductionGeneration {
-    guard: VerifiedGeneration,
+    guard: VerifiedAssets,
 }
 impl ProductionGeneration {
     pub fn production(home: &Path) -> Result<Self, ProviderError> {
@@ -45,7 +47,14 @@ impl ProductionGeneration {
             crate::diagnostic("generation_store", 0);
             ProviderError::CudaInitFailed
         })?;
-        let guard = store.verified_generation().map_err(|_| {
+        let mut required = NATIVE_LIBRARIES.to_vec();
+        required.extend([
+            "encoder.fp16.onnx",
+            "decoder.fp16.onnx",
+            "joiner.fp16.onnx",
+            "tokens.txt",
+        ]);
+        let guard = store.verified_assets(&required).map_err(|_| {
             crate::diagnostic("generation_verify", 0);
             ProviderError::CudaInitFailed
         })?;
@@ -59,12 +68,15 @@ impl ProductionGeneration {
         let store = ModelStore::production(home).map_err(|_| ProviderError::CudaInitFailed)?;
         let guard = store
             .verified_generation_for_granite()
+            .map(|generation| generation.into_assets())
             .map_err(|_| ProviderError::CudaInitFailed)?;
         Ok(Self { guard })
     }
     #[cfg(test)]
     fn from_verified(guard: VerifiedGeneration) -> Self {
-        Self { guard }
+        Self {
+            guard: guard.into_assets(),
+        }
     }
     /// Only use the path while this guard is alive. The descriptor pins an inode,
     /// not its bytes against an unrelated same-UID writer.

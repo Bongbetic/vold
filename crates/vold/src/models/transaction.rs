@@ -315,23 +315,19 @@ fn generation(parent: &File, name: &OsStr) -> Result<File, ModelError> {
     private_dir(&dir)?;
     Ok(dir)
 }
-/// Pins the checked descriptors and keeps cooperating installers locked out.
-pub struct VerifiedGeneration {
+/// Pins exactly the requested, verified descriptors and the shared installer
+/// lock. A worker cannot borrow a descriptor outside its verified set.
+pub struct VerifiedAssets {
     files: Vec<(OsString, File)>,
     _directory: File,
     _lock: Lock,
-    pub(super) profile: super::manifest::Profile,
+    profile: super::manifest::Profile,
 }
 
-impl VerifiedGeneration {
+impl VerifiedAssets {
     pub(crate) fn is_cuda(&self) -> bool {
         self.profile == super::manifest::Profile::Cuda
     }
-    #[cfg(test)]
-    pub(crate) fn fixture_cuda(&mut self) {
-        self.profile = super::manifest::Profile::Cuda;
-    }
-    /// Borrow the read-only descriptor that was checked for this exact filename.
     /// The guard does not prevent in-place writes by nonparticipating processes.
     pub fn artifact_fd(&self, filename: &OsStr) -> Option<BorrowedFd<'_>> {
         self.files
@@ -341,33 +337,61 @@ impl VerifiedGeneration {
     }
 }
 
+/// Only a complete verification produces a generation.
+pub struct VerifiedGeneration(VerifiedAssets);
+
+impl VerifiedGeneration {
+    #[cfg(test)]
+    pub(crate) fn fixture_cuda(&mut self) {
+        self.0.profile = super::manifest::Profile::Cuda;
+    }
+    pub fn artifact_fd(&self, filename: &OsStr) -> Option<BorrowedFd<'_>> {
+        self.0.artifact_fd(filename)
+    }
+    pub fn into_assets(self) -> VerifiedAssets {
+        self.0
+    }
+}
+
+impl ModelStore {
+    pub(crate) fn is_cuda(&self) -> bool {
+        self.manifest.profile == super::manifest::Profile::Cuda
+    }
+
+    #[cfg(feature = "native-capture")]
+    pub(crate) fn verified_vad(&self) -> Result<VerifiedAssets, ModelError> {
+        self.verified_assets(&["libonnxruntime.so.1.22.0", "silero_vad-v5.1.2.onnx"])
+    }
+
+    /// Require a complete private inventory but only hash and retain bytes this
+    /// consumer will load. Missing, empty or repeated requests fail closed.
+    pub fn verified_assets(&self, names: &[&str]) -> Result<VerifiedAssets, ModelError> {
+        self.verify_selection(Some(names))
+    }
+
+    fn verify_selection(&self, names: Option<&[&str]>) -> Result<VerifiedAssets, ModelError> {
+        let (parent, name) = parent(self)?;
+        let lock = Lock::take(&parent, false)?;
+        let dir = generation(&parent, name)?;
+        let files = open_exact_files_parallel(&dir, &self.manifest.artifacts, names)?;
+        Ok(VerifiedAssets {
+            files,
+            _directory: dir,
+            _lock: lock,
+            profile: self.manifest.profile,
+        })
+    }
+}
+
 pub(super) fn verified_generation(store: &ModelStore) -> Result<VerifiedGeneration, ModelError> {
-    let (parent, name) = parent(store)?;
-    let lock = Lock::take(&parent, false)?;
-    let dir = generation(&parent, name)?;
-    let files = open_exact_files(&dir, &store.manifest.artifacts)?;
-    Ok(VerifiedGeneration {
-        files,
-        _directory: dir,
-        _lock: lock,
-        profile: store.manifest.profile,
-    })
+    store.verify_selection(None).map(VerifiedGeneration)
 }
 
 #[cfg(feature = "granite-candidate")]
 pub(super) fn verified_generation_for_granite(
     store: &ModelStore,
 ) -> Result<VerifiedGeneration, ModelError> {
-    let (parent, name) = parent(store)?;
-    let lock = Lock::take(&parent, false)?;
-    let dir = generation(&parent, name)?;
-    let files = open_exact_files_parallel(&dir, &store.manifest.artifacts)?;
-    Ok(VerifiedGeneration {
-        files,
-        _directory: dir,
-        _lock: lock,
-        profile: store.manifest.profile,
-    })
+    verified_generation(store)
 }
 
 pub(super) fn install_selected(
@@ -415,10 +439,10 @@ fn check_inventory(dir: &File, pins: &[ModelArtifact]) -> Result<(), ModelError>
     Ok(())
 }
 
-#[cfg(feature = "granite-candidate")]
 fn open_exact_files_parallel(
     dir: &File,
     pins: &[ModelArtifact],
+    names: Option<&[&str]>,
 ) -> Result<Vec<(OsString, File)>, ModelError> {
     check_inventory(dir, pins)?;
     let mut pending = Vec::with_capacity(pins.len());
@@ -431,10 +455,18 @@ fn open_exact_files_parallel(
         )
         .map_err(|_| ModelError::Verification)?;
         private_file_mode(&file, artifact_mode(pin))?;
+        if names.is_some_and(|wanted| {
+            !wanted
+                .iter()
+                .any(|name| pin.path.as_os_str() == OsStr::new(name))
+        }) {
+            continue;
+        }
         let size = file.metadata().map_err(|_| ModelError::Io)?.len();
         pending.push((size, index, pin, file));
     }
-    if pending.is_empty() {
+    let expected = names.map_or(pins.len(), |wanted| wanted.len());
+    if pending.is_empty() || pending.len() != expected {
         return Err(ModelError::Verification);
     }
     pending.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -486,7 +518,7 @@ fn open_exact_files_parallel(
             Ok(completed)
         }
     })?;
-    if results.len() != pins.len() {
+    if results.len() != expected {
         return Err(ModelError::Verification);
     }
     results.sort_by_key(|(index, _, _)| *index);
@@ -739,6 +771,79 @@ filename = "one"
 runtime_version = "1"
 sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 "#;
+    #[test]
+    fn startup_worker_can_only_access_its_own_verified_files() {
+        let root = std::env::temp_dir().join(format!("vold-subset-{}", std::process::id()));
+        let path = root.join("models");
+        fs::create_dir_all(&path).unwrap();
+        for dir in [&root, &path] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manifest =
+            MANIFEST.to_owned() + &MANIFEST.replace("one", "two").replace("fixture", "other");
+        for name in ["one", "two"] {
+            fs::write(path.join(name), b"abc").unwrap();
+            fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let store = ModelStore::new(path.clone(), Manifest::parse(&manifest).unwrap());
+        for bad in [&[][..], &["missing"], &["one", "one"], &["one/"]] {
+            assert!(store.verified_assets(bad).is_err());
+        }
+        let worker = store.verified_assets(&["one"]).unwrap();
+        assert!(worker.artifact_fd(OsStr::new("one")).is_some());
+        assert!(worker.artifact_fd(OsStr::new("two")).is_none());
+        fs::write(path.join("one"), b"bad").unwrap();
+        assert!(store.verified_assets(&["one"]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "native-capture")]
+    #[test]
+    fn startup_verifies_only_vad_bytes_but_checks_whole_inventory() {
+        let root = std::env::temp_dir().join(format!("vold-vad-{}", std::process::id()));
+        let path = root.join("models");
+        fs::create_dir_all(&path).unwrap();
+        for dir in [&root, &path] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut manifest = String::new();
+        let names = [
+            "libonnxruntime.so.1.22.0",
+            "silero_vad-v5.1.2.onnx",
+            "worker",
+        ];
+        for name in names {
+            manifest.push_str(&MANIFEST.replace("fixture", name).replace("one", name));
+            fs::write(path.join(name), b"abc").unwrap();
+            fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let store = ModelStore::new(path.clone(), Manifest::parse(&manifest).unwrap());
+        store.verified_generation().unwrap();
+        fs::write(path.join("worker"), b"bad").unwrap();
+        assert!(store.verified_generation().is_err());
+        let vad = store
+            .verified_vad()
+            .expect("worker bytes are verified by workers");
+        assert!(vad.artifact_fd(OsStr::new("worker")).is_none());
+        for name in &names[..2] {
+            let fd = vad.artifact_fd(OsStr::new(name)).unwrap();
+            assert_eq!(
+                fs::read(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap(),
+                b"abc"
+            );
+            fs::write(path.join(name), b"bad").unwrap();
+            assert!(store.verified_vad().is_err());
+            fs::write(path.join(name), b"abc").unwrap();
+        }
+        fs::write(path.join("extra"), b"abc").unwrap();
+        assert!(store.verified_vad().is_err());
+        fs::remove_file(path.join("extra")).unwrap();
+        fs::set_permissions(path.join("worker"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.verified_vad().is_err());
+        drop(vad);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn profile_selection_rejects_existing_other_profile() {
         let home =

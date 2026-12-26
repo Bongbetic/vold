@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
 fn unix_now_secs() -> i64 {
@@ -66,6 +66,8 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(Duration::from_millis(10))
+            .map_err(db_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -78,6 +80,38 @@ impl SqliteStore {
 
     /// Persist only a bounded phrase pair, never the surrounding passage.
     pub fn learn_phrase(&mut self, spoken: &str, replacement: &str) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(db_err)?;
+        Self::write_pair(&tx, spoken, replacement, None, true)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// A selection is one transaction and one undo, including mixed inserts and
+    /// replacements. Later validation failures roll back earlier writes.
+    pub(crate) fn teach_phrases(
+        &mut self,
+        pairs: &[(String, String)],
+        deadline: std::time::Instant,
+    ) -> Result<(), StoreError> {
+        if !(1..=super::MAX_TEACH_EDITS).contains(&pairs.len()) {
+            return Err(StoreError::InvalidInput);
+        }
+        let tx = self.conn.transaction().map_err(db_err)?;
+        for (index, (spoken, replacement)) in pairs.iter().enumerate() {
+            if !crate::cleanup::learned_pair_eligible(spoken, replacement) {
+                return Err(StoreError::InvalidInput);
+            }
+            Self::write_pair(&tx, spoken, replacement, Some(deadline), index == 0)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    fn write_pair(
+        tx: &rusqlite::Transaction<'_>,
+        spoken: &str,
+        replacement: &str,
+        deadline: Option<std::time::Instant>,
+        first: bool,
+    ) -> Result<(), StoreError> {
         fn valid(s: &str) -> bool {
             !s.trim().is_empty()
                 && s.len() <= 128
@@ -107,7 +141,70 @@ impl SqliteStore {
         if key.len() > 128 || key.split_whitespace().count() > 8 {
             return Err(StoreError::InvalidInput);
         }
-        let tx = self.conn.transaction().map_err(db_err)?;
+        if let Some(until) = deadline {
+            fn tokens(value: &str) -> Vec<String> {
+                value
+                    .split_whitespace()
+                    .filter_map(|word| normalize_key(word).ok())
+                    .collect()
+            }
+            fn overlaps(left: &[String], right: &[String]) -> bool {
+                let (short, long) = if left.len() < right.len() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                !short.is_empty()
+                    && (long.windows(short.len()).any(|w| w == short)
+                        || (1..short.len()).any(|n| {
+                            long.ends_with(&short[..n])
+                                || long.starts_with(&short[short.len() - n..])
+                        }))
+            }
+            let spoken_tokens = tokens(spoken);
+            let replacement_tokens = tokens(replacement);
+            let manual: Vec<String> = {
+                let mut stmt = tx
+                .prepare("SELECT spoken_norm FROM dictionary UNION SELECT trigger_norm FROM snippets")
+                .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                rows
+            };
+            if manual
+                .iter()
+                .any(|entry| overlaps(&spoken_tokens, &tokens(entry)))
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            let existing: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT spoken_norm, replacement FROM learned_phrases")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                rows
+            };
+            if existing.iter().any(|(trigger, value)| {
+                let different = trigger != &key;
+                let trigger = tokens(trigger);
+                let value = tokens(value);
+                (different && overlaps(&spoken_tokens, &trigger))
+                    || (trigger != spoken_tokens && overlaps(&spoken_tokens, &value))
+                    || (trigger != spoken_tokens && overlaps(&replacement_tokens, &trigger))
+            }) {
+                return Err(StoreError::InvalidInput);
+            }
+            if std::time::Instant::now() >= until {
+                return Err(StoreError::Database("Teach timed out".into()));
+            }
+        }
         let exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM learned_phrases WHERE spoken_norm = ?1)",
@@ -129,9 +226,27 @@ impl SqliteStore {
             )
             .optional()
             .map_err(db_err)?;
-        tx.execute("INSERT OR REPLACE INTO learned_undo (singleton, spoken_norm, previous) VALUES (1, ?1, ?2)", params![key, previous]).map_err(db_err)?;
+        if first {
+            // Removing the previous parent also removes its additional rows.
+            tx.execute("DELETE FROM learned_undo WHERE singleton = 1", [])
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO learned_undo (singleton, spoken_norm, previous) VALUES (1, ?1, ?2)",
+                params![key, previous],
+            )
+            .map_err(db_err)?;
+        } else {
+            tx.execute(
+                "INSERT INTO learned_undo_extra (spoken_norm, previous) VALUES (?1, ?2)",
+                params![key, previous],
+            )
+            .map_err(db_err)?;
+        }
         tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, replacement]).map_err(db_err)?;
-        tx.commit().map_err(db_err)
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(StoreError::Database("Teach timed out".into()));
+        }
+        Ok(())
     }
 
     pub fn learned_phrases(&self) -> Result<Vec<(String, String)>, StoreError> {
@@ -147,15 +262,22 @@ impl SqliteStore {
 
     pub fn undo_learned_phrase(&mut self) -> Result<bool, StoreError> {
         let tx = self.conn.transaction().map_err(db_err)?;
-        let undo: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT spoken_norm, previous FROM learned_undo WHERE singleton = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if let Some((key, previous)) = undo {
+        let undo = {
+            let mut stmt = tx.prepare(
+                "SELECT spoken_norm, previous FROM learned_undo WHERE singleton = 1
+                 UNION ALL SELECT spoken_norm, previous FROM learned_undo_extra WHERE singleton = 1"
+            ).map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(db_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        if undo.is_empty() {
+            return Ok(false);
+        }
+        for (key, previous) in undo {
             if let Some(value) = previous {
                 tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, value]).map_err(db_err)?;
             } else {
@@ -165,13 +287,21 @@ impl SqliteStore {
                 )
                 .map_err(db_err)?;
             }
-            tx.execute("DELETE FROM learned_undo WHERE singleton = 1", [])
-                .map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        tx.execute("DELETE FROM learned_undo WHERE singleton = 1", [])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
+    pub fn learned_undo_available(&self) -> Result<bool, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM learned_undo WHERE singleton = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {

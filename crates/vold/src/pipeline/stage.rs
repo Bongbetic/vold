@@ -52,6 +52,7 @@ pub enum StageOutcome {
     },
     Cancelled,
     NoSpeech,
+    EmptyTranscript,
     DeviceDisconnected,
     AsrTimeout,
     CudaUnavailable,
@@ -144,6 +145,15 @@ impl StageAsr for ManagedAsr {
         ManagedAsr::terminate(self)
     }
 }
+// A panicking formatter must also release its scoped cancellation watcher.
+struct MarkDone<'a>(&'a AtomicBool);
+impl Drop for MarkDone<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+pub(super) type Progress = std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>;
+
 /// A persistent stage owner; the caller supplies the already authenticated ASR
 /// child and the current supervisor's LLM availability for each utterance.
 pub struct StagePipeline<D, A> {
@@ -152,6 +162,7 @@ pub struct StagePipeline<D, A> {
     profile: Profile,
     entries: Vec<Entry>,
     llm_socket: PathBuf,
+    pub(super) progress: Option<Progress>,
     raw_asr: Option<(u64, String)>,
     timing: StageTiming,
     chunk_durations: Option<Vec<Duration>>,
@@ -181,6 +192,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             profile,
             entries,
             llm_socket,
+            progress: None,
             raw_asr: None,
             timing: StageTiming::default(),
             chunk_durations: None,
@@ -273,6 +285,9 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        if text.trim().is_empty() {
+            return Ok(StageOutcome::EmptyTranscript);
+        }
         let cleanup_started = Instant::now();
         let mut cleanup = CleanupPipeline::new(
             self.profile,
@@ -281,9 +296,13 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             availability(),
             duration,
         );
+        if let Some(on_chunk) = self.progress.clone() {
+            cleanup.set_progress_handler(move |k, n| on_chunk(k, n));
+        }
         let handle = cleanup.cancellation_handle();
         let done = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
+            let _done = MarkDone(&done);
             scope.spawn(|| {
                 while !done.load(Ordering::Acquire) {
                     if cancel.cancelled.load(Ordering::Acquire) {
@@ -298,7 +317,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             // ordered final text exists, before joining the cancellation watcher.
             let assembled = result.as_ref().ok().map(|value| value.text());
             let stage2_done = assembled.as_ref().map(|_| Instant::now());
-            done.store(true, Ordering::Release);
+
             (result, assembled, stage2_done)
         });
         let (result, assembled, stage2_done) = result;
@@ -377,6 +396,9 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
         }
+        if instruction.trim().is_empty() {
+            return Ok(StageOutcome::CommandFailed(CommandFailure::InvalidOutput));
+        }
         let cleanup_started = Instant::now();
         let mut cleanup = CleanupPipeline::new(
             self.profile,
@@ -388,6 +410,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         let handle = cleanup.cancellation_handle();
         let done = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
+            let _done = MarkDone(&done);
             scope.spawn(|| {
                 while !done.load(Ordering::Acquire) {
                     if cancel.cancelled.load(Ordering::Acquire) {
@@ -413,7 +436,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
                 Ok(Ok(_)) => Some(Instant::now()),
                 _ => None,
             };
-            done.store(true, Ordering::Release);
+
             (result, stage2_done)
         });
         let (result, stage2_done) = result;

@@ -14,7 +14,7 @@
   <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[Download V.O.L.D. v1.2.0](https://github.com/Bongbetic/vold/releases/tag/v1.2.0)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[Download V.O.L.D. v1.3.3](https://github.com/Bongbetic/vold/releases/tag/v1.3.3)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
@@ -47,7 +47,7 @@ We built a friendly helper script that walks you through **everything** one step
 Open a terminal and paste this single command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/main/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
+curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.3/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
 ```
 
 Want to check your computer first **without changing anything**? Run:
@@ -57,8 +57,8 @@ Want to check your computer first **without changing anything**? Run:
 ```
 
 The assistant guides you through 6 simple steps:
-1. Checks your computer (tools, NVIDIA card, free disk space, and `wtype`).
-2. Installs the small **V.O.L.D.** app (`~3.3 MB`).
+1. Checks your computer (tools, NVIDIA card, free disk space, and paste helpers).
+2. Installs the small **V.O.L.D.** app (`~3.7 MB`).
 3. Downloads, checks, and installs the **4 Voice & AI brain files** (`~4.1 GB`).
 4. Creates your private settings file and sets up your talk button.
 5. Sets up the background helper, keyboard shortcuts, and status bar icon.
@@ -70,23 +70,23 @@ The assistant guides you through 6 simple steps:
 
 Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
 
-### Step 1: Install the V.O.L.D. App (~3.3 MB)
+### Step 1: Install the V.O.L.D. App (~3.7 MB)
 
-This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.2.0 release page](https://github.com/Bongbetic/vold/releases/tag/v1.2.0).
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.3 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.3).
 
-Copy and paste into your terminal:
+XBPS installs `wtype` for native Wayland paste and `xdotool` for XWayland using your configured Void repositories. You can use your existing editor. No GTK editor or custom paste wrapper is required.
 
 ```sh
-mkdir -p ~/vold-install && cd ~/vold-install
+mkdir -p ~/vold-install/1.3.3 && cd ~/vold-install/1.3.3
 
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/vold-1.2.0_1.x86_64.xbps
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/x86_64-repodata
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.2.0/SHA256SUMS
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/vold-1.3.3_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/SHA256SUMS
 
 sha256sum -c SHA256SUMS
-xbps-install -n -i -R "$PWD" vold-1.2.0_1
+sudo xbps-install -n -R "$PWD" vold-1.3.3_1
 # After reviewing the transaction and making a verified backup, run with operator privilege:
-xbps-install -i -R "$PWD" vold-1.2.0_1
+sudo xbps-install -R "$PWD" vold-1.3.3_1
 ```
 
 **What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.
@@ -199,7 +199,7 @@ rm -rf ~/vold-install ~/vold-models
    ln -sfn /usr/share/vold/ui/VoldStatusBar ~/.config/DankMaterialShell/plugins/voldStatusBar
 
    # Or run standalone (no DankMaterialShell needed):
-   vold-dashboard                                        # Full settings & 7-tab dashboard
+   vold-dashboard                                        # Full settings & 9-tab dashboard
    qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml # Floating pill + waveform + dashboard
    ```
 
@@ -240,7 +240,7 @@ It shows a green check for everything that works and points right to anything mi
 | **No sound / mic doesn't move** | Check your microphone in your audio settings and make sure PipeWire is running. |
 | **Models check fails** | Re-run Step 2b (or `./setup-vold.sh`) and run `voldctl models verify`. |
 | **Hold-to-talk key does nothing** | Make sure you ran `sudo usermod -aG input "$USER"` and **logged out and back in once**. |
-| **Words don't get typed** | Install `wtype` with `sudo xbps-install -Sy wtype`. |
+| **Words don’t get pasted** | Check the focused editor and run `voldctl doctor`. For XWayland, run `voldctl attach-session` from a terminal in the active desktop session. The X11 window class must match the focused Niri application. |
 | **Want to start fresh** | Run `voldctl status` or restart the service with `sv restart ~/.local/service/vold`. |
 
 ---
@@ -294,7 +294,14 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
 
 ## Learning a correction
 
-Learning is off by default. To opt in, edit `~/.config/vold/config.toml` and set `enabled = true` in the existing `[learning]` section, then restart the daemon so it reads the change. Dictate and dispatch text in an eligible application, correct it there, select the corrected text, and run `voldctl learn` within 60 seconds. Learning accepts one unambiguous, bounded phrase change; it does not store the surrounding passage. The selection and original delivery must still be eligible and focused when learning runs. The optional `Super+Alt+T` binding in `packaging/void/niri/vold.kdl` is commented out; check for binding conflicts before enabling it in your Niri configuration. If `notify-send` is installed, the shortcut reports whether the correction was confirmed.
+Learning is off by default. Enable it in **Teach** or set `enabled = true` in the existing `[learning]` section of `~/.config/vold/config.toml`. Restart the idle daemon to apply the change.
+
+1. Dictate into an eligible editor and correct up to eight separate phrases. Leave unchanged words before, between and after the edits. For example, change “Open cash and male folders” to “Open cache and mail folders”.
+2. Select the **whole corrected paste**, excluding other text. Keep the same editor focused.
+3. Within 60 seconds of the paste, press the configured Teach shortcut. The example `Super+Alt+T` in `packaging/void/niri/vold.kdl` is commented out by default. Check for conflicts before enabling it. The shortcut runs `voldctl learn`.
+4. Check the notification or open **Teach** after the attempt. Teach saves only the changed pairs, together or not at all. Use Dictionary for edits at the start or end, or if the editor does not share a fresh PRIMARY selection. Each paste permits one attempt. Start a new dictation before retrying.
+
+See the [recording](docs/releases/v1.3.0/recording.png), [recovery](docs/releases/v1.3.0/recovery.png) and [Teach](docs/releases/v1.3.3/teach.png) screens with example activity.
 
 Learned phrases apply to normal dictation in eligible non-terminal, non-sensitive windows, including when cleanup falls back. Commands, snippets, protected numbers, identifiers and negations are excluded; manual dictionary and snippet overlaps take priority. Learning is limited to 1,024 pairs, each at most eight words and 128 bytes. It is separate from the manual dictionary. Run `voldctl learn --undo` to reverse the most recent successful teaching operation, including restoring an earlier value when it was overwritten. Undo is one step; disabling learning stops application without deleting pairs or changing the dictionary.
 

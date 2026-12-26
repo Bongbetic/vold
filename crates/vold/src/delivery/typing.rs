@@ -159,12 +159,18 @@ pub(crate) fn display_is_available() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
-pub(crate) fn xdotool_route_active(
+/// XWayland clients can ignore virtual Wayland keys even when wtype exits
+/// successfully. Never silently fall through to a different display backend.
+pub(crate) fn use_xdotool(
     target: &PasteTarget,
     has_xdotool: bool,
     display_present: bool,
-) -> bool {
-    target.is_xwayland && has_xdotool && display_present
+) -> Result<bool, DeliveryError> {
+    match (target.is_xwayland, has_xdotool, display_present) {
+        (false, _, _) => Ok(false),
+        (true, true, true) => Ok(true),
+        _ => Err(DeliveryError::BackendUnavailable),
+    }
 }
 
 pub fn xdotool_paste_args(shortcut: PasteShortcut) -> &'static [&'static str] {
@@ -267,33 +273,63 @@ impl SystemDirectTyper {
     }
 }
 
+fn bounded_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            result => {
+                // SAFETY: the unreaped child leads a new group containing only this helper and its descendants.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+            }
+        }
+    }
+}
 impl DirectTyper for SystemDirectTyper {
     fn backend(&self) -> Option<DirectTypeBackend> {
         self.backend
     }
 
     fn supports_target(&self, target: &PasteTarget) -> bool {
-        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
-            true
-        } else {
-            self.backend.is_some()
+        match use_xdotool(target, self.has_xdotool, display_is_available()) {
+            Ok(true) => true,
+            Ok(false) => self.backend.is_some(),
+            Err(_) => false,
         }
     }
 
     fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
         let status = match self.backend {
-            Some(DirectTypeBackend::Wtype) => Command::new("wtype")
-                .args(["--", chunk])
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
-            Some(DirectTypeBackend::Ydotool) => Command::new("ydotool")
-                .args(["type", "--key-delay", "0", "--", chunk])
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
-            Some(DirectTypeBackend::Xdotool) => Command::new("xdotool")
-                .args(xdotool_type_args(chunk))
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
+            Some(DirectTypeBackend::Wtype) => {
+                bounded_status(Command::new("wtype").args(["--", chunk]))
+                    .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
+            }
+            Some(DirectTypeBackend::Ydotool) => bounded_status(Command::new("ydotool").args([
+                "type",
+                "--key-delay",
+                "0",
+                "--",
+                chunk,
+            ]))
+            .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
+            Some(DirectTypeBackend::Xdotool) => {
+                bounded_status(Command::new("xdotool").args(xdotool_type_args(chunk)))
+                    .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
+            }
             None => return Err(DeliveryError::BackendUnavailable),
         };
         if !status.success() {
@@ -309,11 +345,9 @@ impl DirectTyper for SystemDirectTyper {
         chunk: &str,
         target: &PasteTarget,
     ) -> Result<(), DeliveryError> {
-        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
+        if use_xdotool(target, self.has_xdotool, display_is_available())? {
             verify_x11_window_class(target.app_id.as_deref())?;
-            let status = Command::new("xdotool")
-                .args(xdotool_type_args(chunk))
-                .status()
+            let status = bounded_status(Command::new("xdotool").args(xdotool_type_args(chunk)))
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?;
             if !status.success() {
                 return Err(DeliveryError::Io(

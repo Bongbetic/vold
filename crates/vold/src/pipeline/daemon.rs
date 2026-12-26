@@ -3,10 +3,7 @@ use super::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline};
 use crate::{
     capture::{Capture, CaptureController, CaptureSource, PcmStore, SpeechDetector},
     cleanup::{Entry, LlmAvailability, Profile},
-    supervision::{
-        transcription_timeout, AsrControl, CrashWindow, Deadline, ManagedAsr, ManagedLlama,
-        WorkerRecovery,
-    },
+    supervision::{AsrControl, CrashWindow, Deadline, ManagedAsr, ManagedLlama, WorkerRecovery},
 };
 use std::{
     io,
@@ -74,6 +71,18 @@ pub struct PipelineRecovery {
 }
 
 impl PipelineRecovery {
+    pub fn recovery_health(&self, now: Instant) -> (&'static str, u64) {
+        if self.asr_breaker.is_open() {
+            ("paused", 0)
+        } else if let Some(at) = self.asr_retry {
+            (
+                "retrying",
+                at.saturating_duration_since(now).as_millis() as u64,
+            )
+        } else {
+            ("unavailable", 0)
+        }
+    }
     pub fn may_reconstruct(&self, now: Instant) -> bool {
         !self.asr_breaker.is_open() && self.asr_retry.is_none_or(|at| now >= at)
     }
@@ -98,6 +107,7 @@ pub struct DaemonPipeline<S, V> {
     capture: Option<CaptureController<S, V>>,
     stage: Option<StagePipeline<MemoryDestination, ManagedAsr>>,
     asr_task: Option<mpsc::Receiver<AsrWarmupResult>>,
+    pending_context: Option<(Profile, Vec<Entry>)>,
     asr_cancel: Arc<AtomicBool>,
     child_registry: Option<ChildRegistry>,
     llama_task: Option<mpsc::Receiver<io::Result<ManagedLlama>>>,
@@ -110,6 +120,11 @@ pub struct DaemonPipeline<S, V> {
     llama: Option<ManagedLlama>,
     llama_recovery: WorkerRecovery,
     llama_desired: bool,
+    llama_enabled: bool,
+    progress: Option<super::stage::Progress>,
+    warmup_limit: Duration,
+    asr_base: Duration,
+    asr_per_second: Duration,
     #[cfg(test)]
     llama_test_launches: Option<usize>,
     asr_warm: bool,
@@ -121,7 +136,8 @@ pub struct DaemonPipeline<S, V> {
     asr_retry: Option<Instant>,
     last_activity: Instant,
     idle_unload: Option<Duration>,
-    _vad_generation: Option<crate::models::VerifiedGeneration>,
+    #[cfg(feature = "native-capture")]
+    _vad_generation: Option<crate::models::VerifiedAssets>,
 }
 impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     #[allow(clippy::too_many_arguments)]
@@ -202,6 +218,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             capture: Some(capture),
             stage: Some(stage),
             asr_task: None,
+            pending_context: None,
             asr_cancel: Arc::new(AtomicBool::new(false)),
             child_registry: registry.cloned(),
             llama_task: None,
@@ -214,6 +231,11 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             llama: None,
             llama_recovery: WorkerRecovery::default(),
             llama_desired: false,
+            llama_enabled: true,
+            progress: None,
+            warmup_limit: crate::supervision::WARMUP_TIMEOUT,
+            asr_base: Duration::from_secs(3),
+            asr_per_second: Duration::from_millis(100),
             #[cfg(test)]
             llama_test_launches: None,
             asr_warm: false,
@@ -225,8 +247,48 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             asr_retry: None,
             last_activity: Instant::now(),
             idle_unload: Some(Duration::from_secs(600)),
+            #[cfg(feature = "native-capture")]
             _vad_generation: None,
         })
+    }
+    pub fn with_asr_timeouts(
+        mut self,
+        warmup: Duration,
+        base: Duration,
+        per_second: Duration,
+    ) -> Self {
+        self.warmup_limit = warmup;
+        self.asr_base = base;
+        self.asr_per_second = per_second;
+        self
+    }
+    pub fn set_progress_handler(&mut self, handler: impl Fn(usize, usize) + Send + Sync + 'static) {
+        self.progress = Some(Arc::new(handler));
+    }
+    pub fn worker_health(&self, now: Instant) -> (&'static str, &'static str, u64) {
+        let (asr, ms) = if self.asr_breaker.is_open() || self.asr_retry.is_some() {
+            self.recovery_snapshot().recovery_health(now)
+        } else if self.asr_task.is_some() {
+            ("warming", 0)
+        } else if self.asr_warm {
+            ("ready", 0)
+        } else {
+            ("cold", 0)
+        };
+        let cleanup = if !self.llama_enabled {
+            "disabled"
+        } else if self.llama_recovery.is_open() {
+            "paused"
+        } else if self.llama.is_some() {
+            "ready"
+        } else if self.llama_task.is_some() {
+            "warming"
+        } else if self.llama_desired {
+            "retrying"
+        } else {
+            "cold"
+        };
+        (asr, cleanup, ms)
     }
     pub fn recovery_snapshot(&self) -> PipelineRecovery {
         PipelineRecovery {
@@ -292,6 +354,12 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             self.cold_notice = None;
         }
     }
+    fn retry_cuda(&mut self) {
+        // A failed native initialization may be cached for the child's
+        // lifetime. Recreate it without charging the crash window.
+        self.asr_warm = false;
+        self.asr_retry = Some(Instant::now() + Duration::from_secs(1));
+    }
     fn crash(&mut self) {
         let now = Instant::now();
         self.asr_warm = false;
@@ -307,6 +375,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         if let Some(receiver) = self.asr_task.as_ref() {
             match receiver.try_recv() {
                 Ok((stage, result, attempted)) => {
+                    let mut stage = stage;
+                    if let Some((profile, entries)) = self.pending_context.take() {
+                        stage.set_context(profile, entries);
+                    }
                     self.stage = Some(stage);
                     self.asr_task = None;
                     let status = result.unwrap_or(AsrControl::Crashed);
@@ -323,7 +395,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                         } else {
                             self.asr_fault = None;
                         }
-                        if attempted && matches!(status, AsrControl::Timeout | AsrControl::Crashed)
+                        if status == AsrControl::CudaUnavailable {
+                            self.retry_cuda();
+                        } else if attempted
+                            && matches!(status, AsrControl::Timeout | AsrControl::Crashed)
                         {
                             self.crash();
                         }
@@ -336,7 +411,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                     } else {
                         self.asr_fault = None;
                     }
-                    self.crash();
+                    // The owner will retire this pipeline and count the loss once.
+                    self.asr_warm = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
             }
@@ -358,7 +434,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                     }
                     self.llama_task = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.llama_task = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.llama_task = None;
+                    self.llama_recovery.record_crash(Instant::now());
+                }
                 Err(mpsc::TryRecvError::Empty) => (),
             }
         }
@@ -383,7 +462,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         {
             self.crash();
         }
-        if self.asr_warm && self.llama.is_some() {
+        if self.asr_warm && (!self.llama_enabled || self.llama.is_some()) {
             if let Some(id) = self.cold_notice {
                 self.clear_notice(id);
             }
@@ -427,6 +506,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         });
     }
     fn schedule_asr(&mut self, id: u64, deadline: Deadline) -> io::Result<()> {
+        let deadline = Deadline(deadline.0.min(Instant::now() + self.warmup_limit));
         if !self.asr_warm && self.asr_task.is_none() {
             let mut stage = self
                 .stage
@@ -485,6 +565,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             return Ok(());
         }
         self.last_activity = Instant::now();
+        self.llama_enabled = enable_llm;
         if enable_llm {
             self.llama_desired = true;
             self.schedule_llama(deadline);
@@ -500,14 +581,15 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             return Ok(StartOutcome::AsrCrashed);
         }
         self.last_activity = Instant::now();
+        self.pending_context = None;
         if let Some(stage) = self.stage.as_mut() {
             stage.reset_scorer();
         }
-        if !self.asr_warm || self.llama.is_none() {
+        if !self.asr_warm || (self.llama_enabled && self.llama.is_none()) {
             self.cold_notice = Some(id);
             self.notices.push(PipelineNotice::ColdWarmup(id));
         }
-        self.llama_desired = true;
+        self.llama_desired = self.llama_enabled;
         self.schedule_llama(deadline);
         self.schedule_asr(id, deadline)?;
         if let Err(error) = self.capture.as_mut().expect("capture owner").start(id) {
@@ -554,13 +636,13 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     ) -> io::Result<super::CancellationResult> {
         let outcome = cancel.cancel()?;
         if self.active == Some(id) {
+            self.active = None;
+            self.clear_notice(id);
             self.capture
                 .as_mut()
                 .expect("capture owner")
                 .cancel(id)
                 .map_err(|_| io::Error::other("capture cancel failed"))?;
-            self.active = None;
-            self.clear_notice(id);
         }
         Ok(outcome)
     }
@@ -635,15 +717,25 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 _ => StageOutcome::AsrFailed,
             });
         }
-        let deadline = Deadline(Instant::now() + transcription_timeout(lease.post_vad_duration()));
+        let deadline = Deadline(
+            Instant::now()
+                + self.asr_base
+                + self
+                    .asr_per_second
+                    .mul_f64(lease.post_vad_duration().as_secs_f64()),
+        );
         let stage = self
             .stage
             .as_mut()
             .ok_or_else(|| io::Error::other("ASR stage unavailable"))?;
+        stage.progress = self.progress.take();
         let llama = &mut self.llama;
         let llama_task = &mut self.llama_task;
         let llama_recovery = &mut self.llama_recovery;
         let availability = || {
+            if !self.llama_enabled && command.is_none() {
+                return LlmAvailability::Disabled;
+            }
             if let Some(receiver) = llama_task.as_ref() {
                 match receiver.try_recv() {
                     Ok(value) => {
@@ -656,7 +748,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                         }
                         *llama_task = None;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => *llama_task = None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *llama_task = None;
+                        llama_recovery.record_crash(Instant::now());
+                    }
                     Err(mpsc::TryRecvError::Empty) => (),
                 }
             }
@@ -677,6 +772,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             Ok(StageOutcome::AsrTimeout | StageOutcome::AsrCrashed)
         ) {
             self.crash();
+        } else if matches!(result, Ok(StageOutcome::CudaUnavailable)) {
+            self.retry_cuda();
         }
         self.poll_workers();
         self.clear_notice(id);
@@ -686,6 +783,9 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     pub fn tick(&mut self, now: Instant, deadline: Deadline) -> io::Result<()> {
         self.poll_workers();
         self.settle_warmup_fault()?;
+        if self.stage.is_none() && self.asr_task.is_none() {
+            return Err(io::Error::other("ASR warmup owner lost"));
+        }
         self.schedule_llama(deadline);
         if self.asr_retry.is_some_and(|retry| now >= retry) && !self.asr_breaker.is_open() {
             self.schedule_asr(0, deadline)?;
@@ -712,6 +812,10 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     pub fn set_context(&mut self, profile: Profile, entries: Vec<Entry>) {
         if let Some(stage) = self.stage.as_mut() {
             stage.set_context(profile, entries);
+        } else {
+            // The warm-up thread temporarily owns the stage. Install this
+            // recording's context as soon as it returns, before cleanup.
+            self.pending_context = Some((profile, entries));
         }
     }
     pub fn idle_unload(&mut self, deadline: Deadline) -> io::Result<()> {
@@ -855,7 +959,7 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
         let store = PcmStore::open(runtime)?;
         store.sweep()?;
         let generation = crate::models::ModelStore::production(home)
-            .and_then(|store| store.verified_generation())
+            .and_then(|store| store.verified_vad())
             .map_err(|_| io::Error::other("model verification failed"))?;
         let core = generation
             .artifact_fd(std::ffi::OsStr::new("libonnxruntime.so.1.22.0"))

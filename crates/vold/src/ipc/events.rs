@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use vold_contract::{Event, EventWire, NoticeCode, State};
+use vold_contract::{Event, EventWire, NoticeCode, State, WORKER_NOTICE_ID};
 
 fn default_idle_snapshot() -> Event {
     Event::redacted(EventWire::StateSnapshot {
@@ -51,6 +51,7 @@ pub struct EventBroadcaster {
     listener: UnixListener,
     subscribers: Vec<UnixStream>,
     latest_snapshot: Event,
+    worker_warmup: Option<Vec<u8>>,
     open_notices: Vec<(NoticeCode, u64)>,
 }
 
@@ -65,6 +66,7 @@ impl EventBroadcaster {
             listener,
             subscribers: Vec::new(),
             latest_snapshot: default_idle_snapshot(),
+            worker_warmup: None,
             open_notices: Vec::new(),
         })
     }
@@ -112,7 +114,14 @@ impl EventBroadcaster {
                     stream
                         .set_write_timeout(Some(Duration::from_millis(50)))
                         .ok();
-                    if stream.write_all(&snapshot_bytes).is_ok() {
+                    // Replay only the persistent, already redacted worker notice.
+                    // Timed and utterance notices belong to the original connection.
+                    if stream.write_all(&snapshot_bytes).is_ok()
+                        && self
+                            .worker_warmup
+                            .as_ref()
+                            .is_none_or(|bytes| stream.write_all(bytes).is_ok())
+                    {
                         let _ = stream.flush();
                         self.subscribers.push(stream);
                         accepted += 1;
@@ -180,11 +189,17 @@ impl EventSink for EventBroadcaster {
                 duration_ms: None,
                 ..
             } => {
+                if (*code, *uid) == (NoticeCode::ColdWarmup, WORKER_NOTICE_ID) {
+                    self.worker_warmup = Some(bytes.clone());
+                }
                 if !self.open_notices.contains(&(*code, *uid)) {
                     self.open_notices.push((*code, *uid));
                 }
             }
             EventWire::TransientCleared { code, utterance_id } => {
+                if (*code, *utterance_id) == (NoticeCode::ColdWarmup, WORKER_NOTICE_ID) {
+                    self.worker_warmup = None;
+                }
                 self.open_notices
                     .retain(|(c, id)| !(*c == *code && *id == *utterance_id));
             }
@@ -275,6 +290,57 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn startup_warmup_replays_after_snapshot_until_explicit_clear() {
+        let dir = std::env::temp_dir().join(format!("vold-event-warm-{}", std::process::id()));
+        let path = dir.join("events.sock");
+        let mut server = EventBroadcaster::bind(&path).unwrap();
+        let notice = Event::redacted(EventWire::TransientNotice {
+            code: NoticeCode::ColdWarmup,
+            utterance_id: Some(0),
+            duration_ms: None,
+            output: "first".into(),
+        })
+        .unwrap();
+        server.publish(&notice).unwrap();
+        let connect = |server: &mut EventBroadcaster| {
+            let mut client = EventSubscriber::connect(&path, Duration::from_millis(100)).unwrap();
+            assert_eq!(server.accept_subscribers().unwrap(), 1);
+            assert!(matches!(
+                client.next_event().unwrap().unwrap().as_wire(),
+                EventWire::StateSnapshot { .. }
+            ));
+            client
+        };
+        let mut client = connect(&mut server);
+        assert!(matches!(
+            client.next_event().unwrap().as_ref().map(Event::as_wire),
+            Some(EventWire::TransientNotice {
+                utterance_id: Some(0),
+                ..
+            })
+        ));
+        server
+            .publish(
+                &Event::redacted(EventWire::TransientCleared {
+                    code: NoticeCode::ColdWarmup,
+                    utterance_id: 0,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.next_event().unwrap().unwrap().as_wire(),
+            EventWire::TransientCleared {
+                utterance_id: 0,
+                ..
+            }
+        ));
+        assert!(connect(&mut server).next_event().unwrap().is_none());
+        drop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn oversized_event_preserves_snapshot_for_later_subscriber() {

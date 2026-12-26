@@ -4,11 +4,17 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Active Focus
 
-- Preparing app-only v1.2.0 qualification; no release or deployment is implied.
+- [v1.3.3](releases/v1.3.3.md) aligns up to eight interior Teach edits in both directions. One SQLite transaction and one Undo cover a whole selection. The existing undo row owns additional rollback entries by foreign key.
+
+- [v1.3.2](releases/v1.3.2.md) checks the full model inventory but hashes only the files each consumer loads. Worker notices use ID zero, separate from recordings, and replay after the event snapshot while warming.
+
+- [v1.3.1](releases/v1.3.1.md) fixes GTK native paste with an explicit Control key release. XWayland delivery requires the X display, `xdotool` and a matching window class. Run `python3 acceptance/recovery/editor_paste.py` to check isolated GTK 3 and 4 paste on both paths.
+
+- App-only [v1.3.0](releases/v1.3.0.md) adds bounded worker recovery, Niri session reattachment, correction feedback and a passive health dashboard. Model bundles remain at v1.0.0.
 
 - Parent spec: [#1](https://github.com/Bongbetic/vold/issues/1) (CLOSED)
 - Active tickets: **None — all v1 tickets (`#2`–`#21`) and parent spec `#1` are CLOSED.** `bong/spec-1` is fast-forward merged into `main` at `23b0111`.
-- Current milestone / goal: **V.O.L.D. v1.1.2** — adds the Void-Linux-derived `V.O.L.D.` symbol (`assets/vold-symbol{,-light}.svg`, `assets/vold-symbol-512.png`, `hicolor` icons), official Bongbetic wordmark branding inside `VoldBarWidget`, `VoldDashboardContent`, `VoldDashCard`, and `README.md`, standardizes user-facing prose/titles/badges to `V.O.L.D.` (all four periods), and declares `pluginId`/`pluginService` in `VoldStatusBar.qml` to silence DMS warnings. Builds on `v1.1.1` (Niri window-cache sync fix, non-blocking `EventStream`, reverse-DNS terminal matching, redacted `telemetry.data.target`), `v1.1.0`, and `v1.0.0`.
+- The dashboard reads status without invoking Doctor. Explicit resets and restarts require confirmation and a fresh health check. Distinguish the current phase, worker availability and the last attempt. Never replay discarded speech.
 
 ## Architecture Snapshot
 

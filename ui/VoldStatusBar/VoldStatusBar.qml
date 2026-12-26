@@ -129,6 +129,13 @@ Item {
     }
 
     Timer {
+        interval: 100
+        repeat: true
+        running: root.model.active_notices.some(n => !!n.expires)
+        onTriggered: root.model = Reducer.expireNotices(root.model, Spec, Date.now())
+    }
+
+    Timer {
         id: snapshotTimer
         interval: 5000
         onTriggered: {
@@ -256,16 +263,31 @@ Item {
                 }
 
                 // Outcome / state copy — NEVER elided; wraps up to 2 lines at 150% scale.
-                Text {
-                    id: copyText
+                ColumnLayout {
                     Layout.fillWidth: true
-                    text: root.model.copy
-                    color: Spec.TOKENS.textPrimary
-                    font.family: Spec.TOKENS.fontSans
-                    font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
-                    font.weight: Font.Medium
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 2
+                    spacing: 2
+
+                    Text {
+                        id: copyText
+                        Layout.fillWidth: true
+                        text: root.model.copy
+                        color: Spec.TOKENS.textPrimary
+                        font.family: Spec.TOKENS.fontSans
+                        font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
+                        font.weight: Font.Medium
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: text.length > 0
+                        text: root.model.detail
+                        color: Spec.TRANSIENTS.COLD_WARMUP.accent
+                        font.family: Spec.TOKENS.fontSans
+                        font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
+                        wrapMode: Text.WordWrap
+                    }
                 }
 
                 // Live 30 Hz RMS waveform (replaced by static level bar under reducedMotion).
@@ -304,9 +326,10 @@ Item {
 
                 // Metadata (elides first).
                 Text {
-                    visible: !root.model.outcome_view && root.model.profile !== null && root.model.profile.length > 0 && root.model.show_waveform
+                    readonly property var latest: root.model.active_notices[root.model.active_notices.length - 1]
+                    visible: !root.model.outcome_view && (root.model.show_waveform || root.model.show_progress) && text.length > 0
                     Layout.maximumWidth: 96
-                    text: root.model.profile || ""
+                    text: latest && latest.code !== "COLD_WARMUP" ? latest.copy : root.model.profile || ""
                     color: Spec.TOKENS.textSecondary
                     font.family: Spec.TOKENS.fontMono
                     font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)

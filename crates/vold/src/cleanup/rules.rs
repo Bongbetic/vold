@@ -268,6 +268,20 @@ fn learned_protected(s: &str) -> bool {
         .contains(&normalize(&normalized).as_str())
 }
 
+pub(crate) fn learned_pair_eligible(trigger: &str, value: &str) -> bool {
+    fn valid_phrase(text: &str) -> bool {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !text.trim().is_empty()
+            && text.len() <= 128
+            && (1..=8).contains(&words.len())
+            && !internal_boundary_punctuation(text)
+            && words
+                .iter()
+                .all(|word| !normalize(core(word)).is_empty() && !learned_protected(word))
+    }
+    valid_phrase(trigger) && valid_phrase(value)
+}
+
 fn internal_boundary_punctuation(s: &str) -> bool {
     let words: Vec<_> = s.split_whitespace().collect();
     words

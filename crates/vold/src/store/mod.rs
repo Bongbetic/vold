@@ -3,6 +3,8 @@ pub mod sqlite;
 
 pub use sqlite::{normalize_key, SqliteStore};
 
+pub(crate) const MAX_TEACH_EDITS: usize = 8;
+
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS learned_phrases (
     spoken_norm TEXT PRIMARY KEY NOT NULL,
@@ -13,6 +15,12 @@ CREATE TABLE IF NOT EXISTS learned_undo (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     spoken_norm TEXT NOT NULL,
     previous TEXT
+);
+
+CREATE TABLE IF NOT EXISTS learned_undo_extra (
+    spoken_norm TEXT PRIMARY KEY NOT NULL,
+    previous TEXT,
+    singleton INTEGER NOT NULL DEFAULT 1 REFERENCES learned_undo(singleton) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS dictionary (

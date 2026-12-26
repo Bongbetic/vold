@@ -80,13 +80,6 @@ owns_runsv=0
 
 wait_for_session_env
 
-# If Turnstile/runsvdir already supervises ~/.local/service/vold, do not spawn
-# a second runsv and do not shut the external service down on exit.
-if is_externally_supervised; then
-    attach_session
-    exit $?
-fi
-
 cleanup() {
     trap - EXIT INT TERM HUP
     if [ "$owns_runsv" -eq 1 ] && [ -n "$runsv_pid" ]; then
@@ -112,17 +105,28 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
 
-owns_runsv=1
-runsv "$service" 9>&- &
-runsv_pid=$!
-
-attach_rc=0
-attach_session || attach_rc=$?
-
-if [ "$attach_rc" -ne 0 ] || [ "$owns_runsv" -eq 0 ]; then
-    exit "$attach_rc"
+# Turnstile/runsvdir may already own the service. Monitor its generation
+# in both arrangements, without starting or stopping a second supervisor.
+if ! is_externally_supervised; then
+    owns_runsv=1
+    runsv "$service" 9>&- &
+    runsv_pid=$!
 fi
 
-while [ -S "$NIRI_SOCKET" ] && kill -0 "$runsv_pid" 2>/dev/null; do
+attached_pid=""
+while [ -S "$NIRI_SOCKET" ]; do
+    if [ "$owns_runsv" -eq 1 ] && ! kill -0 "$runsv_pid" 2>/dev/null; then
+        if ! is_externally_supervised; then exit 1; fi
+        owns_runsv=0
+    fi
+    current_pid=$(cat "$service/supervise/pid" 2>/dev/null || true)
+    case "$current_pid" in
+        ''|*[!0-9]*) attached_pid="" ;;
+        *)
+            if [ "$current_pid" != "$attached_pid" ] && attach_session; then
+                attached_pid="$current_pid"
+            fi
+            ;;
+    esac
     sleep 1 9>&-
 done

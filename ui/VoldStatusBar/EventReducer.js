@@ -12,6 +12,7 @@ function _getSpec(specArg) {
 function createInitialState() {
   return {
     visible: false,
+    status_known: false,
     state: "IDLE",
     mode: null,
     utterance_id: null,
@@ -26,6 +27,7 @@ function createInitialState() {
     outcome_view: null,
     fallback_badge: false,
     copy: "",
+    detail: "",
     icon: "info",
     accent: "#4589ff",
     show_waveform: false,
@@ -46,6 +48,7 @@ function resolveOutput(eventOutput, connectedOutputs) {
 function cloneModel(m) {
   return {
     visible: m.visible,
+    status_known: m.status_known === true,
     state: m.state,
     mode: m.mode,
     utterance_id: m.utterance_id,
@@ -60,6 +63,7 @@ function cloneModel(m) {
     outcome_view: m.outcome_view ? Object.assign({}, m.outcome_view) : null,
     fallback_badge: m.fallback_badge,
     copy: m.copy,
+    detail: m.detail,
     icon: m.icon,
     accent: m.accent,
     show_waveform: m.show_waveform,
@@ -68,6 +72,8 @@ function cloneModel(m) {
 }
 
 function applyPresentation(next, spec) {
+  var warm = next.active_notices.find(function(n) { return n.code === "COLD_WARMUP"; });
+  next.detail = warm ? warm.copy : "";
   if (next.outcome_view) {
     next.visible = true;
     next.copy = next.outcome_view.copy;
@@ -96,6 +102,7 @@ function applyPresentation(next, spec) {
     var top = next.active_notices[next.active_notices.length - 1];
     next.visible = true;
     next.copy = top.copy;
+    if (top.code === "COLD_WARMUP") next.detail = "";
     next.icon = top.icon;
     next.accent = top.accent;
   } else {
@@ -116,6 +123,7 @@ function applyEvent(model, event, connectedOutputs, specArg) {
   switch (event.event) {
     case "state_snapshot":
     case "state_changed": {
+      if (event.event === "state_snapshot") next.status_known = true;
       next.state = event.state || "IDLE";
       next.mode = event.mode || null;
       next.utterance_id = (event.utterance_id === undefined || event.utterance_id === null) ? null : event.utterance_id;
@@ -164,9 +172,17 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         next.active_notices = next.active_notices.filter(function(n) {
           return !(n.code === event.code && n.utterance_id === uid);
         });
+        // A burst of timed warnings must never evict persistent readiness.
+        if (next.active_notices.length >= 8) {
+          var oldest = next.active_notices.findIndex(function(n) {
+            return !(n.code === "COLD_WARMUP" && n.utterance_id === 0);
+          });
+          next.active_notices.splice(oldest, 1);
+        }
         next.active_notices.push({
           code: event.code,
           utterance_id: uid,
+          expires: nSpec.duration_ms ? Date.now() + nSpec.duration_ms : null,
           copy: nSpec.copy,
           icon: nSpec.icon,
           accent: nSpec.accent,
@@ -228,6 +244,15 @@ function applyEvent(model, event, connectedOutputs, specArg) {
   };
 }
 
+function expireNotices(model, spec, now) {
+  var live = model.active_notices.filter(function(n) { return !n.expires || n.expires > now; });
+  if (live.length === model.active_notices.length) return model;
+  var next = cloneModel(model);
+  next.active_notices = live;
+  applyPresentation(next, spec);
+  return next;
+}
+
 function dismissOutcome(model, specArg) {
   var next = cloneModel(model);
   next.outcome_view = null;
@@ -237,7 +262,10 @@ function dismissOutcome(model, specArg) {
 
 function barBadge(model) {
   if (!model || typeof model !== "object") {
-    return { label: "V.O.L.D. · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+    return { label: "V.O.L.D. · UNKNOWN", dotColor: "#8d8d8d", chip: "UNKNOWN", accent: "#8d8d8d" };
+  }
+  if (!model.status_known) {
+    return { label: "V.O.L.D. · UNKNOWN", dotColor: "#8d8d8d", chip: "UNKNOWN", accent: "#8d8d8d" };
   }
   if (model.outcome_view && model.outcome_view.accent === "#fa4d56") {
     return { label: "V.O.L.D. · ERR", dotColor: "#fa4d56", chip: "ERROR", accent: "#fa4d56" };
@@ -255,6 +283,9 @@ function barBadge(model) {
     case "TYPING_IN_PROGRESS":
       return { label: "V.O.L.D. · RUN", dotColor: "#33b1ff", chip: "PROCESSING", accent: "#33b1ff" };
     default:
+      if (model.active_notices && model.active_notices.some(function(n) { return n.code === "COLD_WARMUP"; })) {
+        return { label: "V.O.L.D. · WARMING", dotColor: "#33b1ff", chip: "WARMING", accent: "#33b1ff" };
+      }
       return { label: "V.O.L.D. · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
   }
 }
@@ -265,6 +296,7 @@ if (typeof module !== "undefined" && module.exports) {
     resolveOutput: resolveOutput,
     applyEvent: applyEvent,
     dismissOutcome: dismissOutcome,
+    expireNotices: expireNotices,
     barBadge: barBadge
   };
 }

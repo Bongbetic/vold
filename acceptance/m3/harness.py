@@ -147,6 +147,32 @@ if (m47.active_notices.length !== 0 || !m47.fallback_badge || m47.copy !== 'Text
 }
 warmupClearedByComplete = true;
 
+// Worker warm-up survives recording completion and short-lived notices.
+let cold = Reducer.createInitialState();
+function feed(event) {
+  cold = Reducer.applyEvent(cold, event, ['eDP-1'], Spec).model;
+}
+feed({event:'state_snapshot', state:'IDLE'});
+feed({event:'transient_notice', code:'COLD_WARMUP', utterance_id:0, duration_ms:null});
+if (cold.copy !== 'Warming up...' || cold.detail || Reducer.barBadge(cold).chip !== 'WARMING') throw new Error('idle warm-up missing');
+feed({event:'state_changed', state:'LISTENING_TOGGLE', utterance_id:1});
+feed({event:'transient_notice', code:'COLD_WARMUP', utterance_id:1, duration_ms:null});
+for (let n=1; n<=10; n++) feed({event:'transient_notice', code:'BUSY', utterance_id:n, duration_ms:1500});
+if (!cold.show_waveform || cold.detail !== 'Warming up...') throw new Error('warm-up hidden while recording');
+feed({event:'state_changed', state:'TRANSCRIBING', utterance_id:1});
+if (!cold.show_progress || cold.detail !== 'Warming up...') throw new Error('warm-up hidden while processing');
+feed({event:'utterance_completed', outcome:'NO_SPEECH', utterance_id:1});
+if (!cold.outcome_view || cold.detail !== 'Warming up...') throw new Error('completion cleared worker warm-up');
+cold = Reducer.dismissOutcome(cold, Spec);
+cold = Reducer.expireNotices(cold, Spec, Date.now()+60000);
+if (cold.copy !== 'Warming up...' || cold.detail) throw new Error('warm-up expired early');
+feed({event:'transient_cleared', code:'COLD_WARMUP', utterance_id:0});
+if (cold.visible || cold.detail) throw new Error('warm-up stuck on ready');
+feed({event:'transient_notice', code:'SPEECH_PAUSED', utterance_id:0, duration_ms:5000});
+if (!cold.visible || !cold.copy.includes('paused')) throw new Error('missing failure');
+cold = Reducer.expireNotices(cold, Spec, Date.now()+6000);
+if (cold.visible) throw new Error('stuck failure');
+
 // Sensitive app_id masking defense-in-depth
 let ms = Reducer.createInitialState();
 ms = Reducer.applyEvent(ms, { event: 'state_snapshot', state: 'LISTENING_PTT', mode: 'ptt', utterance_id: 1, profile: 'default', app_id: 'secret-app', sensitive: true, output: 'eDP-1' }, ['eDP-1'], Spec).model;
@@ -202,7 +228,7 @@ def exercise_private_socket_eof():
         fake = base / 'voldctl'
         fake.write_text('''#!/usr/bin/python3
 import json
-print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_control': 'ready', 'data': {'entries': [{'name': 'ready'}], 'gpu': {'used_mib': 3072, 'total_mib': 4096}, 'config': {'ui': {}}}}))
+print(json.dumps({'data': {'health': {'instance_id':'test','session':True,'capture':'ready','asr':'ready','cleanup':'ready','phase':'IDLE','elapsed_ms':0,'retry_ms':0,'last_failure':None,'learning_enabled':True,'last_teach':None,'can_undo':False,'reset_pending':False,'reset_count':0,'model_profile':None},'entries': [{'name': 'ready'}], 'gpu': {'used_mib': 3072, 'total_mib': 4096}, 'config': {'ui': {}}}}))
 ''')
         fake.chmod(0o700)
         errors = []
@@ -364,9 +390,12 @@ print(json.dumps({'daemon_online': True, 'checks': [{'name': 'ready'}], 'data_co
             if name in ('VoldStatusBar', 'VoldBarWidget'):
                 methods += '\n' + _qml_block(source, source.index('    function handleLine('))
             if name in ('VoldBarWidget', 'VoldDashboardContent'):
-                procs = ('telemetryProc',) if name == 'VoldBarWidget' else ('doctorProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
+                procs = ('telemetryProc',) if name == 'VoldBarWidget' else ('statusProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
                 for func in ('startRead', 'cancelReads', 'refreshTelemetry' if name == 'VoldBarWidget' else 'refreshAll'):
                     methods += '\n' + _qml_block(source, source.index('    function ' + func + '('))
+                if name == 'VoldDashboardContent':
+                    for func in ('validHealth', 'acceptStatus'):
+                        methods += '\n' + _qml_block(source, source.index('    function ' + func + '('))
                 for proc in procs:
                     methods += '\n' + _qml_block(source, source.index('    Timer {\n        id: ' + proc + 'Deadline'))
                     methods += '\n' + _qml_block(source, source.index('    Process {\n        id: ' + proc + '\n'))
@@ -418,7 +447,13 @@ Item {
     property bool reducedMotion: false
     property int cfgVersion: 0
     property var doctorChecks: []
-    property bool doctorOnline: false
+    property var healthData: null
+ property string healthError: ""
+ property double healthReceivedAt: 0
+ property bool doctorOnline: !!healthData && !!healthData.session
+ property bool restartVerifying: false
+ property string verification: ""
+ Timer { id: healthExpiry }
     property string dataControlName: "unknown"
     property string vramText: "—"
     property string gpuName: "NVIDIA CUDA"
@@ -495,7 +530,7 @@ ShellRoot {
                 raise ValueError('surface %d transitions: %s' % (index, states))
         dashboard_reads = re.findall(r'READS 2 (.+)', output)
         bar_reads = re.findall(r'READS 1 (.+)', output)
-        if dashboard_reads.count('IDLE false — 0 0 0') < 10 or bar_reads.count('IDLE false CUDA RTX 0 0 0') < 10:
+        if dashboard_reads.count('IDLE false — 0 0 0') < 10 or bar_reads.count('IDLE false — 0 0 0') < 10:
             raise ValueError('readings were not cleared on invalid frames: ' + repr((dashboard_reads, bar_reads)))
         if sum('LISTENING_TOGGLE true 3.0 / 4.0 GiB 1 1 1' in line for line in dashboard_reads) < 20:
             raise ValueError('dashboard did not restore health, telemetry and lists on the same socket: ' + repr(dashboard_reads))
@@ -515,10 +550,13 @@ def exercise_private_refreshes():
         fake = base / 'voldctl'
         fake.write_text("#!/usr/bin/python3\nimport os,sys,time,json\nwith open(os.environ['FAKE_LOG'],'a') as f: f.write(' '.join(sys.argv[1:])+'\\n')\ntime.sleep(0.5 if os.environ.get('FAKE_FAST') else 7)\nif os.environ.get('FAKE_MALFORMED'): print('{bad'); sys.exit(0)\nprint(json.dumps({'data': {'config': {'ui': {}}, 'entries': [], 'gpu': {'used_mib': 1, 'total_mib': 2}}}))\n")
         fake.chmod(0o700)
-        names = ('doctorProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
+        names = ('statusProc', 'telemetryProc', 'outcomesProc', 'dictListProc', 'snipListProc', 'cfgGetProc')
         for kind, filename, procs in ((0, 'VoldDashboardContent.qml', names), (1, 'VoldBarWidget.qml', ('telemetryProc',))):
             source = (UI_DIR / filename).read_text()
             blocks = []
+            if kind == 0:
+                for func in ('validHealth', 'acceptStatus'):
+                    blocks.append(_qml_block(source, source.index('    function ' + func + '(')))
             for func in ('startRead', 'cancelReads'):
                 blocks.append(_qml_block(source, source.index('    function ' + func + '(')))
             for proc in procs:
@@ -539,7 +577,13 @@ Item {
  property bool reducedMotion: false
  property int cfgVersion: 0
  property var doctorChecks: []
- property bool doctorOnline: false
+ property var healthData: null
+ property string healthError: ""
+ property double healthReceivedAt: 0
+ property bool doctorOnline: !!healthData && !!healthData.session
+ property bool restartVerifying: false
+ property string verification: ""
+ Timer { id: healthExpiry }
  property string dataControlName: "unknown"
  property string vramText: "—"
  property string gpuName: "NVIDIA CUDA"
@@ -563,7 +607,7 @@ import Quickshell
 ShellRoot {
  Refresh0 { id: dash }
  Refresh1 { id: bar }
- Component.onCompleted: { dash.doctorOnline = true; dash.vramText = "3.0 / 4.0 GiB"; bar.vramText = "3.0 / 4.0 GiB"; dash.startAll(); bar.startAll() }
+ Component.onCompleted: { dash.healthData = { session: true }; dash.vramText = "3.0 / 4.0 GiB"; bar.vramText = "3.0 / 4.0 GiB"; dash.startAll(); bar.startAll() }
  Timer { interval: 6000; running: true; onTriggered: { console.log("REFRESH_RESULT " + dash.timedOut() + " " + bar.timedOut() + " " + dash.cfg.sentinel + " " + dash.doctorOnline + " " + dash.vramText + " " + bar.vramText); Qt.quit() } }
 }
 """)
@@ -573,14 +617,14 @@ ShellRoot {
                               env=env, capture_output=True, text=True, timeout=10)
         output = proc.stdout + proc.stderr
         calls = (base / 'calls').read_text().splitlines() if (base / 'calls').exists() else []
-        if proc.returncode or 'REFRESH_RESULT true true true false — CUDA RTX' not in output or len(calls) != 7:
+        if proc.returncode or 'REFRESH_RESULT true true true false — —' not in output or len(calls) != 7 or calls.count('status') != 1 or any(c.startswith('doctor') for c in calls):
             raise ValueError('private refresh exercise failed: ' + repr(calls) + output)
         env['FAKE_FAST'] = '1'
         env['FAKE_MALFORMED'] = '1'
         malformed = subprocess.run(['/usr/sbin/qs', '-p', str(base / 'shell.qml'), '--no-color'],
                                    env=env, capture_output=True, text=True, timeout=10)
         malformed_output = malformed.stdout + malformed.stderr
-        if malformed.returncode or 'false — CUDA RTX' not in malformed_output:
+        if malformed.returncode or 'false — —' not in malformed_output:
             raise ValueError('private malformed refresh exercise failed: ' + malformed_output)
         del env['FAKE_MALFORMED']
         (base / 'shell.qml').write_text("""import QtQuick
@@ -635,10 +679,10 @@ ShellRoot {
                                env=env, capture_output=True, text=True, timeout=8)
         stale_output = stale.stdout + stale.stderr
         for expected in ('DASH_STALE —', 'DASH_CURRENT 1.0 / 2.0 GiB',
-                         'BAR_STALE CUDA RTX', 'BAR_CURRENT 1.0 / 2.0 GiB'):
+                         'BAR_STALE —', 'BAR_CURRENT 1.0 / 2.0 GiB'):
             if stale.returncode or expected not in stale_output:
                 raise ValueError('private stale refresh exercise failed: ' + stale_output)
-        return {'requests': len(calls), 'timeout_processes': 7, 'dirty_config_guard': True,
+        return {'automatic_doctor': 0, 'requests': len(calls), 'timeout_processes': 7, 'dirty_config_guard': True,
                 'clean_config_refresh': True, 'stale_telemetry_guard': True}
 
 
