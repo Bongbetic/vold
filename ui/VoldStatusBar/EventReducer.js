@@ -12,6 +12,7 @@ function _getSpec(specArg) {
 function createInitialState() {
   return {
     visible: false,
+    status_known: false,
     state: "IDLE",
     mode: null,
     utterance_id: null,
@@ -46,6 +47,7 @@ function resolveOutput(eventOutput, connectedOutputs) {
 function cloneModel(m) {
   return {
     visible: m.visible,
+    status_known: m.status_known === true,
     state: m.state,
     mode: m.mode,
     utterance_id: m.utterance_id,
@@ -116,6 +118,7 @@ function applyEvent(model, event, connectedOutputs, specArg) {
   switch (event.event) {
     case "state_snapshot":
     case "state_changed": {
+      if (event.event === "state_snapshot") next.status_known = true;
       next.state = event.state || "IDLE";
       next.mode = event.mode || null;
       next.utterance_id = (event.utterance_id === undefined || event.utterance_id === null) ? null : event.utterance_id;
@@ -164,9 +167,11 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         next.active_notices = next.active_notices.filter(function(n) {
           return !(n.code === event.code && n.utterance_id === uid);
         });
+        next.active_notices = next.active_notices.slice(-7);
         next.active_notices.push({
           code: event.code,
           utterance_id: uid,
+          expires: nSpec.duration_ms ? Date.now() + nSpec.duration_ms : null,
           copy: nSpec.copy,
           icon: nSpec.icon,
           accent: nSpec.accent,
@@ -228,6 +233,15 @@ function applyEvent(model, event, connectedOutputs, specArg) {
   };
 }
 
+function expireNotices(model, spec, now) {
+  var live = model.active_notices.filter(function(n) { return !n.expires || n.expires > now; });
+  if (live.length === model.active_notices.length) return model;
+  var next = cloneModel(model);
+  next.active_notices = live;
+  applyPresentation(next, spec);
+  return next;
+}
+
 function dismissOutcome(model, specArg) {
   var next = cloneModel(model);
   next.outcome_view = null;
@@ -237,7 +251,10 @@ function dismissOutcome(model, specArg) {
 
 function barBadge(model) {
   if (!model || typeof model !== "object") {
-    return { label: "V.O.L.D. · IDLE", dotColor: "#42be65", chip: "IDLE", accent: "#42be65" };
+    return { label: "V.O.L.D. · UNKNOWN", dotColor: "#8d8d8d", chip: "UNKNOWN", accent: "#8d8d8d" };
+  }
+  if (!model.status_known) {
+    return { label: "V.O.L.D. · UNKNOWN", dotColor: "#8d8d8d", chip: "UNKNOWN", accent: "#8d8d8d" };
   }
   if (model.outcome_view && model.outcome_view.accent === "#fa4d56") {
     return { label: "V.O.L.D. · ERR", dotColor: "#fa4d56", chip: "ERROR", accent: "#fa4d56" };

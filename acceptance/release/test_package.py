@@ -16,7 +16,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = ROOT / 'acceptance/release/package.py'
-ASSETS = ('vold-1.2.1_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
+ASSETS = ('vold-1.3.0_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
 
 
 def module(test):
@@ -30,9 +30,9 @@ def module(test):
 class ReleaseAcceptance(unittest.TestCase):
     def test_ac1_release_metadata_and_documents(self):
         template = (ROOT / 'packaging/void/xbps/template').read_text()
-        self.assertIn('\nversion=1.2.1\n', '\n' + template)
+        self.assertIn('\nversion=1.3.0\n', '\n' + template)
         self.assertIn('\nrevision=1\n', '\n' + template)
-        notes = ROOT / 'docs/releases/v1.2.1.md'
+        notes = ROOT / 'docs/releases/v1.3.0.md'
         self.assertTrue(notes.is_file(), 'release notes missing')
         text = notes.read_text().lower()
         for term in ('opt-in', 'undo', 'backup', 'upgrade', *ASSETS):
@@ -41,21 +41,21 @@ class ReleaseAcceptance(unittest.TestCase):
     def test_ac1_all_app_surfaces_and_model_links(self):
         readme = (ROOT / 'README.md').read_text()
         for asset in ASSETS:
-            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.2.1/' + asset, readme)
+            self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.3.0/' + asset, readme)
         for asset in ('MODELS-SHA256SUMS', 'vold-models-asr-vad-v1.0.0.tar.zst',
                       'vold-models-llm-cuda-v1.0.0.tar.zst',
                       'vold-runtime-ort-cuda12-v1.0.0.tar.zst',
                       'vold-runtime-cudnn9-v1.0.0.tar.zst'):
             self.assertIn('https://github.com/Bongbetic/vold/releases/download/v1.0.0/' + asset, readme)
         setup = (ROOT / 'scripts/setup-vold.sh').read_text()
-        self.assertIn('VOLD_VERSION="1.2.1"', setup)
-        self.assertIn('VOLD_PKGVER="1.2.1_1"', setup)
+        self.assertIn('VOLD_VERSION="1.3.0"', setup)
+        self.assertIn('VOLD_PKGVER="1.3.0_1"', setup)
         self.assertIn('MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"', setup)
-        self.assertEqual(json.loads((ROOT / 'ui/VoldStatusBar/plugin.json').read_text())['version'], '1.2.1')
-        self.assertIn('V.O.L.D. v1.2.1', (ROOT / 'ui/VoldStatusBar/VoldDashboardContent.qml').read_text())
-        self.assertIn('1.2.1_1', (ROOT / 'packaging/void/build-xbps.sh').read_text())
+        self.assertEqual(json.loads((ROOT / 'ui/VoldStatusBar/plugin.json').read_text())['version'], '1.3.0')
+        self.assertIn('V.O.L.D. v1.3.0', (ROOT / 'ui/VoldStatusBar/VoldDashboardContent.qml').read_text())
+        self.assertIn('1.3.0_1', (ROOT / 'packaging/void/build-xbps.sh').read_text())
         packaging = (ROOT / 'packaging/void/README.md').read_text()
-        for term in ('1.2.1', '1.2.1_1', 'backup', 'upgrade'):
+        for term in ('1.3.0', '1.3.0_1', 'backup', 'upgrade'):
             self.assertIn(term, packaging.lower())
 
     def fixture(self, root):
@@ -66,7 +66,7 @@ class ReleaseAcceptance(unittest.TestCase):
         binary = stage / 'usr/bin/vold'
         binary.write_bytes(b'fixture binary\n')
         binary.chmod(0o755)
-        subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.1_1',
+        subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.3.0_1',
                         '-s', 'fixture', str(stage)], cwd=repo, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         subprocess.run(['xbps-rindex', '-a', str(repo / ASSETS[0])], check=True,
@@ -115,7 +115,7 @@ class ReleaseAcceptance(unittest.TestCase):
                 elif damage == 'extra_payload':
                     (stage / 'usr/bin/unlisted').write_bytes(b'extra')
                     (repo / ASSETS[0]).unlink()
-                    subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.2.1_1',
+                    subprocess.run(['xbps-create', '-A', 'x86_64', '-n', 'vold-1.3.0_1',
                                     '-s', 'fixture', str(stage)], cwd=repo, check=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     (stage / 'usr/bin/unlisted').unlink()

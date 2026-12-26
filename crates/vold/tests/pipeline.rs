@@ -2598,6 +2598,10 @@ f.readline()
     let start_notices = daemon.take_notices();
     assert_eq!(start_notices, vec![PipelineNotice::ColdWarmup(950)]);
 
+    daemon.set_context(
+        Profile::Default,
+        vec![vold::cleanup::Entry::learned("warmed", "ready")],
+    );
     // Release the warmup and verify only one warmup ran and the utterance finishes cleanly.
     std::fs::write(&warmup_release, b"go").unwrap();
     assert!(matches!(
@@ -2606,6 +2610,7 @@ f.readline()
             .unwrap(),
         StageOutcome::Delivered { .. }
     ));
+    assert_eq!(daemon.take_completion().unwrap().1.trim(), "ready");
     let finish_notices = daemon.take_notices();
     assert!(finish_notices.contains(&PipelineNotice::Cleared(950)));
     assert_eq!(
@@ -2703,6 +2708,7 @@ f.readline()
     daemon.poll().unwrap();
     assert!(daemon.take_terminal().is_none());
 
+    assert_eq!(daemon.worker_health(Instant::now()).0, "retrying");
     // The next unrelated trigger must NOT be poisoned by the idle prewarm fault.
     assert!(matches!(
         daemon.start(951, deadline()).unwrap(),
@@ -3329,4 +3335,121 @@ f.readline();open({marker:?},'w').close();time.sleep(10)
         daemon.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn recovery_empty_transcript() {
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        cleanup::{LlmAvailability, Profile},
+        pipeline::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline},
+        supervision::{AsrSession, Deadline},
+    };
+
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let lease = store.create(50, &[1], Duration::from_secs(1)).unwrap();
+    let pcm = lease.worker_path().to_owned();
+    let (parent, socket) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = socket.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = socket.into();
+    let child = Command::new("/bin/sh").arg("-c").arg("IFS= read -r request; printf '%s\\n' '{\"status\":\"ok\",\"utterance_id\":50,\"text\":\"   \",\"latency_ms\":1}'; IFS= read -r stop")
+        .stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut pipeline = StagePipeline::new(
+        AsrSession::new(child, parent),
+        MemoryDestination::default(),
+        Profile::Prompt,
+        vec![],
+        root.join("absent.sock"),
+    );
+    let outcome = pipeline
+        .dictate(
+            lease,
+            LlmAvailability::Unavailable,
+            Deadline(Instant::now() + Duration::from_secs(2)),
+            &StageCancellation::default(),
+        )
+        .unwrap();
+    assert!(!matches!(outcome, StageOutcome::Delivered { .. }));
+    assert!(pipeline.destination().completions.is_empty());
+    assert!(!pcm.exists());
+    pipeline.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn recovery_failed_cancel_releases_capture() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::{CaptureSource, SourceError, SpeechDetector},
+        cleanup::Profile,
+        pipeline::{DaemonPipeline, StageCancellation, StartOutcome},
+        supervision::Deadline,
+    };
+    struct Source(Arc<AtomicBool>);
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            panic!("capture should be discarded")
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            self.0.store(true, Ordering::SeqCst);
+            Err(SourceError::Disconnected)
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    let root = home();
+    let runtime = root.join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let script = root.join("asr");
+    std::fs::write(&script, r##"#!/usr/sbin/python3
+import os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1);c,_=s.accept();f=c.makefile('rwb',buffering=0);f.readline();f.readline()
+"##).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(2));
+    let mut daemon = DaemonPipeline::open(
+        &root,
+        &runtime,
+        &script,
+        Source(cancelled.clone()),
+        Vad,
+        Profile::Default,
+        vec![],
+        deadline(),
+    )
+    .unwrap();
+    assert!(matches!(
+        daemon.start(910, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    assert!(daemon
+        .cancel_capture(910, &StageCancellation::default())
+        .is_err());
+    assert!(matches!(
+        daemon.start(911, deadline()).unwrap(),
+        StartOutcome::Recording
+    ));
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
 }

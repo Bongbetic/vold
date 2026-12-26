@@ -11,41 +11,6 @@ use vold_contract::{
     HistoryAction, SnippetAction,
 };
 
-fn notify_learning(confirmed: bool) {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let message = if confirmed {
-        "Correction saved"
-    } else {
-        "Correction not confirmed"
-    };
-    let Ok(mut child) = Command::new("notify-send")
-        .args(["-e", "-t", "1500", message])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    let deadline = Instant::now() + Duration::from_millis(250);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(5)),
-            ),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-        }
-    }
-}
-
 fn models(args: &[OsString], home: &Path) -> Result<(), ModelError> {
     if args[0] == "install" {
         if args.get(1).is_some_and(|arg| arg == "--cuda-qwen-1.5b") {
@@ -98,12 +63,15 @@ fn default_config_path(home: &Path) -> PathBuf {
         .join("config.toml")
 }
 
-fn send_daemon_request(ctl_socket: PathBuf, wire: ControlRequestWire) -> i32 {
+fn send_daemon_request(
+    ctl_socket: PathBuf,
+    wire: ControlRequestWire,
+) -> (i32, Option<&'static str>) {
     let req = match ControlRequest::try_from(wire) {
         Ok(r) => r,
         Err(msg) => {
             eprintln!("voldctl: {msg}");
-            return ExitCode::InvalidArgs as i32;
+            return (ExitCode::InvalidArgs as i32, None);
         }
     };
     let client = UdsControlClient::new(ctl_socket);
@@ -115,23 +83,91 @@ fn send_daemon_request(ctl_socket: PathBuf, wire: ControlRequestWire) -> i32 {
             if let ControlResponseWire::Error { code, .. } = resp.as_wire() {
                 eprintln!("{code}");
             }
-            exit_code_for_response(&resp) as i32
+            let status = match resp.as_wire() {
+                ControlResponseWire::Success { .. } => Some("saved"),
+                ControlResponseWire::Error { code, .. } => match code.as_str() {
+                    "LEARN_DISABLED" => Some("disabled"),
+                    "LEARN_EXPIRED" => Some("expired"),
+                    "LEARN_SELECTION" => Some("selection"),
+                    "LEARN_CONTEXT" => Some("context"),
+                    "LEARN_AMBIGUOUS" => Some("ambiguous"),
+                    "LEARN_UNSUPPORTED" => Some("unsupported"),
+                    "LEARN_STORAGE" | "LEARNING_UNDO_FAILED" => Some("storage"),
+                    "LEARN_UNAVAILABLE" => Some("unavailable"),
+                    _ => None,
+                },
+            };
+            (exit_code_for_response(&resp) as i32, status)
         }
         Err(ClientError::DaemonOffline) => {
             eprintln!("DAEMON_OFFLINE");
-            ExitCode::DaemonOffline as i32
+            (ExitCode::DaemonOffline as i32, Some("unavailable"))
         }
         Err(ClientError::UnsafeSocket) => {
             eprintln!("UNSAFE_SOCKET");
-            ExitCode::General as i32
+            (ExitCode::General as i32, Some("unavailable"))
         }
         Err(ClientError::MalformedResponse) => {
             eprintln!("MALFORMED_RESPONSE");
-            ExitCode::General as i32
+            (ExitCode::General as i32, Some("unavailable"))
         }
         Err(ClientError::Io(_)) => {
             eprintln!("IO_ERROR");
-            ExitCode::General as i32
+            (ExitCode::General as i32, Some("unavailable"))
+        }
+    }
+}
+
+fn learning_notification(status: Option<&str>) -> &'static str {
+    match status {
+        Some("saved") => "Correction saved",
+        Some("disabled") => "Learning is disabled",
+        Some("expired") => "The 60-second window closed. Dictate again.",
+        Some("selection") => "Select the full corrected passage after a new paste.",
+        Some("context") => "Teach unavailable in this context",
+        Some("ambiguous") => "Use Dictionary for multiple or ambiguous edits.",
+        Some("unsupported") => "Use Dictionary for this correction",
+        Some("storage") => "Correction could not be saved",
+        _ => "Correction not confirmed",
+    }
+}
+
+fn notify_learning_status(status: Option<&str>) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let message = learning_notification(status);
+    let mut command = Command::new("notify-send");
+    let summary = if status == Some("saved") {
+        "Correction saved"
+    } else {
+        "Correction not confirmed"
+    };
+    command.args(["-e", "-t", "1500", summary]);
+    if message != summary {
+        command.arg(message);
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+            ),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
         }
     }
 }
@@ -413,9 +449,9 @@ fn main() {
     };
 
     let is_learn = matches!(&wire, ControlRequestWire::Learn {});
-    let code = send_daemon_request(ctl_socket, wire);
+    let (code, teach_status) = send_daemon_request(ctl_socket, wire);
     if is_learn {
-        notify_learning(code == 0);
+        notify_learning_status(teach_status);
     }
     std::process::exit(code);
 }
@@ -458,12 +494,12 @@ mod learning_notification_tests {
         )
         .unwrap();
         std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
-        notify_learning(true);
+        notify_learning_status(Some("saved"));
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
             "-e\n-t\n1500\nCorrection saved\n"
         );
-        notify_learning(false);
+        notify_learning_status(None);
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
             "-e\n-t\n1500\nCorrection not confirmed\n"
@@ -482,7 +518,7 @@ mod learning_notification_tests {
                 .unwrap(),
         );
         let start = Instant::now();
-        notify_learning(true);
+        notify_learning_status(Some("saved"));
         let elapsed = start.elapsed();
         let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().parse().unwrap();
         assert!(elapsed < Duration::from_secs(2));
@@ -490,10 +526,10 @@ mod learning_notification_tests {
         assert!(unrelated.0.try_wait().unwrap().is_none());
         drop(unrelated);
         std::fs::remove_file(&notifier).unwrap();
-        notify_learning(false);
+        notify_learning_status(None);
         std::fs::write(&notifier, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o700)).unwrap();
-        notify_learning(false);
+        notify_learning_status(None);
         if let Some(path) = old_path {
             std::env::set_var("PATH", path);
         } else {
@@ -530,7 +566,7 @@ mod learning_notification_tests {
                 ),
                 1,
                 "LEARN_DISABLED",
-                Some("Correction not confirmed"),
+                Some("Correction not confirmed\nLearning is disabled"),
             ),
             (
                 "unavailable",

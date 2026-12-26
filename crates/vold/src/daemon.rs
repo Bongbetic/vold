@@ -2,9 +2,10 @@
 use crate::cleanup::Profile;
 use crate::config::VoldConfig;
 use crate::delivery::{
-    classify_offer, execute_pre_paste_action_for_target, has_text_mime, is_secret_offer,
-    ClipboardAdapter, ClipboardClass, ClipboardSnapshot, DeliveryError, DirectTypeController,
+    chunk_text, classify_offer, execute_pre_paste_action_for_target, has_text_mime,
+    is_secret_offer, ClipboardAdapter, ClipboardClass, ClipboardSnapshot, DeliveryError,
     DirectTyper, PasteShortcut, PasteTarget, PendingRestoreManager, SourceOwnership,
+    MAX_DIRECT_TYPE_CHUNK_CHARS,
 };
 use crate::ipc::{ControlHandler, EventSink};
 use crate::policy::{
@@ -19,6 +20,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 use vold_contract::{
     CommandMode, ControlRequest, ControlRequestWire, ControlResponse, ControlResponseWire,
     DictAction, Event, EventWire, ExitCode, FallbackReason, HistoryAction, Mode, NoticeCode,
@@ -514,21 +516,48 @@ struct LearningCandidate {
 }
 
 /// Extract a single unambiguous substitution surrounded by unchanged words.
-fn correction_phrase(original: &str, selected: &str) -> Option<(String, String)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorrectionError {
+    Ambiguous,
+    Unsupported,
+}
+
+fn correction_phrase(original: &str, selected: &str) -> Result<(String, String), CorrectionError> {
     let old: Vec<&str> = original.split_whitespace().collect();
     let new: Vec<&str> = selected.split_whitespace().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let alignment_key = |word: &str| -> String {
+        word.nfkc()
+            .flat_map(char::to_lowercase)
+            .filter(|c| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(*c))
+            .collect()
+    };
+    let old_keys: Vec<_> = old.iter().map(|word| alignment_key(word)).collect();
+    let new_keys: Vec<_> = new.iter().map(|word| alignment_key(word)).collect();
+    // Preserve a single intentional change of case when the words otherwise match.
+    let (old_keys, new_keys) = if old_keys == new_keys {
+        (
+            old.iter().map(|s| s.to_string()).collect(),
+            new.iter().map(|s| s.to_string()).collect(),
+        )
+    } else {
+        (old_keys, new_keys)
+    };
+    let prefix = old_keys
+        .iter()
+        .zip(&new_keys)
+        .take_while(|(a, b)| a == b)
+        .count();
     if prefix == 0 {
-        return None;
+        return Err(CorrectionError::Ambiguous);
     }
-    let suffix = old[prefix..]
+    let suffix = old_keys[prefix..]
         .iter()
         .rev()
-        .zip(new[prefix..].iter().rev())
+        .zip(new_keys[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
     if suffix == 0 {
-        return None;
+        return Err(CorrectionError::Ambiguous);
     }
     let a = &old[prefix..old.len() - suffix];
     let b = &new[prefix..new.len() - suffix];
@@ -540,23 +569,25 @@ fn correction_phrase(original: &str, selected: &str) -> Option<(String, String)>
             .chain(b)
             .any(|word| crate::store::sqlite::normalize_key(word).is_err())
     {
-        return None;
+        return Err(CorrectionError::Unsupported);
     }
     // A shared word inside the changed spans makes a multi-edit interpretation possible.
     if a.iter().any(|word| b.contains(word)) {
-        return None;
+        return Err(CorrectionError::Ambiguous);
     }
     let left = old[prefix - 1];
     let right = old[old.len() - suffix];
     if !left.chars().any(char::is_alphanumeric) || !right.chars().any(char::is_alphanumeric) {
-        return None;
+        return Err(CorrectionError::Ambiguous);
     }
-    if old.iter().filter(|&&word| word == left).count() != 1
-        || new.iter().filter(|&&word| word == left).count() != 1
-        || old.iter().filter(|&&word| word == right).count() != 1
-        || new.iter().filter(|&&word| word == right).count() != 1
+    let left_key = old_keys[prefix - 1].clone();
+    let right_key = old_keys[old.len() - suffix].clone();
+    if old_keys.iter().filter(|word| **word == left_key).count() != 1
+        || new_keys.iter().filter(|word| **word == left_key).count() != 1
+        || old_keys.iter().filter(|word| **word == right_key).count() != 1
+        || new_keys.iter().filter(|word| **word == right_key).count() != 1
     {
-        return None;
+        return Err(CorrectionError::Ambiguous);
     }
     let spoken = a.join(" ");
     let replacement = b.join(" ");
@@ -567,17 +598,17 @@ fn correction_phrase(original: &str, selected: &str) -> Option<(String, String)>
         let (end, ch) = s.char_indices().rev().find(|(_, c)| core(*c))?;
         Some((start, end + ch.len_utf8()))
     };
-    let (sa, sb) = bounds(&spoken)?;
-    let (ra, rb) = bounds(&replacement)?;
+    let (sa, sb) = bounds(&spoken).ok_or(CorrectionError::Unsupported)?;
+    let (ra, rb) = bounds(&replacement).ok_or(CorrectionError::Unsupported)?;
     if spoken[..sa] != replacement[..ra] || spoken[sb..] != replacement[rb..] {
-        return None;
+        return Err(CorrectionError::Unsupported);
     }
     let spoken = spoken[sa..sb].to_owned();
     let replacement = replacement[ra..rb].to_owned();
     if spoken.len() > 128 || replacement.len() > 128 {
-        return None;
+        return Err(CorrectionError::Unsupported);
     }
-    Some((spoken, replacement))
+    Ok((spoken, replacement))
 }
 
 pub struct DesktopDaemon<C, T, E> {
@@ -590,6 +621,8 @@ pub struct DesktopDaemon<C, T, E> {
     pub store: SqliteStore,
     pub pending_restore: PendingRestoreManager,
     learning_candidate: Option<LearningCandidate>,
+    learning_expired: bool,
+    last_teach: Option<&'static str>,
     learned_snapshot: std::cell::Cell<Option<u64>>,
     learned_revoked: std::cell::Cell<Option<u64>>,
     staged: Option<StagedDispatch>,
@@ -605,6 +638,13 @@ pub struct DesktopDaemon<C, T, E> {
     recent_outcomes: VecDeque<RedactedOutcomeRecord>,
     active_started_at: Option<(u64, Mode, Instant)>,
     gpu_cache: GpuCache,
+    instance_id: String,
+    pub worker_state: (&'static str, &'static str, u64),
+    pub model_profile: Option<&'static str>,
+    pub reset_pending: bool,
+    pub last_failure: Option<&'static str>,
+    pub clipboard_ready: bool,
+    warned_uid: Option<u64>,
 }
 
 impl<C, T, E> DesktopDaemon<C, T, E>
@@ -632,6 +672,8 @@ where
             store,
             pending_restore: PendingRestoreManager::new(),
             learning_candidate: None,
+            learning_expired: false,
+            last_teach: None,
             learned_snapshot: std::cell::Cell::new(None),
             learned_revoked: std::cell::Cell::new(None),
             staged: None,
@@ -647,7 +689,126 @@ where
             recent_outcomes: VecDeque::with_capacity(MAX_RECENT_OUTCOMES),
             active_started_at: None,
             gpu_cache: GpuCache::default(),
+            instance_id: format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ),
+            worker_state: ("unknown", "unknown", 0),
+            model_profile: None,
+            reset_pending: false,
+            last_failure: None,
+            clipboard_ready: true,
+            warned_uid: None,
         })
+    }
+
+    fn passive_health(&self) -> serde_json::Value {
+        let (asr, cleanup, retry_ms) = self.worker_state;
+        let capture = match self.state() {
+            State::ListeningPtt
+            | State::ListeningToggle
+            | State::ListeningCmdDraft
+            | State::ListeningCmdClip => "recording",
+            _ if self.last_failure == Some("capture") => "unavailable",
+            _ if matches!(asr, "ready" | "cold" | "warming") => "ready",
+            _ => "unknown",
+        };
+        json!({
+            "instance_id": self.instance_id,
+            "session": self.session.is_connected() && self.clipboard_ready,
+            "phase": self.state(),
+            "elapsed_ms": self.active_started_at.map_or(0, |(_,_,start)|start.elapsed().as_millis() as u64),
+            "capture": capture, "asr": asr,
+            "cleanup": if self.config.cleanup_llm.enabled { cleanup } else { "disabled" },
+            "retry_ms": retry_ms, "last_failure": self.last_failure,
+            "reset_count": self.breaker_resets, "reset_pending": self.reset_pending || self.breaker_reset_dirty,
+            "model_profile": self.model_profile,
+            "learning_enabled": self.config.learning.enabled,
+            "last_teach": self.last_teach(), "can_undo": self.can_undo(),
+            "protocol": match self.clipboard.protocol() {
+                vold_contract::DataControlProtocol::ExtDataControlV1 => "ext-data-control-v1",
+                _ => "zwlr_data_control_v1",
+            }
+        })
+    }
+
+    pub fn capture_elapsed(&self, now: Instant) -> Duration {
+        self.active_started_at
+            .map_or(Duration::ZERO, |(_, _, start)| {
+                now.saturating_duration_since(start)
+            })
+    }
+
+    pub fn tick_capture_limit(&mut self, now: Instant) {
+        if !matches!(
+            self.state(),
+            State::ListeningPtt
+                | State::ListeningToggle
+                | State::ListeningCmdDraft
+                | State::ListeningCmdClip
+        ) {
+            return;
+        }
+        let Some(uid) = self.policy.active_utterance_id() else {
+            return;
+        };
+        let remaining = Duration::from_secs(self.config.general.max_utterance_sec)
+            .saturating_sub(self.capture_elapsed(now));
+        if remaining.is_zero() {
+            self.stop_recording();
+        } else if self.config.general.max_utterance_sec > 15
+            && remaining <= Duration::from_secs(15)
+            && self.warned_uid != Some(uid)
+        {
+            self.warned_uid = Some(uid);
+            if let Ok(event) = Event::redacted(EventWire::TransientNotice {
+                code: NoticeCode::MaxUtteranceWarning,
+                utterance_id: Some(uid),
+                duration_ms: Some(2000),
+                output: self.session.active_output(),
+            }) {
+                let _ = self.events.publish(&event);
+            }
+        }
+    }
+
+    pub fn report_chunk(&mut self, uid: u64, current: u32, total: u32) {
+        if self.policy.active_utterance_id() != Some(uid) {
+            return;
+        }
+        if self.policy.begin_formatting(uid) {
+            self.emit_state_changed(
+                self.policy.active_mode(),
+                Some(uid),
+                self.policy.active_profile(),
+                self.active_app_id(),
+                self.policy.latches().is_some_and(|l| l.sensitive),
+            );
+        }
+        if let Ok(e) = Event::redacted(EventWire::ChunkProgress {
+            utterance_id: uid,
+            current_chunk: current,
+            total_chunks: total,
+        }) {
+            let _ = self.events.publish(&e);
+        }
+    }
+
+    fn stop_recording(&mut self) -> ControlResponse {
+        if let Some(uid) = self.policy.handle_stop() {
+            self.emit_state_changed(
+                self.policy.active_mode(),
+                Some(uid),
+                self.policy.active_profile(),
+                self.active_app_id(),
+                self.policy.latches().is_some_and(|l| l.sensitive),
+            );
+        }
+        ok_response(self.policy.state(), self.policy.active_utterance_id())
     }
 
     pub fn set_config_path(&mut self, path: PathBuf) {
@@ -797,7 +958,18 @@ where
             self.learned_snapshot.set(None);
             self.learned_revoked.set(None);
         }
-        self.staged = None;
+        if let Some(stage) = self.staged.take() {
+            if self.clipboard_ready
+                && self.clipboard.ownership(stage.source_id) == SourceOwnership::Owned
+                && (stage.snapshot.payloads.is_empty()
+                    || self
+                        .clipboard
+                        .restore(stage.source_id, &stage.snapshot)
+                        .is_err())
+            {
+                let _ = self.clipboard.clear_if_owned(stage.source_id);
+            }
+        }
         self.cmd_clip = None;
         self.command_copied_at = None;
         self.clear_cold_warmup(utterance_id);
@@ -811,6 +983,16 @@ where
 
     pub fn has_staged(&self) -> bool {
         self.staged.is_some()
+    }
+
+    /// Fixed, content-free outcome of the most recent Teach or undo attempt.
+    pub fn last_teach(&self) -> Option<&'static str> {
+        self.last_teach
+    }
+
+    /// Whether the private phrase store currently has a one-step undo record.
+    pub fn can_undo(&self) -> bool {
+        self.store.learned_undo_available().unwrap_or(false)
     }
 
     fn learning_window_eligible(&self, window: &crate::session::WindowInfo) -> bool {
@@ -843,28 +1025,44 @@ where
     ) -> ControlResponse {
         let candidate = self.learning_candidate.take();
         if !self.config.learning.enabled {
+            self.last_teach = Some("disabled");
             return err_response("LEARN_DISABLED", ExitCode::General, "Learning is disabled");
         }
-        let failed = || {
-            err_response(
+        let Some(candidate) = candidate else {
+            if std::mem::take(&mut self.learning_expired) {
+                self.last_teach = Some("expired");
+                return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
+            }
+            self.last_teach = Some("unavailable");
+            return err_response(
                 "LEARN_UNAVAILABLE",
                 ExitCode::General,
-                "Learning unavailable",
-            )
-        };
-        let Some(candidate) = candidate else {
-            return failed();
+                "No recent correction is available",
+            );
         };
         let deadline = now() + Duration::from_millis(150);
-        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
-            || !self.learning_window_eligible(&candidate.window)
+        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
+            self.last_teach = Some("expired");
+            return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
+        }
+        if !self.learning_window_eligible(&candidate.window)
             || !verify(&candidate.window, deadline)
             || now() >= deadline
         {
-            return failed();
+            self.last_teach = Some("context");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
         }
         let Ok(offer) = self.clipboard.primary_offer() else {
-            return failed();
+            self.last_teach = Some("selection");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Selection unavailable",
+            );
         };
         if now() >= deadline
             || offer.connection_id != candidate.offer.connection_id
@@ -879,11 +1077,21 @@ where
                 mimes: offer.mimes.clone(),
             })
         {
-            return failed();
+            self.last_teach = Some("selection");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Select the corrected passage again",
+            );
         }
         let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
-            return failed();
+            self.last_teach = Some("selection");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Selection unavailable",
+            );
         }
         let Ok(bytes) = self.clipboard.read_primary(
             offer.connection_id,
@@ -891,7 +1099,12 @@ where
             64 * 1024,
             remaining,
         ) else {
-            return failed();
+            self.last_teach = Some("selection");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Selection unavailable",
+            );
         };
         if bytes.len() > 64 * 1024
             || now() >= deadline
@@ -901,30 +1114,87 @@ where
             || now() >= deadline
             || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
         {
-            return failed();
+            self.last_teach = Some("context");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
         }
         let Ok(selection) = std::str::from_utf8(&bytes) else {
-            return failed();
+            self.last_teach = Some("selection");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Selection unavailable",
+            );
         };
         if selection.chars().any(char::is_control) {
-            return failed();
+            self.last_teach = Some("unsupported");
+            return err_response(
+                "LEARN_UNSUPPORTED",
+                ExitCode::General,
+                "Use Dictionary for this correction",
+            );
         }
-        let Some((spoken, replacement)) = correction_phrase(&candidate.text, selection) else {
-            return failed();
+        let (spoken, replacement) = match correction_phrase(&candidate.text, selection) {
+            Ok(pair) => pair,
+            Err(CorrectionError::Ambiguous) => {
+                self.last_teach = Some("ambiguous");
+                return err_response(
+                    "LEARN_AMBIGUOUS",
+                    ExitCode::General,
+                    "Correction is ambiguous; use Dictionary",
+                );
+            }
+            Err(CorrectionError::Unsupported) => {
+                self.last_teach = Some("unsupported");
+                return err_response(
+                    "LEARN_UNSUPPORTED",
+                    ExitCode::General,
+                    "Use Dictionary for this correction",
+                );
+            }
         };
-        if now() >= deadline
-            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
-        {
-            return failed();
+        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
+            self.last_teach = Some("expired");
+            return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
         }
-        if self.store.learn_phrase(&spoken, &replacement).is_err() {
-            return failed();
+        if now() >= deadline {
+            self.last_teach = Some("unavailable");
+            return err_response(
+                "LEARN_UNAVAILABLE",
+                ExitCode::General,
+                "Teach handling timed out",
+            );
+        }
+        if let Err(error) = self.store.teach_phrase(
+            &spoken,
+            &replacement,
+            Instant::now() + deadline.saturating_duration_since(now()),
+        ) {
+            if matches!(error, crate::store::StoreError::InvalidInput) {
+                self.last_teach = Some("unsupported");
+                return err_response(
+                    "LEARN_UNSUPPORTED",
+                    ExitCode::General,
+                    "Use Dictionary for this correction",
+                );
+            }
+            self.last_teach = Some("storage");
+            return err_response(
+                "LEARN_STORAGE",
+                ExitCode::General,
+                "Correction could not be saved",
+            );
         }
         self.learned_revoked.set(self.policy.active_utterance_id());
+        self.last_teach = Some("saved");
         ok_response(self.policy.state(), None)
     }
 
     pub fn clear_learning(&mut self) {
+        self.learning_expired = false;
         self.learning_candidate = None;
     }
 
@@ -935,6 +1205,7 @@ where
             .is_some_and(|c| now.saturating_duration_since(c.created_at) >= Duration::from_secs(60))
         {
             self.clear_learning();
+            self.learning_expired = true;
         }
     }
 
@@ -1073,6 +1344,18 @@ where
         fallback_chunks: u32,
         total_chunks: u32,
     ) {
+        if let Some(uid) = utterance_id {
+            self.clear_cold_warmup(uid);
+            if self.warned_uid == Some(uid) {
+                self.warned_uid = None;
+                if let Ok(e) = Event::redacted(EventWire::TransientCleared {
+                    code: NoticeCode::MaxUtteranceWarning,
+                    utterance_id: uid,
+                }) {
+                    let _ = self.events.publish(&e);
+                }
+            }
+        }
         let (destination, duration_ms) = outcome.presentation();
         let (mode, latency_ms) = match (self.active_started_at, utterance_id) {
             (Some((sid, smode, started)), Some(uid)) if sid == uid => {
@@ -1118,6 +1401,18 @@ where
     }
 
     fn trigger_mode(&mut self, mode: Mode) -> ControlResponse {
+        if !self.clipboard_ready {
+            self.emit_completed(None, Outcome::NoTargetWindow, false, None, 0, 1);
+            return err_response(
+                "NO_TARGET_WINDOW",
+                ExitCode::General,
+                "Desktop session reconnecting",
+            );
+        }
+        if !matches!(self.policy.state(), State::Idle | State::CommandCopied) {
+            self.emit_busy_notice();
+            return err_response("BUSY", ExitCode::Busy, "utterance active");
+        }
         self.clear_learning();
         let snapshot = self.session.snapshot();
         let effect = if mode == Mode::CommandClip {
@@ -1271,10 +1566,33 @@ where
 
     /// Run pre-staging and delivery (or stage for paste-settle window).
     /// Returns `true` if staged awaiting `finish_pre_paste`.
-    pub fn stage_or_deliver(&mut self, mut result: ProcessedUtterance) -> bool {
+    pub fn stage_or_deliver(&mut self, result: ProcessedUtterance) -> bool {
+        self.stage_or_deliver_with_pump(result, |_| {})
+    }
+
+    pub fn stage_or_deliver_with_pump(
+        &mut self,
+        mut result: ProcessedUtterance,
+        mut pump: impl FnMut(&mut Self),
+    ) -> bool {
         let Some(uid) = self.policy.active_utterance_id() else {
             return false;
         };
+        if result.final_text.trim().is_empty() {
+            self.last_failure = Some("empty_transcript");
+            self.abort_from_pipeline(
+                uid,
+                if matches!(
+                    self.policy.active_mode(),
+                    Some(Mode::CommandDraft | Mode::CommandClip)
+                ) {
+                    Outcome::CommandInvalidOutput
+                } else {
+                    Outcome::NoSpeech
+                },
+            );
+            return false;
+        }
         if self.learned_delivery_revoked(uid) {
             if self
                 .policy
@@ -1412,34 +1730,38 @@ where
                     app_id.clone(),
                     sensitive,
                 );
-                let mut policy = std::mem::replace(
-                    &mut self.policy,
-                    PolicyEngine::new(self.config.to_policy_config()).expect("valid policy"),
-                );
-                let report = DirectTypeController::type_text_for_target(
-                    &mut self.typer,
+                let chunks = chunk_text(
                     &result.final_text,
-                    &target,
+                    MAX_DIRECT_TYPE_CHUNK_CHARS,
                     flatten_newlines,
-                    Duration::from_millis(self.config.injection.type_chunk_delay_ms),
-                    |typed| policy.evaluate_next_chunk(typed),
-                    |_| {},
                 );
-                let outcome = match report {
-                    Ok(r) if r.aborted.is_some() => r.aborted.unwrap().outcome,
-                    Ok(_) => policy.complete_direct_typing(),
-                    Err(fail) => {
-                        let _ = policy.handle_cancel();
-                        if fail.chunks_typed > 0 {
+                let delay = Duration::from_millis(self.config.injection.type_chunk_delay_ms);
+                let mut failure = None;
+                for (typed, chunk) in chunks.iter().enumerate() {
+                    if typed != 0 {
+                        std::thread::sleep(delay);
+                    }
+                    pump(self);
+                    if let crate::policy::ChunkGateDecision::Abort { outcome, .. } =
+                        self.policy.evaluate_next_chunk(typed)
+                    {
+                        failure = Some(outcome);
+                        break;
+                    }
+                    if let Err(err) = self.typer.type_chunk_for_target(chunk, &target) {
+                        self.last_failure = Some("typing");
+                        self.policy.abort_active(utterance_id);
+                        failure = Some(if typed > 0 {
                             Outcome::PartialTypingAborted
-                        } else if fail.error == DeliveryError::BackendUnavailable {
+                        } else if err == DeliveryError::BackendUnavailable {
                             Outcome::PrivacyNoDirectBackend
                         } else {
                             Outcome::TargetLostDiscarded
-                        }
+                        });
+                        break;
                     }
-                };
-                self.policy = policy;
+                }
+                let outcome = failure.unwrap_or_else(|| self.policy.complete_direct_typing());
                 self.record_history_if_allowed(
                     utterance_id,
                     mode,
@@ -1461,7 +1783,12 @@ where
                 false
             }
             AuthorizedEffect::CopyRecovery { utterance_id } => {
-                let _ = self.clipboard.publish_recovery(&result.final_text);
+                let outcome = if self.clipboard.publish_recovery(&result.final_text).is_ok() {
+                    Outcome::FocusChangedCopied
+                } else {
+                    self.last_failure = Some("clipboard");
+                    Outcome::TargetLostDiscarded
+                };
                 self.record_history_if_allowed(
                     utterance_id,
                     mode,
@@ -1469,11 +1796,11 @@ where
                     profile,
                     sensitive,
                     &result,
-                    Outcome::FocusChangedCopied,
+                    outcome,
                 );
                 self.emit_completed(
                     Some(utterance_id),
-                    Outcome::FocusChangedCopied,
+                    outcome,
                     result.fallback_used,
                     result.fallback_reason,
                     result.fallback_chunks,
@@ -1484,7 +1811,11 @@ where
             }
             AuthorizedEffect::CommandCopy { utterance_id } => {
                 let _ = self.cmd_clip.take();
-                let _ = self.clipboard.publish_recovery(&result.final_text);
+                if self.clipboard.publish_recovery(&result.final_text).is_err() {
+                    self.last_failure = Some("clipboard");
+                    self.abort_from_pipeline(utterance_id, Outcome::CommandInvalidOutput);
+                    return false;
+                }
                 self.emit_completed(
                     Some(utterance_id),
                     Outcome::CommandCopied,
@@ -1710,47 +2041,43 @@ where
                 self.learned_revoked.set(self.policy.active_utterance_id());
                 self.clear_learning();
                 match self.store.undo_learned_phrase() {
-                    Ok(undone) => ok_data_response(
-                        self.policy.state(),
-                        None,
-                        Some(serde_json::json!({"undone": undone})),
-                    ),
-                    Err(_) => err_response(
-                        "LEARNING_UNDO_FAILED",
-                        ExitCode::General,
-                        "Unable to undo learning",
-                    ),
-                }
-            }
-            ControlRequestWire::Toggle {} => {
-                if self.policy.state() == State::ListeningToggle {
-                    if let Some(uid) = self.policy.handle_stop() {
-                        self.emit_state_changed(
-                            Some(Mode::Toggle),
-                            Some(uid),
-                            self.policy.active_profile(),
-                            self.active_app_id(),
-                            self.policy.latches().is_some_and(|l| l.sensitive),
-                        );
-                        return ok_response(self.policy.state(), Some(uid));
+                    Ok(true) => {
+                        self.last_teach = Some("undone");
+                        ok_data_response(
+                            self.policy.state(),
+                            None,
+                            Some(serde_json::json!({"undone": true})),
+                        )
+                    }
+                    Ok(false) => {
+                        self.last_teach = Some("unavailable");
+                        ok_data_response(
+                            self.policy.state(),
+                            None,
+                            Some(serde_json::json!({"undone": false})),
+                        )
+                    }
+                    Err(_) => {
+                        self.last_teach = Some("storage");
+                        err_response(
+                            "LEARNING_UNDO_FAILED",
+                            ExitCode::General,
+                            "Unable to undo learning",
+                        )
                     }
                 }
-                self.trigger_mode(Mode::Toggle)
             }
-            ControlRequestWire::Stop {} => {
-                if let Some(uid) = self.policy.handle_stop() {
-                    self.emit_state_changed(
-                        self.policy.active_mode(),
-                        Some(uid),
-                        self.policy.active_profile(),
-                        self.active_app_id(),
-                        self.policy.latches().is_some_and(|l| l.sensitive),
-                    );
-                    ok_response(self.policy.state(), Some(uid))
-                } else {
-                    ok_response(self.policy.state(), self.policy.active_utterance_id())
-                }
+            ControlRequestWire::Toggle {} if self.state() == State::ListeningToggle => {
+                self.stop_recording()
             }
+            ControlRequestWire::Toggle {} => self.trigger_mode(Mode::Toggle),
+            ControlRequestWire::Stop {} => self.stop_recording(),
+            ControlRequestWire::Command {
+                mode: CommandMode::Draft,
+            } if self.state() == State::ListeningCmdDraft => self.stop_recording(),
+            ControlRequestWire::Command {
+                mode: CommandMode::FromClipboard,
+            } if self.state() == State::ListeningCmdClip => self.stop_recording(),
             ControlRequestWire::Cancel {} => {
                 let was_staging = self.policy.state() == State::StagingDispatch;
                 let (state, eff, exit) = self.policy.handle_cancel();
@@ -1790,9 +2117,11 @@ where
                 CommandMode::Draft => self.trigger_mode(Mode::CommandDraft),
                 CommandMode::FromClipboard => self.trigger_mode(Mode::CommandClip),
             },
-            ControlRequestWire::Status {} => {
-                ok_response(self.policy.state(), self.policy.active_utterance_id())
-            }
+            ControlRequestWire::Status {} => ok_data_response(
+                self.policy.state(),
+                self.policy.active_utterance_id(),
+                Some(json!({"health":self.passive_health()})),
+            ),
             ControlRequestWire::AttachSession {
                 wayland_display,
                 niri_socket,
@@ -2118,7 +2447,8 @@ where
                     self.policy.active_utterance_id(),
                     Some(json!({
                         "state": self.policy.state(),
-                        "model_profile": "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA",
+                        "health": self.passive_health(),
+                        "model_profile": self.model_profile,
                         "dict_count": dict_count,
                         "snippet_count": snippet_count,
                         "ptt_key": self.config.general.ptt_key,
@@ -2135,21 +2465,21 @@ where
 
 #[cfg(test)]
 mod correction_phrase_tests {
-    use super::correction_phrase;
+    use super::{correction_phrase, CorrectionError};
 
     #[test]
     fn extracts_only_bounded_unambiguous_substitutions() {
         assert_eq!(
             correction_phrase("a cafe\u{301}, pie", "a Cafe\u{301}, pie"),
-            Some(("cafe\u{301}".into(), "Cafe\u{301}".into()))
+            Ok(("cafe\u{301}".into(), "Cafe\u{301}".into()))
         );
         assert_eq!(
             correction_phrase("a blue berry, pie", "a BlueBerry, pie"),
-            Some(("blue berry".into(), "BlueBerry".into()))
+            Ok(("blue berry".into(), "BlueBerry".into()))
         );
         assert_eq!(
             correction_phrase("a blue berry pie", "a blueberry pie"),
-            Some(("blue berry".into(), "blueberry".into()))
+            Ok(("blue berry".into(), "blueberry".into()))
         );
         for (a, b) in [
             ("blue berry pie", "blueberry pie"),
@@ -2159,19 +2489,23 @@ mod correction_phrase_tests {
             ("a x q x z", "a y q y z"),
             ("a x a z", "a y a z"),
         ] {
-            assert_eq!(correction_phrase(a, b), None, "{a:?} -> {b:?}");
+            assert_eq!(
+                correction_phrase(a, b),
+                Err(CorrectionError::Ambiguous),
+                "{a:?} -> {b:?}"
+            );
         }
         assert_eq!(
             correction_phrase("left color word right", "left ! right"),
-            None
+            Err(CorrectionError::Unsupported)
         );
         assert_eq!(
             correction_phrase(&format!("a {} z", "x".repeat(129)), "a y z"),
-            None
+            Err(CorrectionError::Unsupported)
         );
         assert_eq!(
             correction_phrase("a one two three four five six seven eight nine z", "a y z"),
-            None
+            Err(CorrectionError::Unsupported)
         );
     }
 }

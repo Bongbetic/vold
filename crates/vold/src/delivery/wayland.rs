@@ -39,9 +39,12 @@ pub fn probe_data_control_protocols() -> Result<Vec<DataControlProtocol>, Delive
     let qh = queue.handle();
     let mut state = ProbeState::default();
     let _registry = display.get_registry(&qh, ());
-    queue
-        .roundtrip(&mut state)
-        .map_err(|e| DeliveryError::Io(e.to_string()))?;
+    sync_queue(
+        &conn,
+        &mut queue,
+        &mut state,
+        std::time::Instant::now() + std::time::Duration::from_millis(350),
+    )?;
     let mut protocols = Vec::new();
     if state.has_ext {
         protocols.push(DataControlProtocol::ExtDataControlV1);
@@ -498,6 +501,72 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
 }
 
 impl Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicBool>>
+    for ProbeState
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        _event: wl_callback::Event,
+        done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn sync_queue<S>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    deadline: std::time::Instant,
+) -> Result<(), DeliveryError>
+where
+    S: Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicBool>> + 'static,
+{
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    conn.display().sync(&queue.handle(), done.clone());
+    loop {
+        queue
+            .dispatch_pending(state)
+            .map_err(|_| DeliveryError::ProtocolUnavailable)?;
+        if let Err(error) = queue.flush() {
+            if !matches!(error,wayland_client::backend::WaylandError::Io(ref err) if err.kind()==std::io::ErrorKind::WouldBlock)
+            {
+                return Err(DeliveryError::ProtocolUnavailable);
+            }
+        }
+        if done.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(DeliveryError::Io("Wayland sync timed out".into()));
+        }
+        if let Some(guard) = queue.prepare_read() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let millis = remaining.as_millis().clamp(1, 10) as i32;
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let result = unsafe { libc::poll(&mut pfd, 1, millis) };
+            if result < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(DeliveryError::Io("Wayland sync poll failed".into()));
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(DeliveryError::ProtocolUnavailable);
+            }
+            if result > 0 && pfd.revents & libc::POLLIN != 0 {
+                guard.read().map_err(|e| DeliveryError::Io(e.to_string()))?;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicBool>>
     for WaylandState
 {
     fn event(
@@ -710,9 +779,12 @@ impl WaylandClipboardAdapter {
         let qh = queue.handle();
         let mut state = WaylandState::new();
         let _registry = display.get_registry(&qh, ());
-        queue
-            .roundtrip(&mut state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        sync_queue(
+            &conn,
+            &mut queue,
+            &mut state,
+            std::time::Instant::now() + std::time::Duration::from_millis(350),
+        )?;
 
         let seat = state
             .seat
@@ -741,9 +813,12 @@ impl WaylandClipboardAdapter {
             return Err(DeliveryError::ProtocolUnavailable);
         };
 
-        queue
-            .roundtrip(&mut state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        sync_queue(
+            &conn,
+            &mut queue,
+            &mut state,
+            std::time::Instant::now() + std::time::Duration::from_millis(350),
+        )?;
 
         Ok(Self {
             protocol,
@@ -786,6 +861,9 @@ impl WaylandClipboardAdapter {
             };
             // SAFETY: `pfd` points to a valid single-element `pollfd` struct.
             let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(DeliveryError::OwnershipLost);
+            }
             if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 if let Err(err) = guard.read() {
                     let is_would_block = matches!(
@@ -804,44 +882,18 @@ impl WaylandClipboardAdapter {
                 drop(guard);
             }
         }
+        if self.state.device_finished {
+            return Err(DeliveryError::OwnershipLost);
+        }
         Ok(())
     }
 
     fn sync_until(&mut self, deadline: std::time::Instant) -> Result<(), DeliveryError> {
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.connection
-            .display()
-            .sync(&self.queue.handle(), done.clone());
-        loop {
-            self.pump_nonblocking()?;
-            if done.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(DeliveryError::Io("primary sync timed out".into()));
-            }
-            if let Some(guard) = self.queue.prepare_read() {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let millis = remaining.as_millis().min(10).max(1) as i32;
-                let mut pfd = libc::pollfd {
-                    fd: guard.connection_fd().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let result = unsafe { libc::poll(&mut pfd, 1, millis) };
-                if result < 0
-                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    return Err(DeliveryError::Io("primary sync poll failed".into()));
-                }
-                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return Err(DeliveryError::ProtocolUnavailable);
-                }
-                if result > 0 && pfd.revents & libc::POLLIN != 0 {
-                    guard.read().map_err(|e| DeliveryError::Io(e.to_string()))?;
-                }
-            }
+        sync_queue(&self.connection, &mut self.queue, &mut self.state, deadline)?;
+        if self.state.device_finished {
+            return Err(DeliveryError::OwnershipLost);
         }
+        Ok(())
     }
 
     fn publish_map(&mut self, payloads: HashMap<String, Vec<u8>>) -> Result<u64, DeliveryError> {
@@ -874,9 +926,7 @@ impl WaylandClipboardAdapter {
         self.state.source_payloads.insert(source_id, payloads);
         self.state.active_source_id = Some(source_id);
         self.state.active_source = Some(owned);
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         Ok(source_id)
     }
 }
@@ -937,9 +987,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
     }
 
     fn inspect_offer(&mut self) -> Result<ClipboardOffer, DeliveryError> {
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         let mut mimes = self.state.current_mimes();
         if mimes.is_empty() {
             if let Some(src_id) = self.state.active_source_id {
@@ -958,9 +1006,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         restorable_mimes: &[String],
         max_bytes: usize,
     ) -> Result<ClipboardSnapshot, DeliveryError> {
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
 
         // Fast path: if we currently own the active clipboard source (e.g. right after
         // `COMMAND_COPIED` or recovery publish), read directly from memory to avoid a
@@ -1085,9 +1131,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
     }
 
     fn sync(&mut self) -> Result<(), DeliveryError> {
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         Ok(())
     }
 
@@ -1096,9 +1140,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         source_id: u64,
         snapshot: &ClipboardSnapshot,
     ) -> Result<(), DeliveryError> {
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         if self.ownership(source_id) != SourceOwnership::Owned {
             return Err(DeliveryError::OwnershipLost);
         }
@@ -1114,9 +1156,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
     }
 
     fn clear_if_owned(&mut self, source_id: u64) -> Result<(), DeliveryError> {
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         if self.ownership(source_id) != SourceOwnership::Owned {
             return Err(DeliveryError::OwnershipLost);
         }
@@ -1130,9 +1170,7 @@ impl ClipboardAdapter for WaylandClipboardAdapter {
         }
         self.state.cancel_transfers(source_id);
         self.state.source_payloads.remove(&source_id);
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|e| DeliveryError::Io(e.to_string()))?;
+        self.sync_until(std::time::Instant::now() + std::time::Duration::from_millis(200))?;
         Ok(())
     }
 

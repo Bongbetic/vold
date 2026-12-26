@@ -345,7 +345,7 @@ pub(super) fn verified_generation(store: &ModelStore) -> Result<VerifiedGenerati
     let (parent, name) = parent(store)?;
     let lock = Lock::take(&parent, false)?;
     let dir = generation(&parent, name)?;
-    let files = open_exact_files(&dir, &store.manifest.artifacts)?;
+    let files = open_exact_files_parallel(&dir, &store.manifest.artifacts)?;
     Ok(VerifiedGeneration {
         files,
         _directory: dir,
@@ -415,7 +415,6 @@ fn check_inventory(dir: &File, pins: &[ModelArtifact]) -> Result<(), ModelError>
     Ok(())
 }
 
-#[cfg(feature = "granite-candidate")]
 fn open_exact_files_parallel(
     dir: &File,
     pins: &[ModelArtifact],

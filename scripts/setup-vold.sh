@@ -8,8 +8,8 @@ set -euo pipefail
 # and resumes interrupted downloads automatically.
 # ==============================================================================
 
-VOLD_VERSION="1.2.1"
-VOLD_PKGVER="1.2.1_1"
+VOLD_VERSION="1.3.0"
+VOLD_PKGVER="1.3.0_1"
 APP_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v${VOLD_VERSION}"
 MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vold-setup"
@@ -143,9 +143,9 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
 fi
 
 # ------------------------------------------------------------------------------
-# Step 2/6 — Install the V.O.L.D. app (v1.2.1, ~3.3 MB)
+# Step 2/6 — Install the V.O.L.D. app (v1.3.0, ~3.7 MB)
 # ------------------------------------------------------------------------------
-header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.3 MB)"
+header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.7 MB)"
 
 INSTALLED_VER="$(xbps-query -p pkgver vold 2>/dev/null || true)"
 if [[ "$INSTALLED_VER" == "vold-${VOLD_PKGVER}" ]]; then
@@ -154,7 +154,7 @@ else
   if [[ -n "$INSTALLED_VER" ]]; then
     say "  Currently installed: $INSTALLED_VER (will update to vold-${VOLD_PKGVER})."
   else
-    say "  V.O.L.D. is not installed yet. This step downloads the small ~3.3 MB app package."
+    say "  V.O.L.D. is not installed yet. This step downloads the small ~3.7 MB app package."
   fi
   if confirm "Download, verify, and install vold-${VOLD_PKGVER} now?"; then
     mkdir -p "$APP_CACHE_DIR"

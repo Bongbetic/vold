@@ -2,6 +2,10 @@
 
 Status: active
 
+## Desktop update approved 2026-12-26
+
+The v1.3.0 dashboard uses the existing Carbon palette. [Overview](releases/v1.3.0/recording.png) keeps live levels, controls and recent results separate from service health. [Recovery](releases/v1.3.0/recovery.png) offers an explicit reset when retries stop. [Teach](releases/v1.3.0/teach.png) uses a fixed example and reason codes. Diagnostics omits text and selection data. Scrolling and keyboard navigation keep the same controls available in smaller windows. The images show the native components with synthetic data.
+
 ## Approved Prototype
 
 Preview: `.bong/prototypes/vold-status-bar.html`

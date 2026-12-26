@@ -208,7 +208,7 @@ fn map_stage_outcome(outcome: &vold::pipeline::StageOutcome) -> vold_contract::O
     use vold::pipeline::StageOutcome;
     use vold_contract::Outcome;
     match outcome {
-        StageOutcome::NoSpeech => Outcome::NoSpeech,
+        StageOutcome::NoSpeech | StageOutcome::EmptyTranscript => Outcome::NoSpeech,
         StageOutcome::DeviceDisconnected => Outcome::DeviceDisconnected,
         StageOutcome::AsrTimeout => Outcome::AsrTimeout,
         StageOutcome::CudaUnavailable => Outcome::CudaUnavailable,
@@ -443,6 +443,131 @@ struct WorkerResult {
     total_chunks: u32,
 }
 
+fn dispatch_ptt<C, T, E, S>(
+    source: &mut S,
+    daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
+    ptt_missing_warned: &mut bool,
+) where
+    C: vold::delivery::ClipboardAdapter,
+    T: vold::delivery::DirectTyper,
+    E: vold::ipc::EventSink,
+    S: vold::session::PttInputSource,
+{
+    use vold::session::PttEvent;
+    // Give the capture owner a turn between a queued press and release.
+    if let Ok(Some(ev)) = source.next_event() {
+        match ev {
+            PttEvent::Pressed => {
+                let _ = daemon.trigger_ptt_press();
+            }
+            PttEvent::Released => {
+                let _ = daemon.trigger_ptt_release();
+            }
+            PttEvent::DeviceMissing => {
+                if !*ptt_missing_warned {
+                    eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
+                    *ptt_missing_warned = true;
+                }
+            }
+            PttEvent::DeviceDisconnected | PttEvent::WakeFromSuspend => {
+                daemon.clear_learning();
+                if daemon.state() == vold_contract::State::ListeningPtt {
+                    if let Some(uid) = daemon.policy.active_utterance_id() {
+                        daemon.abort_from_pipeline(uid, vold_contract::Outcome::DeviceDisconnected);
+                    }
+                }
+            }
+            PttEvent::DeviceRecovered => {
+                *ptt_missing_warned = false;
+            }
+        }
+    }
+}
+
+type LiveDesktop = vold::daemon::DesktopDaemon<
+    vold::delivery::WaylandClipboardAdapter,
+    vold::delivery::SystemDirectTyper,
+    vold::ipc::EventBroadcaster,
+>;
+
+fn disconnect(daemon: &mut LiveDesktop) {
+    // Drop stale window identity as well as the connection bit. A later
+    // rehydration must never authorize an earlier paste or correction.
+    daemon.session = vold::session::SessionCache::new(false);
+    daemon.on_session_update(vold::session::SessionUpdate::SessionDisconnected);
+    if let Some(uid) = daemon.policy.active_utterance_id() {
+        if !matches!(
+            daemon.state(),
+            vold_contract::State::TypingInProgress | vold_contract::State::CommandCopied
+        ) {
+            daemon.abort_from_pipeline(uid, vold_contract::Outcome::TargetLostDiscarded);
+        }
+    }
+    daemon.last_failure = Some("session");
+}
+
+fn drain_session(daemon: &mut LiveDesktop, niri: &mut Option<vold::session::NiriSessionClient>) {
+    use vold::session::SessionSource;
+    let Some(client) = niri.as_mut() else {
+        return;
+    };
+    for _ in 0..256 {
+        match client.next_update() {
+            Ok(Some(vold::session::SessionUpdate::SessionDisconnected)) | Err(_) => break,
+            Ok(Some(update)) => daemon.on_session_update(update),
+            Ok(None) => match client.poll_layers_if_due(std::time::Instant::now()) {
+                Ok(Some(update)) => {
+                    daemon.on_session_update(update);
+                    return;
+                }
+                Ok(None) => return,
+                Err(_) => break,
+            },
+        }
+    }
+    *niri = None;
+    disconnect(daemon);
+}
+
+fn desktop_turn(
+    daemon: &mut LiveDesktop,
+    server: &vold::ipc::ControlServer,
+    niri: &mut Option<vold::session::NiriSessionClient>,
+) {
+    if daemon.clipboard_ready && daemon.clipboard.pump_nonblocking().is_err() {
+        daemon.clipboard_ready = false;
+        daemon.pending_restore = vold::delivery::PendingRestoreManager::new();
+        daemon.policy.set_pending_restore(false);
+        *niri = None;
+        disconnect(daemon);
+    }
+    // Teach and dispatch must see queued focus loss before the next control request.
+    drain_session(daemon, niri);
+    let _ = daemon.events.accept_subscribers();
+    dispatch_control_once(
+        server,
+        daemon,
+        niri,
+        daemon.clipboard_ready,
+        |daemon, niri, (display, socket, x11)| {
+            if let Some(disp) = x11.filter(|d| !d.is_empty()) {
+                std::env::set_var("DISPLAY", disp);
+            }
+            if !display.is_empty() {
+                std::env::set_var("WAYLAND_DISPLAY", display);
+            }
+            if !socket.is_empty() {
+                std::env::set_var("NIRI_SOCKET", socket);
+            }
+            *niri = None;
+            daemon.clipboard_ready = false;
+            daemon.pending_restore = vold::delivery::PendingRestoreManager::new();
+            daemon.policy.set_pending_restore(false);
+            disconnect(daemon);
+        },
+    );
+}
+
 fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -452,10 +577,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         probe_data_control_protocols, SystemDirectTyper, WaylandClipboardAdapter,
     };
     use vold::ipc::{ensure_private_dir, ControlServer, EventBroadcaster};
-    use vold::session::{
-        EvdevPttSource, NiriClientConfig, NiriSessionClient, PttEvent, PttInputSource,
-        SessionCache, SessionSource,
-    };
+    use vold::session::{EvdevPttSource, NiriClientConfig, NiriSessionClient, SessionCache};
     use vold::store::SqliteStore;
 
     let (mut config_path, mut runtime_dir, mut data_dir) = default_paths();
@@ -583,7 +705,23 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut paste_deadline: Option<Instant> = None;
     let mut last_loop = Instant::now();
     let mut last_boot = boot_time();
-    let mut learning_clipboard_ready = true;
+    let mut desktop_retry = Instant::now();
+    let mut retry_delay = Duration::from_millis(100);
+    let mut device_scan = Instant::now() + Duration::from_secs(2);
+    let mut reconnecting = None::<(
+        PathBuf,
+        std::sync::mpsc::Receiver<Option<NiriSessionClient>>,
+    )>;
+    #[cfg(feature = "native-capture")]
+    let mut opening_since = None::<Instant>;
+    #[cfg(feature = "native-capture")]
+    let mut retiring_since = None::<Instant>;
+    #[cfg(feature = "native-capture")]
+    let mut watchdog = None::<Instant>;
+    #[cfg(feature = "native-capture")]
+    let mut expired_at = None::<Instant>;
+    #[cfg(feature = "native-capture")]
+    let mut progress = None::<std::sync::mpsc::Receiver<(usize, usize)>>;
 
     while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
         let now = Instant::now();
@@ -600,100 +738,71 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
             daemon.clear_learning();
         }
         last_loop = now;
+        let previous_boot = last_boot;
         last_boot = boot;
         daemon.expire_learning(now);
-        if daemon.clipboard.pump_nonblocking().is_err() {
-            daemon.clear_learning();
-        }
-        let _ = daemon.events.accept_subscribers();
-        dispatch_control_once(
-            &ctl_server,
-            &mut daemon,
-            &mut niri_client,
-            learning_clipboard_ready,
-            |daemon, niri_client, (wl_display, niri_sock, x11_display)| {
-                if let Some(disp) = x11_display.filter(|s| !s.is_empty()) {
-                    std::env::set_var("DISPLAY", &disp);
+        let woke = elapsed > Duration::from_secs(5)
+            || matches!((previous_boot,boot),(Some(a),Some(b)) if b.saturating_sub(a).saturating_sub(elapsed)>Duration::from_secs(5));
+        if now >= device_scan || woke {
+            if let Some(source) = ptt.as_mut() {
+                if woke {
+                    source.inject_wake_from_suspend();
                 }
-                if !wl_display.is_empty() {
-                    std::env::set_var("WAYLAND_DISPLAY", &wl_display);
-                    learning_clipboard_ready = match WaylandClipboardAdapter::connect() {
-                        Ok(new_clip) => {
-                            daemon.clipboard = new_clip;
-                            true
-                        }
-                        Err(_) => false,
-                    };
-                }
-                *niri_client = None;
-                daemon.on_session_update(vold::session::SessionUpdate::SessionDisconnected);
-                if !niri_sock.is_empty() {
-                    std::env::set_var("NIRI_SOCKET", &niri_sock);
-                    let mut cfg = NiriClientConfig::new(PathBuf::from(&niri_sock));
-                    cfg.layer_poll_interval = if daemon.config.privacy.layer_poll_interval_ms > 0 {
-                        Some(Duration::from_millis(
-                            daemon.config.privacy.layer_poll_interval_ms,
-                        ))
-                    } else {
-                        None
-                    };
-                    if let Ok(client) = NiriSessionClient::connect(cfg) {
-                        daemon.session = client.cache().clone();
-                        *niri_client = Some(client);
-                    }
-                }
-            },
-        );
-        let mut session_failed = false;
-        if let Some(client) = niri_client.as_mut() {
-            loop {
-                match client.next_update() {
-                    Ok(Some(update)) => daemon.on_session_update(update),
-                    Ok(None) => break,
-                    Err(_) => {
-                        daemon.clear_learning();
-                        session_failed = true;
-                        break;
-                    }
-                }
-            }
-            match client.poll_layers_if_due(Instant::now()) {
-                Ok(Some(update)) => daemon.on_session_update(update),
-                Ok(None) => {}
-                Err(_) => {
+                if source.rescan().is_err() {
                     daemon.clear_learning();
-                    session_failed = true;
+                }
+            } else {
+                ptt = EvdevPttSource::new(daemon.config.to_ptt_config()).ok();
+            }
+            device_scan = now + Duration::from_secs(2);
+        }
+        if let Some((path, rx)) = &reconnecting {
+            match rx.try_recv() {
+                Ok(Some(client))
+                    if std::env::var_os("NIRI_SOCKET").as_deref() == Some(path.as_os_str())
+                        && daemon.clipboard_ready =>
+                {
+                    daemon.session = client.cache().clone();
+                    daemon.clear_learning();
+                    niri_client = Some(client);
+                    retry_delay = Duration::from_millis(100);
+                    reconnecting = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => {
+                    reconnecting = None;
                 }
             }
         }
-        if session_failed {
-            niri_client = None;
-            daemon.on_session_update(vold::session::SessionUpdate::SessionDisconnected);
+        if now >= desktop_retry
+            && (!daemon.clipboard_ready || niri_client.is_none())
+            && reconnecting.is_none()
+        {
+            if !daemon.clipboard_ready {
+                if let Ok(clip) = WaylandClipboardAdapter::connect() {
+                    daemon.clipboard = clip;
+                    daemon.clipboard_ready = true;
+                }
+            }
+            if daemon.clipboard_ready {
+                if let Some(path) = std::env::var_os("NIRI_SOCKET").map(PathBuf::from) {
+                    let mut cfg = NiriClientConfig::new(path.clone());
+                    let ms = daemon.config.privacy.layer_poll_interval_ms;
+                    cfg.layer_poll_interval = (ms > 0).then(|| Duration::from_millis(ms));
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(NiriSessionClient::connect(cfg).ok());
+                    });
+                    reconnecting = Some((path, rx));
+                }
+            }
+            desktop_retry = now + retry_delay;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(3));
         }
+        desktop_turn(&mut daemon, &ctl_server, &mut niri_client);
+        daemon.tick_capture_limit(now);
         if let Some(source) = ptt.as_mut() {
-            while let Ok(Some(ev)) = source.next_event() {
-                match ev {
-                    PttEvent::Pressed => {
-                        let _ = daemon.trigger_ptt_press();
-                    }
-                    PttEvent::Released => {
-                        let _ = daemon.trigger_ptt_release();
-                    }
-                    PttEvent::DeviceMissing => {
-                        if !ptt_missing_warned {
-                            eprintln!("WARN: PTT_DEVICE_NOT_FOUND");
-                            ptt_missing_warned = true;
-                        }
-                    }
-                    PttEvent::DeviceDisconnected | PttEvent::WakeFromSuspend => {
-                        daemon.clear_learning();
-                        let _ = daemon.policy.handle_wake_from_suspend();
-                    }
-                    PttEvent::DeviceRecovered => {
-                        ptt_missing_warned = false;
-                    }
-                }
-            }
+            dispatch_ptt(source, &mut daemon, &mut ptt_missing_warned);
         }
 
         #[cfg(feature = "native-capture")]
@@ -702,6 +811,24 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
             use vold::supervision::Deadline;
             use vold_contract::{Mode, State};
 
+            if opening.is_none() {
+                opening_since = None;
+            }
+            if retiring.is_none() {
+                retiring_since = None;
+            }
+            let open_budget = Duration::from_millis(daemon.config.asr.warmup_timeout_ms)
+                .saturating_add(Duration::from_secs(5));
+            if (opening.is_some()
+                && now.saturating_duration_since(*opening_since.get_or_insert(now)) > open_budget)
+                || (retiring.is_some()
+                    && now.saturating_duration_since(*retiring_since.get_or_insert(now))
+                        > open_budget)
+            {
+                // Shutdown below revokes child registration and reaps the tree before runit can replace us.
+                eprintln!("stage=supervision exit=owner_timeout");
+                break;
+            }
             if daemon.take_breaker_reset() {
                 if retirement_failed && retiring.is_none() {
                     if let Some(owner) = retirement_owner.as_ref() {
@@ -734,7 +861,30 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         let warmup = Duration::from_millis(daemon.config.asr.warmup_timeout_ms);
                         let idle = (daemon.config.general.idle_unload_sec > 0)
                             .then(|| Duration::from_secs(daemon.config.general.idle_unload_sec));
-                        p = p.with_idle_unload(idle);
+                        let cfg = &daemon.config.asr;
+                        p = p.with_idle_unload(idle).with_asr_timeouts(
+                            warmup,
+                            Duration::from_millis(cfg.transcribe_timeout_base_ms),
+                            Duration::from_millis(cfg.transcribe_timeout_per_audio_sec_ms),
+                        );
+                        daemon.model_profile = std::env::var_os("HOME")
+                            .and_then(|home| {
+                                vold::models::Manifest::load_production(
+                                    &PathBuf::from(home).join(".config/vold/models.toml"),
+                                )
+                                .ok()
+                            })
+                            .map(|pins| {
+                                if pins
+                                    .artifacts()
+                                    .iter()
+                                    .any(|a| a.name == "libggml-cuda.so.0")
+                                {
+                                    "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA"
+                                } else {
+                                    "Parakeet TDT 0.6B + Qwen2.5 0.5B CPU"
+                                }
+                            });
                         if let Err(err) = p.prewarm(
                             Deadline(Instant::now() + warmup),
                             daemon.config.cleanup_llm.enabled,
@@ -834,6 +984,30 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 }));
             }
 
+            daemon.reset_pending = reset_pending;
+            if let Some(p) = &pipeline_slot {
+                daemon.worker_state = p.worker_health(now);
+            } else if worker_rx.is_none() {
+                let (status, ms) = if retirement_failed || opening_recovery.is_open() {
+                    ("paused", 0)
+                } else if opening.is_some() {
+                    ("warming", 0)
+                } else if let Some(snapshot) = &recovery_snapshot {
+                    snapshot.recovery_health(now)
+                } else if !opening_recovery.may_start(now) {
+                    (
+                        "retrying",
+                        opening_recovery
+                            .clone()
+                            .into_parts()
+                            .2
+                            .map_or(0, |t| t.saturating_duration_since(now).as_millis() as u64),
+                    )
+                } else {
+                    ("unavailable", 0)
+                };
+                daemon.worker_state = (status, "unknown", ms);
+            }
             let cur_state = daemon.state();
             let cur_uid = daemon.policy.active_utterance_id();
             let is_listening = matches!(
@@ -890,9 +1064,16 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                             daemon.clear_cold_warmup(nid);
                                         }
                                     }
+                                    daemon.last_failure = Some(match other {
+                                        StartOutcome::MicUnavailable => "capture",
+                                        StartOutcome::CudaUnavailable => "cuda",
+                                        StartOutcome::AsrTimeout => "asr_timeout",
+                                        _ => "asr_crash",
+                                    });
                                     daemon.abort_from_pipeline(uid, map_start_outcome(other));
                                 }
                                 Err(_) => {
+                                    daemon.last_failure = Some("capture");
                                     daemon.abort_from_pipeline(
                                         uid,
                                         vold_contract::Outcome::MicUnavailable,
@@ -924,6 +1105,12 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
 
             // Hand off finished capture to background inference worker thread.
             if cur_state == State::Transcribing {
+                if let Some(uid) =
+                    cur_uid.filter(|_| active_capture_uid != cur_uid && worker_uid != cur_uid)
+                {
+                    daemon.last_failure = Some("capture");
+                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::NoSpeech);
+                }
                 if let (Some(uid), Some(token)) = (active_capture_uid, cancel_token.clone()) {
                     if cur_uid == Some(uid) {
                         daemon.emit_audio_level(uid, 0.0);
@@ -944,7 +1131,26 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                             let (tx, rx) = std::sync::mpsc::sync_channel(1);
                             worker_rx = Some(rx);
                             worker_uid = Some(uid);
+                            let cfg = &daemon.config.asr;
+                            let seconds = daemon
+                                .capture_elapsed(Instant::now())
+                                .as_secs()
+                                .saturating_add(1);
+                            let limit = cfg
+                                .warmup_timeout_ms
+                                .saturating_add(cfg.transcribe_timeout_base_ms)
+                                .saturating_add(
+                                    seconds.saturating_mul(cfg.transcribe_timeout_per_audio_sec_ms),
+                                )
+                                .saturating_add(12000);
                             worker_started = Some(Instant::now());
+                            watchdog = Instant::now().checked_add(Duration::from_millis(limit));
+                            expired_at = None;
+                            let (chunk_tx, chunk_rx) = std::sync::mpsc::channel();
+                            progress = Some(chunk_rx);
+                            p.set_progress_handler(move |k, n| {
+                                let _ = chunk_tx.send((k, n));
+                            });
                             active_capture_uid = None;
                             std::thread::spawn(move || {
                                 let started = Instant::now();
@@ -985,6 +1191,31 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 }
             }
 
+            if let (Some(rx), Some(uid)) = (&progress, worker_uid) {
+                for (current, total) in rx.try_iter() {
+                    if expired_at.is_none() {
+                        daemon.report_chunk(uid, current as u32, total as u32);
+                        watchdog = Some(Instant::now() + Duration::from_secs(12));
+                    }
+                }
+            }
+            if worker_rx.is_some() && watchdog.is_some_and(|t| Instant::now() >= t) {
+                if let Some(t) = expired_at {
+                    if t.elapsed() >= Duration::from_millis(500) {
+                        eprintln!("stage=inference exit=unresponsive_owner");
+                        break;
+                    }
+                } else {
+                    expired_at = Some(Instant::now());
+                    if let Some(token) = &cancel_token {
+                        let _ = token.cancel();
+                    }
+                    if let Some(uid) = worker_uid {
+                        daemon.last_failure = Some("inference_timeout");
+                        daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrTimeout);
+                    }
+                }
+            }
             // Reap completed inference worker result.
             if let Some(rx) = worker_rx.as_ref() {
                 match rx.try_recv() {
@@ -999,7 +1230,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         }
                         let is_current = daemon.policy.active_utterance_id()
                             == Some(res.utterance_id)
-                            && daemon.state() == State::Transcribing;
+                            && matches!(daemon.state(), State::Transcribing | State::Formatting);
                         if reset_pending {
                             res.pipeline.reset_asr_breaker();
                             res.pipeline.reset_llama_breaker();
@@ -1014,7 +1245,14 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     fallback_reason, ..
                                 } => {
                                     daemon.clear_cold_warmup(res.utterance_id);
-                                    let final_text = res.final_text.unwrap_or_default();
+                                    let Some(final_text) = res.final_text else {
+                                        daemon.last_failure = Some("empty_transcript");
+                                        daemon.abort_from_pipeline(
+                                            res.utterance_id,
+                                            vold_contract::Outcome::NoSpeech,
+                                        );
+                                        continue;
+                                    };
                                     let raw_asr = res.raw_asr.unwrap_or_else(|| final_text.clone());
                                     let processed = vold::daemon::ProcessedUtterance {
                                         raw_asr,
@@ -1024,7 +1262,9 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                         fallback_chunks: res.fallback_chunks,
                                         total_chunks: res.total_chunks,
                                     };
-                                    if daemon.stage_or_deliver(processed) {
+                                    if daemon.stage_or_deliver_with_pump(processed, |d| {
+                                        desktop_turn(d, &ctl_server, &mut niri_client)
+                                    }) {
                                         paste_deadline = Some(
                                             Instant::now()
                                                 + Duration::from_millis(
@@ -1034,6 +1274,18 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     }
                                 }
                                 other => {
+                                    daemon.last_failure = match &other {
+                                        StageOutcome::Cancelled => daemon.last_failure,
+                                        StageOutcome::NoSpeech => Some("no_speech"),
+                                        StageOutcome::EmptyTranscript => Some("empty_transcript"),
+                                        StageOutcome::DeviceDisconnected => Some("capture"),
+                                        StageOutcome::AsrTimeout => Some("asr_timeout"),
+                                        StageOutcome::CudaUnavailable => Some("cuda"),
+                                        StageOutcome::AsrCrashed => Some("asr_crash"),
+                                        StageOutcome::CleanupFailed => Some("cleanup"),
+                                        StageOutcome::CommandFailed(_) => Some("command"),
+                                        _ => Some("transcription"),
+                                    };
                                     daemon.abort_from_pipeline(
                                         res.utterance_id,
                                         map_stage_outcome(&other),
@@ -1093,6 +1345,12 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 if let Some((uid, term)) = p.take_terminal() {
                     active_capture_uid = None;
                     cancel_token = None;
+                    daemon.last_failure = Some(match term {
+                        StageOutcome::CudaUnavailable => "cuda",
+                        StageOutcome::AsrTimeout => "asr_timeout",
+                        StageOutcome::DeviceDisconnected => "capture",
+                        _ => "asr_crash",
+                    });
                     daemon.abort_from_pipeline(uid, map_stage_outcome(&term));
                 }
             }
@@ -1373,6 +1631,46 @@ mod dispatch_tests {
         assert_eq!(lost_worker_utterance(Some(4), Some(5)), None);
         assert_eq!(lost_worker_utterance(Some(4), None), None);
         assert_eq!(lost_worker_utterance(None, Some(4)), None);
+    }
+
+    #[test]
+    fn queued_press_and_release_leave_one_turn_for_capture() {
+        use vold::session::{PttEvent, ReplayPttSource};
+        let config = vold::config::VoldConfig::from_toml_str(include_str!(
+            "../../../../config/reference.toml"
+        ))
+        .unwrap();
+        let session = vold::session::SessionCache::from_snapshot(vold::session::SessionSnapshot {
+            focused_window: Some(vold::session::WindowInfo {
+                id: 1,
+                app_id: Some("test.app".into()),
+                title: None,
+                output: Some("test".into()),
+                pid: None,
+                is_xwayland: false,
+            }),
+            focused_output: "test".into(),
+            mapped_layers: Vec::new(),
+            focused_layer: None,
+            popup_focus_identifiable: false,
+        });
+        let outputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut daemon = vold::daemon::DesktopDaemon::new(
+            config,
+            session,
+            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            Typer,
+            Events(outputs),
+            vold::store::SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let mut events = ReplayPttSource::with_events([PttEvent::Pressed, PttEvent::Released]);
+        dispatch_ptt(&mut events, &mut daemon, &mut false);
+        assert_eq!(daemon.state(), vold_contract::State::ListeningPtt);
+        let uid = daemon.policy.active_utterance_id().unwrap();
+        dispatch_ptt(&mut events, &mut daemon, &mut false);
+        assert_eq!(daemon.state(), vold_contract::State::Transcribing);
+        assert_eq!(daemon.policy.active_utterance_id(), Some(uid));
     }
 
     #[cfg(feature = "native-capture")]

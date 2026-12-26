@@ -166,6 +166,7 @@ pub mod cleanup {
         CancellationHandle, ChatCompletion, ChatMessage, LlmTransport, TransportError,
     };
     mod rules;
+    pub(crate) use rules::learned_pair_eligible;
     pub use rules::{Entry, PreparationError, PreparedText, Profile, RuleCleaner};
     pub mod validation;
     use crate::supervision::Deadline;

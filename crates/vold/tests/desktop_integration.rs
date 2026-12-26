@@ -760,8 +760,8 @@ impl vold::delivery::ClipboardAdapter for FailingEmitClipboard {
     fn stage_secret(&mut self, text: &str) -> Result<u64, DeliveryError> {
         self.inner.stage_secret(text)
     }
-    fn publish_recovery(&mut self, text: &str) -> Result<(), DeliveryError> {
-        self.inner.publish_recovery(text)
+    fn publish_recovery(&mut self, _text: &str) -> Result<(), DeliveryError> {
+        Err(DeliveryError::ProtocolUnavailable)
     }
     fn ownership(&self, source_id: u64) -> vold::delivery::SourceOwnership {
         self.inner.ownership(source_id)
@@ -1697,6 +1697,89 @@ mod learning_recovery_red {
         assert!(d.store.learned_phrases().unwrap().is_empty());
     }
 
+    #[test]
+    fn full_passage_selection_teaches_effective_pair_once() {
+        use vold::cleanup::{Cleanup, Profile, RuleCleaner};
+        use vold::supervision::Deadline;
+
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched_text(&mut d, "Fresh blue berry pie tastes good in the morning.");
+        d.clipboard.selection = b"Fresh blueberry pie tastes good in the morning.".to_vec();
+
+        let response = d.learn_with_focus(|_, _| true);
+        assert!(matches!(
+            response.as_wire(),
+            ControlResponseWire::Success { .. }
+        ));
+        assert_eq!(d.last_teach(), Some("saved"));
+        assert!(d.can_undo());
+        assert_eq!(
+            d.store.learned_phrases().unwrap(),
+            vec![("blue berry".into(), "blueberry".into())]
+        );
+
+        d.handle_request(request(ControlRequestWire::Toggle {}));
+        let mut cleaner = RuleCleaner::new(Profile::Default, d.load_rule_entries());
+        let cleaned = cleaner
+            .clean_dictation(
+                99,
+                "I packed blue berry pie.",
+                Deadline(Instant::now() + Duration::from_secs(1)),
+            )
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(cleaned.trim_end(), "I packed blueberry pie.");
+
+        let undone = d.handle_request(request(ControlRequestWire::LearnUndo {}));
+        assert!(matches!(
+            undone.as_wire(),
+            ControlResponseWire::Success { .. }
+        ));
+        assert_eq!(d.last_teach(), Some("undone"));
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn teach_reasons_are_fixed_and_sqlite_contention_is_bounded() {
+        let dir = temp_dir("teach-busy");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("vold.db");
+        let mut d = make(SqliteStore::open(&path).unwrap());
+        assert!(!d.can_undo());
+        assert_eq!(d.last_teach(), None);
+        dispatched(&mut d);
+
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let started = Instant::now();
+        let response = d.learn_with_focus(|_, _| true);
+        let elapsed = started.elapsed();
+        locker.execute_batch("ROLLBACK;").unwrap();
+
+        assert!(matches!(
+            response.as_wire(),
+            ControlResponseWire::Error { ref code, .. } if code == "LEARN_STORAGE"
+        ));
+        assert_eq!(d.last_teach(), Some("storage"));
+        assert!(!d.can_undo());
+        assert!(elapsed < Duration::from_millis(150), "elapsed {elapsed:?}");
+
+        d.tick_pending_restore(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        dispatched(&mut d);
+        d.clipboard.read_failure = true;
+        let response = d.learn_with_focus(|_, _| true);
+        assert!(matches!(
+            response.as_wire(),
+            ControlResponseWire::Error { ref code, .. } if code == "LEARN_SELECTION"
+        ));
+        assert_eq!(d.last_teach(), Some("selection"));
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn private_peer_notification(success: bool) {
         use std::io::{BufRead, BufReader, Write};
         let dir = temp_dir(if success {
@@ -1782,4 +1865,166 @@ mod learning_recovery_red {
     fn test_ac3_failure_notification_from_private_peer() {
         private_peer_notification(false);
     }
+}
+
+#[test]
+fn passive_health_identifies_instance_and_does_not_reset_or_expose_context() {
+    let mut d = make_daemon(
+        win_snap(1, "app-private", "hidden title", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    let mut instance = String::new();
+    for _ in 0..3 {
+        let r = d.handle_request(req(ControlRequestWire::Status {}));
+        let ControlResponseWire::Success {
+            data: Some(data), ..
+        } = r.as_wire()
+        else {
+            panic!("passive health missing")
+        };
+        let h = &data["health"];
+        assert_eq!(h["session"], true);
+        assert_eq!(h["reset_count"], 0);
+        let id = h["instance_id"].as_str().unwrap();
+        assert!(!id.is_empty());
+        if instance.is_empty() {
+            instance = id.to_owned();
+        }
+        assert_eq!(id, instance);
+        assert!(!data.to_string().contains("app-private"));
+        assert!(!data.to_string().contains("hidden title"));
+    }
+    assert_eq!(d.breaker_resets(), 0);
+}
+
+#[test]
+fn repeat_command_stops_once_and_empty_completion_does_not_paste() {
+    let mut d = make_daemon(
+        win_snap(1, "editor", "Fixture", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    for _ in 0..2 {
+        d.handle_request(req(ControlRequestWire::Command {
+            mode: CommandMode::Draft,
+        }));
+    }
+    assert_eq!(d.state(), State::Transcribing);
+    assert!(!d.stage_or_deliver(sample_processed("   ")));
+    assert_eq!(d.state(), State::Idle);
+    assert!(d.clipboard.pasted.is_empty());
+    assert!(d.clipboard.recovery_published.is_empty());
+}
+
+#[test]
+fn blank_dictation_is_never_delivered() {
+    let mut d = make_daemon(
+        win_snap(1, "editor", "Fixture", "eDP-1"),
+        RecordingTyper::wtype(),
+    );
+    d.trigger_ptt_press();
+    d.trigger_ptt_release();
+    assert!(!d.stage_or_deliver(sample_processed("  ")));
+    assert_eq!(d.state(), State::Idle);
+    assert!(d.clipboard.active_source_id().is_none());
+    assert_eq!(last_outcome(&d.events), Some(Outcome::NoSpeech));
+}
+
+#[test]
+fn failed_typing_closes_owner_and_next_trigger_works() {
+    struct Failing(usize);
+    impl DirectTyper for Failing {
+        fn backend(&self) -> Option<DirectTypeBackend> {
+            Some(DirectTypeBackend::Wtype)
+        }
+        fn type_chunk(&mut self, _: &str) -> Result<(), DeliveryError> {
+            if self.0 == 0 {
+                return Err(DeliveryError::TargetMismatch);
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+    for n in [0, 1] {
+        let mut cfg =
+            VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap();
+        cfg.injection.strategy = "direct_type".into();
+        let mut d = DesktopDaemon::new(
+            cfg,
+            SessionCache::from_snapshot(win_snap(1, "editor", "Fixture", "eDP-1")),
+            MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            Failing(n),
+            MemoryEvents::default(),
+            SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        d.trigger_ptt_press();
+        d.trigger_ptt_release();
+        assert!(!d.stage_or_deliver(sample_processed("synthetic input")));
+        assert_eq!(d.state(), State::Idle);
+        assert_eq!(
+            last_outcome(&d.events),
+            Some(if n == 0 {
+                Outcome::TargetLostDiscarded
+            } else {
+                Outcome::PartialTypingAborted
+            })
+        );
+        d.trigger_ptt_press();
+        assert_eq!(d.state(), State::ListeningPtt);
+    }
+}
+
+#[test]
+fn failed_clipboard_publication_never_claims_success() {
+    let mut d = DesktopDaemon::new(
+        VoldConfig::from_toml_str(include_str!("../../../config/reference.toml")).unwrap(),
+        SessionCache::from_snapshot(win_snap(1, "editor", "Fixture", "eDP-1")),
+        FailingEmitClipboard {
+            inner: MockClipboardAdapter::new(DataControlProtocol::ExtDataControlV1),
+            last_target: None,
+        },
+        RecordingTyper::wtype(),
+        MemoryEvents::default(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    d.trigger_ptt_press();
+    d.on_session_update(SessionUpdate::WindowOpenedOrChanged(
+        win_snap(2, "other", "Other", "eDP-1")
+            .focused_window
+            .unwrap(),
+    ));
+    d.on_session_update(SessionUpdate::WindowFocusChanged(Some(2)));
+    d.trigger_ptt_release();
+    assert!(!d.stage_or_deliver(sample_processed("synthetic")));
+    assert_eq!(last_outcome(&d.events), Some(Outcome::TargetLostDiscarded));
+    assert_eq!(d.state(), State::Idle);
+}
+
+#[test]
+fn bounded_stalled_keyboard_backend() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    use vold::delivery::{DirectTyper, SystemDirectTyper};
+    if std::env::var_os("VOLD_STALLED_FIXTURE").is_some() {
+        let mut typer = SystemDirectTyper::from_available(true, false);
+        let started = Instant::now();
+        assert!(typer.type_chunk("test").is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        return;
+    }
+    let dir = temp_dir("keyboard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("wtype");
+    std::fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 4\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "bounded_stalled_keyboard_backend"])
+        .env("PATH", &dir)
+        .env("VOLD_STALLED_FIXTURE", "1")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.success());
 }

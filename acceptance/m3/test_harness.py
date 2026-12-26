@@ -59,6 +59,8 @@ class M3HarnessTests(unittest.TestCase):
         const Spec = (function() {{ const module = {{ exports: {{}} }}; {spec_src}; return module.exports; }})();
         const Reducer = (function() {{ const module = {{ exports: {{}} }}; {red_src}; return module.exports; }})();
         let m = Reducer.createInitialState();
+        if (Reducer.barBadge(m).chip !== "UNKNOWN") throw new Error("expected unknown until snapshot");
+        m = Reducer.applyEvent(m, {{event: "state_snapshot", state: "IDLE"}}, [], Spec).model;
         m = Reducer.applyEvent(m, {{ event: 'state_changed', state: 'LISTENING_TOGGLE', mode: 'toggle', utterance_id: 7, profile: 'default', app_id: 'code', sensitive: false, output: 'eDP-1' }}, ['eDP-1'], Spec).model;
         if (Reducer.barBadge(m).label !== 'V.O.L.D. · REC') throw new Error('expected REC badge');
         m = Reducer.applyEvent(m, {{ event: 'audio_level', utterance_id: 7, rms: 0.72 }}, ['eDP-1'], Spec).model;
@@ -175,6 +177,24 @@ class T3ReconnectTests(unittest.TestCase):
         self.assertTrue(out['visible'])
         self.assertEqual(out['badge'], 'V.O.L.D. · REC')
 
+    def test_ac16_badge_waits_for_snapshot_after_start_and_disconnect(self):
+        import json, pathlib, subprocess
+        spec_src = pathlib.Path(harness.ROOT / 'ui/VoldStatusBar/StatusSpec.js').read_text().replace('.pragma library', '')
+        red_src = pathlib.Path(harness.ROOT / 'ui/VoldStatusBar/EventReducer.js').read_text().replace('.pragma library', '').replace('require("./StatusSpec.js")', 'Spec')
+        script = f"""
+        const Spec = (function() {{ const module = {{ exports: {{}} }}; {spec_src}; return module.exports; }})();
+        const Reducer = (function() {{ const module = {{ exports: {{}} }}; {red_src}; return module.exports; }})();
+        let m = Reducer.createInitialState();
+        const before = Reducer.barBadge(m).label;
+        m = Reducer.applyEvent(m, {{ event: 'state_snapshot', state: 'IDLE', mode: null, utterance_id: null, profile: null, app_id: null, sensitive: false, output: '' }}, [], Spec).model;
+        const after = Reducer.barBadge(m).label;
+        m = Reducer.createInitialState();
+        const disconnected = Reducer.barBadge(m).label;
+        console.log(JSON.stringify({{ before, after, disconnected }}));
+        """
+        out = json.loads(subprocess.check_output(['node', '-e', script], text=True))
+        self.assertEqual(out, {'before': 'V.O.L.D. · UNKNOWN', 'after': 'V.O.L.D. · IDLE', 'disconnected': 'V.O.L.D. · UNKNOWN'})
+
 
 QML_UI_FILES = QML_SOCKET_CLIENTS + ('ui/VoldStatusBar/VoldDashCard.qml',)
 
@@ -232,7 +252,7 @@ class T5LayoutTests(unittest.TestCase):
         self.assertEqual(len(sub_texts), 1)
         self.assertRegex(sub_texts[0], r'\b(?:elide|wrapMode)\s*:',
                          f'{dash_rel}: left rail subtitle must elide or wrap')
-        hdr_texts = [b for b in _qml_blocks(dash, r'\bText') if 'Live daemon health, GPU VRAM' in b]
+        hdr_texts = [b for b in _qml_blocks(dash, r'\bText') if 'Recording, daemon status' in b]
         self.assertEqual(len(hdr_texts), 1)
         self.assertRegex(hdr_texts[0], r'\bLayout\.fillWidth\s*:\s*true\b',
                          f'{dash_rel}: header subtitle must set Layout.fillWidth: true')
@@ -252,6 +272,36 @@ class T5LayoutTests(unittest.TestCase):
         self.assertEqual(len(vram_texts), 1)
         self.assertRegex(vram_texts[0], r'\belide\s*:\s*Text\.ElideRight\b',
                          f'{widget_rel}: VRAM label must elide inside 292px popout')
+
+    def test_ac16_dashboard_health_is_passive_and_validated(self):
+        rel = 'ui/VoldStatusBar/VoldDashboardContent.qml'
+        src = self._src(rel)
+        self.assertIn('command: ["voldctl", "status"]', src,
+                      'dashboard health must use passive status')
+        self.assertNotIn('command: ["voldctl", "doctor", "--json"]', src,
+                         'opening or polling the dashboard must not reset the breaker')
+        self.assertRegex(src, r'function\s+validHealth\s*\(')
+        for key in ('instance_id', 'session', 'capture', 'asr', 'cleanup', 'phase',
+                    'elapsed_ms', 'retry_ms', 'last_failure', 'learning_enabled',
+                    'last_teach', 'can_undo', 'reset_pending', 'reset_count', 'model_profile'):
+            self.assertRegex(src, r'\b' + key + r'\b', f'missing health field {key}')
+        self.assertRegex(src, r'healthData\.instance_id')
+
+    def test_ac16_dashboard_actions_require_explicit_confirmation(self):
+        src = self._src('ui/VoldStatusBar/VoldDashboardContent.qml')
+        for label in ('Confirm restart', 'Confirm reset', 'Confirm undo'):
+            self.assertIn(label, src)
+        self.assertRegex(src, r'function\s+requestAction\s*\(')
+        self.assertRegex(src, r'root\.isDisruptiveActionAllowed\s*\(')
+
+    def test_ac16_dashboard_has_overview_diagnostics_and_privacy_safe_teach(self):
+        src = self._src('ui/VoldStatusBar/VoldDashboardContent.qml')
+        for label in ('Diagnostics', 'Teach', 'Full corrected passage', 'Selection is never shown',
+                      'Retry in', 'Reset failed', 'Discarded audio'):
+            self.assertIn(label, src)
+        self.assertNotIn('39/39', src)
+        self.assertNotIn('Parakeet + Qwen 1.5B', src)
+        self.assertIn('voldctl", "learn", "--undo', src)
 
     def test_ac15_dashboard_cards_avoid_fixed_260_overflow_and_r8_present(self):
         import re

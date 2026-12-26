@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
 fn unix_now_secs() -> i64 {
@@ -66,6 +66,8 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(Duration::from_millis(10))
+            .map_err(db_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -78,6 +80,26 @@ impl SqliteStore {
 
     /// Persist only a bounded phrase pair, never the surrounding passage.
     pub fn learn_phrase(&mut self, spoken: &str, replacement: &str) -> Result<(), StoreError> {
+        self.persist_pair(spoken, replacement, None)
+    }
+    pub(crate) fn teach_phrase(
+        &mut self,
+        spoken: &str,
+        replacement: &str,
+        deadline: std::time::Instant,
+    ) -> Result<(), StoreError> {
+        if !crate::cleanup::learned_pair_eligible(spoken, replacement) {
+            return Err(StoreError::InvalidInput);
+        }
+        self.persist_pair(spoken, replacement, Some(deadline))
+    }
+
+    fn persist_pair(
+        &mut self,
+        spoken: &str,
+        replacement: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), StoreError> {
         fn valid(s: &str) -> bool {
             !s.trim().is_empty()
                 && s.len() <= 128
@@ -108,6 +130,68 @@ impl SqliteStore {
             return Err(StoreError::InvalidInput);
         }
         let tx = self.conn.transaction().map_err(db_err)?;
+        if let Some(until) = deadline {
+            fn tokens(value: &str) -> Vec<String> {
+                value
+                    .split_whitespace()
+                    .filter_map(|word| normalize_key(word).ok())
+                    .collect()
+            }
+            fn overlaps(left: &[String], right: &[String]) -> bool {
+                let (short, long) = if left.len() < right.len() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                !short.is_empty()
+                    && (long.windows(short.len()).any(|w| w == short)
+                        || (1..short.len()).any(|n| {
+                            long.ends_with(&short[..n])
+                                || long.starts_with(&short[short.len() - n..])
+                        }))
+            }
+            let spoken_tokens = tokens(spoken);
+            let replacement_tokens = tokens(replacement);
+            let manual: Vec<String> = {
+                let mut stmt = tx
+                .prepare("SELECT spoken_norm FROM dictionary UNION SELECT trigger_norm FROM snippets")
+                .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                rows
+            };
+            if manual
+                .iter()
+                .any(|entry| overlaps(&spoken_tokens, &tokens(entry)))
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            let existing: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT spoken_norm, replacement FROM learned_phrases")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                rows
+            };
+            if existing.iter().any(|(trigger, value)| {
+                let trigger = tokens(trigger);
+                let value = tokens(value);
+                (trigger != spoken_tokens && overlaps(&spoken_tokens, &value))
+                    || (trigger != spoken_tokens && overlaps(&replacement_tokens, &trigger))
+            }) {
+                return Err(StoreError::InvalidInput);
+            }
+            if std::time::Instant::now() >= until {
+                return Err(StoreError::Database("Teach timed out".into()));
+            }
+        }
         let exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM learned_phrases WHERE spoken_norm = ?1)",
@@ -131,6 +215,9 @@ impl SqliteStore {
             .map_err(db_err)?;
         tx.execute("INSERT OR REPLACE INTO learned_undo (singleton, spoken_norm, previous) VALUES (1, ?1, ?2)", params![key, previous]).map_err(db_err)?;
         tx.execute("INSERT INTO learned_phrases (spoken_norm, replacement) VALUES (?1, ?2) ON CONFLICT(spoken_norm) DO UPDATE SET replacement = excluded.replacement", params![key, replacement]).map_err(db_err)?;
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(StoreError::Database("Teach timed out".into()));
+        }
         tx.commit().map_err(db_err)
     }
 
@@ -172,6 +259,16 @@ impl SqliteStore {
         } else {
             Ok(false)
         }
+    }
+
+    pub fn learned_undo_available(&self) -> Result<bool, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM learned_undo WHERE singleton = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
     }
 
     pub fn journal_mode(&self) -> Result<String, StoreError> {

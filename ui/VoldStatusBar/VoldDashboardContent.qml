@@ -9,7 +9,7 @@ import "EventReducer.js" as Reducer
 Rectangle {
     id: root
 
-    color: "#1f1f1f"
+    color: "#161616"
     border.color: "#393939"
     border.width: 1
 
@@ -22,12 +22,16 @@ Rectangle {
     property var model: Reducer.createInitialState()
     property var badge: Reducer.barBadge(root.model)
 
-    property var doctorChecks: []
-    property bool doctorOnline: false
-    property string dataControlName: "unknown"
+    property var healthData: null
+    property string healthError: "Waiting for daemon status"
+    property double healthReceivedAt: 0
+    property string confirmAction: ""
+    property string lastInstanceBeforeRestart: ""
+    property string verification: ""
+    property int resetBefore: 0
+    property bool actionBusy: false
     property string vramText: "—"
-    property string gpuName: "NVIDIA CUDA"
-    property string modelProfileText: "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA"
+    property string gpuName: "Unavailable"
     property var outcomesList: []
     property var dictEntries: []
     property var snippetEntries: []
@@ -45,6 +49,8 @@ Rectangle {
 
     readonly property var navItems: [
         { id: "overview", label: "Overview" },
+        { id: "teach", label: "Teach" },
+        { id: "diagnostics", label: "Diagnostics" },
         { id: "hotkeys", label: "Hotkeys & Input" },
         { id: "dictionary", label: "Dictionary" },
         { id: "snippets", label: "Snippets" },
@@ -52,6 +58,120 @@ Rectangle {
         { id: "pipeline", label: "Audio, LLM & Paste" },
         { id: "privacy", label: "Privacy & Launcher" }
     ]
+
+    readonly property bool online: !!healthData && healthData.session && model.status_known
+    readonly property bool paused: !!healthData && healthData.asr === "paused"
+    readonly property bool listening: model.status_known && model.state.indexOf("LISTENING_") === 0
+    readonly property bool processing: ["TRANSCRIBING","FORMATTING","STAGING_DISPATCH","TYPING_IN_PROGRESS"].indexOf(model.state) >= 0
+    property double currentTime: Date.now()
+    property var samples: []
+    readonly property int ageMs: Math.max(0, currentTime - healthReceivedAt)
+    readonly property string elapsedLabel: {
+        var t = Math.floor(((healthData ? healthData.elapsed_ms : 0) + (healthData ? ageMs : 0)) / 1000);
+        return String(Math.floor(t / 60)).padStart(2,"0") + ":" + String(t % 60).padStart(2,"0");
+    }
+    readonly property string headline: {
+        if (listening) return "Listening";
+        if (processing) return model.copy || "Processing";
+        if (!healthData) return "Checking service";
+        if (!online) return "Reconnecting to the desktop";
+        if (paused) return "Speech engine paused";
+        if (healthData.asr === "retrying") return "Restarting speech engine";
+        if (healthData.asr === "warming") return "Warming up";
+        if (healthData.asr === "unavailable" || healthData.asr === "unknown") return "Speech engine unavailable";
+        if (healthData.capture === "unavailable") return "Check your microphone";
+        if (model.outcome_view) return model.copy;
+        return "Ready for dictation";
+    }
+    readonly property string explanation: {
+        if (!healthData) return healthError;
+        if (!online) return "Waiting for a fresh desktop connection. No pending paste will be replayed.";
+        if (listening || processing) return model.active_notices.length ? model.active_notices[model.active_notices.length-1].copy : "";
+        if (paused) return "Automatic retries have stopped. Check diagnostics, then reset to try again. Discarded audio cannot be replayed.";
+        if (healthData.asr === "retrying") return "Retry in " + Math.max(0,Math.ceil((healthData.retry_ms - ageMs)/1000)) + " s. Dictate again when the engine is ready.";
+        if (healthData.asr === "warming") return "You can start speaking while the model loads.";
+        if (healthData.capture === "unavailable") return "Check the default audio source and try another recording.";
+        if (["paused","retrying","unavailable"].indexOf(healthData.cleanup) >= 0) return "Text cleanup is offline. Dictation uses local rules until it recovers.";
+        if (healthData.asr === "cold") return "The speech model will load when you start speaking.";
+        return "Use your dictation shortcut in the window where you want the text.";
+    }
+    readonly property var parts: [
+        ["Desktop session", online ? "connected" : healthData ? "offline" : "unknown"],
+        ["Microphone", healthData ? healthData.capture : "unknown"],
+        ["Speech engine", healthData ? healthData.asr : "unknown"],
+        ["Text cleanup", healthData ? healthData.cleanup : "unknown"]
+    ]
+    readonly property string failureCopy: {
+        if (!healthData) return "Unknown";
+        if (!healthData.last_failure) return "None this session";
+        return ({empty_transcript:"No transcription returned",no_speech:"No speech detected",capture:"Audio input unavailable",session:"Lost desktop connection",asr_timeout:"Speech engine timed out",asr_crash:"Speech engine stopped",cuda:"GPU unavailable",cleanup:"Formatting failed",command:"Command failed",typing:"Typing interrupted",clipboard:"Could not publish clipboard"})[healthData.last_failure] || "Processing interrupted";
+    }
+    readonly property var teachResult: {
+        var code = healthData ? healthData.last_teach : null;
+        var result = ({
+            saved:["Correction saved","The next matching dictation will use this correction."],
+            undone:["Correction undone","The previous lesson has been restored or removed."],
+            disabled:["Learning is off","Turn learning on and save your settings before dictating."],
+            expired:["The 60 seconds elapsed","Start a new dictation. Correct and select it before the minute ends."],
+            context:["Teach unavailable","Stay in the same eligible editor throughout the correction."],
+            selection:["No new selection received","Some editors do not share selected text. Try a new dictation in another editor."],
+            ambiguous:["Edit unclear","Select the exact passage with one change between unique, unchanged words."],
+            unsupported:["Use Dictionary for this edit","Teach supports one short replacement of up to eight words on each side."],
+            storage:["Could not save","Local storage was busy or unavailable. Try a new dictation after checking storage."],
+            unavailable:["No recent paste","Start a fresh dictation. Each paste allows one Teach attempt."]
+        })[code] || ["No attempt yet","Your latest Teach result will appear here."];
+        return result.concat([!code ? "#8d8d8d" : code === "saved" || code === "undone" ? "#42be65" : "#f1c21b"]);
+    }
+    function titleCase(value) { return value.charAt(0).toUpperCase() + value.slice(1); }
+    function modeLabel(value) { return ({ptt:"Push to talk",toggle:"Toggle",command_draft:"Draft",command_clip:"Clipboard"})[String(value).toLowerCase()] || ""; }
+    function outcomeCopy(item) {
+        var spec = Spec.lookupOutcome(item.outcome);
+        if (item.outcome === "ASR_CRASH") return "Processing interrupted";
+        if (item.fallback_used && item.outcome === "PASTE_DISPATCHED") return "Text sent with local rules";
+        return spec ? spec.copy : "Outcome unavailable";
+    }
+    onActiveTabChanged: { confirmAction = ""; contentScroll.contentItem.contentY = 0; }
+    onConfirmActionChanged: if (confirmAction) contentScroll.contentItem.contentY = 0
+    Timer {
+        interval: 250
+        running: root.listening || root.processing || (!!root.healthData && root.healthData.retry_ms > 0)
+        repeat: true
+        onTriggered: root.currentTime = Date.now()
+    }
+    Timer {
+        id: outcomeTimer
+        onTriggered: { root.model = Reducer.dismissOutcome(root.model, Spec); root.badge = Reducer.barBadge(root.model); }
+    }
+    component Body: Text {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        color: "#c6c6c6"
+        font.family: Spec.TOKENS.fontSans
+        font.pixelSize: 14
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+    }
+    component Heading: Body {
+        Layout.minimumHeight: 44
+        verticalAlignment: Text.AlignVCenter
+        color: "#f4f4f4"
+        font.pixelSize: 18
+        font.weight: Font.Medium
+    }
+    component Line: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: "#393939" }
+    component Step: RowLayout {
+        property string number
+        property string title
+        property string detail
+        Layout.fillWidth: true
+        spacing: 12
+        Text { Layout.alignment: Qt.AlignTop; text: parent.number; font.family: Spec.TOKENS.fontMono; font.pixelSize: 13; color: "#78a9ff" }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Body { text: parent.parent.title; font.pixelSize: 15; color: "#f4f4f4"; font.weight: Font.Medium }
+            Body { text: parent.parent.detail }
+        }
+    }
 
     function showToast(msg, colorHex) {
         root.toastText = msg;
@@ -79,7 +199,7 @@ Rectangle {
     }
 
     function refreshAll() {
-        root.startRead(doctorProc, doctorProcDeadline);
+        root.startRead(statusProc, statusProcDeadline);
         root.startRead(telemetryProc, telemetryProcDeadline);
         root.startRead(outcomesProc, outcomesProcDeadline);
         root.startRead(dictListProc, dictListProcDeadline);
@@ -88,7 +208,7 @@ Rectangle {
     }
 
     function saveConfig() {
-        if (!root.cfg) return;
+        if (!root.cfg || cfgSetProc.running) return;
         cfgSetProc.command = [
             "sh", "-c",
             "printf '%s' \"$1\" | voldctl config set --stdin",
@@ -104,9 +224,91 @@ Rectangle {
     }
 
     function restartService() {
-        Quickshell.execDetached(["sv", "restart", Quickshell.env("HOME") + "/.local/service/vold"]);
-        showToast("Restarting vold service…", "#33b1ff");
-        delayedRefresh.restart();
+        root.requestAction("restart");
+    }
+
+    function validHealth(h) {
+        function boundedString(v, max) { return typeof v === "string" && v.length > 0 && v.length <= max; }
+        function integer(v, max) { return typeof v === "number" && isFinite(v) && Math.floor(v) === v && v >= 0 && v <= max; }
+        function one(v, options) { return options.indexOf(v) !== -1; }
+        if (!h || typeof h !== "object" || Array.isArray(h)) return false;
+        return boundedString(h.instance_id, 128) && typeof h.session === "boolean" &&
+            one(h.capture, ["ready", "recording", "unavailable", "unknown"]) &&
+            one(h.asr, ["ready", "cold", "warming", "retrying", "paused", "unavailable", "unknown", "disabled"]) &&
+            one(h.cleanup, ["ready", "cold", "warming", "retrying", "paused", "unavailable", "unknown", "disabled"]) &&
+            boundedString(h.phase, 48) && integer(h.elapsed_ms, 86400000) && integer(h.retry_ms, 86400000) &&
+            (h.last_failure === null || boundedString(h.last_failure, 96)) &&
+            typeof h.learning_enabled === "boolean" &&
+            (h.last_teach === null || one(h.last_teach, ["saved", "undone", "disabled", "expired", "selection", "context", "ambiguous", "unsupported", "storage", "unavailable"])) &&
+            typeof h.can_undo === "boolean" && typeof h.reset_pending === "boolean" &&
+            integer(h.reset_count, 1000000) &&
+            (h.model_profile === null || boundedString(h.model_profile, 128));
+    }
+
+    function isDisruptiveActionAllowed() {
+        return !root.actionBusy && !root.verification && !!root.healthData && root.healthData.phase === "IDLE" && root.model.status_known && root.model.state === "IDLE";
+    }
+
+    function requestAction(kind) {
+        if (["restart", "reset", "undo"].indexOf(kind) !== -1 && !root.isDisruptiveActionAllowed()) {
+            root.showToast("Finish the current recording before recovery actions", "#f1c21b");
+            return;
+        }
+        if (["stop", "cancel"].indexOf(kind) !== -1 && !root.model.visible) return;
+        root.confirmAction = kind;
+    }
+
+    function runConfirmedAction() {
+        var kind = root.confirmAction;
+        root.confirmAction = "";
+        root.submit(kind);
+    }
+    function submit(kind) {
+        if (!kind || actionProc.running) return;
+        if (["restart", "reset", "undo"].indexOf(kind) !== -1 && !root.isDisruptiveActionAllowed()) {
+            root.showToast("Action unavailable while V.O.L.D. is busy", "#f1c21b");
+            return;
+        }
+        root.actionBusy = true;
+        root.resetBefore = root.healthData ? root.healthData.reset_count : 0;
+        root.lastInstanceBeforeRestart = root.healthData ? root.healthData.instance_id : "";
+        if (kind === "restart") {
+            actionProc.command = ["sv", "restart", Quickshell.env("HOME") + "/.local/service/vold"];
+        } else if (kind === "reset") {
+            actionProc.command = ["voldctl", "doctor", "--json"];
+        } else if (kind === "undo") {
+            actionProc.command = ["voldctl", "learn", "--undo"];
+        } else {
+            actionProc.command = ["voldctl", kind];
+        }
+        actionProc.action = kind;
+        actionProcDeadline.restart();
+        actionProc.running = true;
+    }
+
+    function acceptStatus(payload) {
+        var h = payload && payload.data ? payload.data.health : null;
+        if (!root.validHealth(h)) {
+            root.healthData = null;
+            root.healthError = "Status unavailable or incomplete";
+            return;
+        }
+        root.healthData = h;
+        root.healthError = "";
+        root.healthReceivedAt = Date.now();
+        healthExpiry.restart();
+        if (!root.verification) return;
+        var same = h.instance_id === root.lastInstanceBeforeRestart;
+        var ready = h.session && ["ready","cold"].indexOf(h.asr) >= 0 &&
+            ["ready","cold","disabled"].indexOf(h.cleanup) >= 0 && !h.reset_pending;
+        var confirmed = root.verification === "restart" ? !same && ready :
+            root.verification === "reset" ? same && ready && h.reset_count > root.resetBefore :
+            same && h.last_teach === "undone" && !h.can_undo;
+        if (confirmed) {
+            restartVerifyDeadline.stop();
+            root.showToast(root.verification === "undo" ? "Correction undone" : "Service and workers ready", "#42be65");
+            root.verification = "";
+        }
     }
 
     function addDictEntry(spoken, canonical, ci) {
@@ -120,12 +322,14 @@ Rectangle {
         var args = ci
             ? ["voldctl", "dict", "add", s, c]
             : ["voldctl", "dict", "add", "--exact", s, c];
+        if (dictMutProc.running) return false;
         dictMutProc.command = args;
         dictMutProc.running = true;
         return true;
     }
 
     function removeDictEntry(spoken) {
+        if (dictMutProc.running) return false;
         dictMutProc.command = ["voldctl", "dict", "remove", spoken];
         dictMutProc.running = true;
     }
@@ -138,17 +342,20 @@ Rectangle {
             return false;
         }
         root.snipError = "";
+        if (snipMutProc.running) return false;
         snipMutProc.command = ["voldctl", "snippet", "add", t, b];
         snipMutProc.running = true;
         return true;
     }
 
     function toggleSnippetEntry(trigger, enabled) {
+        if (snipMutProc.running) return false;
         snipMutProc.command = ["voldctl", "snippet", enabled ? "enable" : "disable", trigger];
         snipMutProc.running = true;
     }
 
     function removeSnippetEntry(trigger) {
+        if (snipMutProc.running) return false;
         snipMutProc.command = ["voldctl", "snippet", "remove", trigger];
         snipMutProc.running = true;
     }
@@ -190,10 +397,14 @@ Rectangle {
 
     Timer { id: toastTimer; interval: 2800; onTriggered: root.toastText = "" }
     Timer { id: delayedRefresh; interval: 1800; onTriggered: root.refreshAll() }
+    Timer { interval: 1200; repeat: true; running: true; onTriggered: root.startRead(statusProc,statusProcDeadline) }
     Timer { id: pollTimer; interval: 6000; running: true; repeat: true; onTriggered: {
+        root.startRead(statusProc, statusProcDeadline);
         root.startRead(telemetryProc, telemetryProcDeadline);
         root.startRead(outcomesProc, outcomesProcDeadline);
     }}
+    Timer { id: restartVerifyDeadline; interval: 20000; onTriggered: { root.verification = ""; root.showToast("Could not verify recovery", "#f1c21b"); } }
+    Timer { id: healthExpiry; interval: 14000; onTriggered: { root.healthData = null; root.healthError = "Status is stale; waiting for a fresh reply"; } }
 
     property bool recoveryRefreshPending: false
     property int refreshEpoch: 0
@@ -206,8 +417,8 @@ Rectangle {
     }
     function cancelReads() {
         root.refreshEpoch++;
-        doctorProcDeadline.stop();
-        if (doctorProc.running) doctorProc.running = false;
+        statusProcDeadline.stop();
+        if (statusProc.running) statusProc.running = false;
         telemetryProcDeadline.stop();
         if (telemetryProc.running) telemetryProc.running = false;
         outcomesProcDeadline.stop();
@@ -218,26 +429,24 @@ Rectangle {
         if (snipListProc.running) snipListProc.running = false;
         cfgGetProcDeadline.stop();
         if (cfgGetProc.running) cfgGetProc.running = false;
-        root.doctorOnline = false;
-        root.doctorChecks = [];
-        root.dataControlName = "unknown";
+        root.healthData = null;
+        root.healthError = "Waiting for daemon status";
         root.vramText = "—";
-        root.gpuName = "NVIDIA CUDA";
-        root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA";
+        root.gpuName = "Unavailable";
         root.outcomesList = [];
         root.dictEntries = [];
         root.snippetEntries = [];
     }
 
     Timer {
-        id: doctorProcDeadline
-        interval: 5000
-        onTriggered: { root.doctorOnline = false; root.doctorChecks = []; root.dataControlName = "unknown"; doctorProc.epoch = -1; if (doctorProc.running) doctorProc.running = false; }
+        id: statusProcDeadline
+        interval: 2500
+        onTriggered: { root.healthData = null; root.healthError = "Status request timed out"; statusProc.epoch = -1; if (statusProc.running) statusProc.running = false; }
     }
     Timer {
         id: telemetryProcDeadline
         interval: 5000
-        onTriggered: { root.vramText = "—"; root.gpuName = "NVIDIA CUDA"; root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA"; telemetryProc.epoch = -1; if (telemetryProc.running) telemetryProc.running = false; }
+        onTriggered: { root.vramText = "—"; root.gpuName = "Unavailable"; telemetryProc.epoch = -1; if (telemetryProc.running) telemetryProc.running = false; }
     }
     Timer {
         id: outcomesProcDeadline
@@ -335,6 +544,13 @@ Rectangle {
     }
 
     Timer {
+        interval: 100
+        repeat: true
+        running: root.model.active_notices.some(n => !!n.expires)
+        onTriggered: root.model = Reducer.expireNotices(root.model, Spec, Date.now())
+    }
+
+    Timer {
         id: snapshotTimer
         interval: 5000
         onTriggered: {
@@ -357,6 +573,11 @@ Rectangle {
             if (parsed.event === "state_snapshot" && typeof parsed.state === "string") { snapshotTimer.stop(); if (root.recoveryRefreshPending) { root.recoveryRefreshPending = false; root.refreshAll(); } }
                     var res = Reducer.applyEvent(root.model, parsed, [], Spec);
                     root.model = res.model;
+                    if (res.outcome_duration_ms > 0) {
+                        outcomeTimer.interval = res.outcome_duration_ms;
+                        outcomeTimer.restart();
+                        root.startRead(outcomesProc, outcomesProcDeadline);
+                    }
                     root.badge = Reducer.barBadge(root.model);
                 } catch (err) { root.clearActivity(); eventsSocket.connected = false; }
             }
@@ -380,26 +601,58 @@ Rectangle {
         interval: 60
         repeat: true
         running: !root.reducedMotion && root.activeTab === "overview" && root.model.show_waveform
-        property real phase: 0
-        onTriggered: phase += 0.35
+        onTriggered: root.samples = root.samples.slice(-300).concat([root.model.rms])
+        onRunningChanged: if (!running) root.samples = []
     }
 
     Process {
-        id: doctorProc
+        id: statusProc
         property int epoch: -1
-        onExited: doctorProcDeadline.stop()
-        command: ["voldctl", "doctor", "--json"]
+        onExited: (code) => {
+            statusProcDeadline.stop();
+            if (statusProc.epoch !== root.refreshEpoch) return;
+            if (code !== 0) { root.healthData = null; root.healthError = "Daemon status unavailable"; }
+        }
+        command: ["voldctl", "status"]
         stdout: StdioCollector {
             onStreamFinished: {
-                if (doctorProc.epoch !== root.refreshEpoch) return;
-                root.doctorOnline = false; root.doctorChecks = []; root.dataControlName = "unknown";
+                if (statusProc.epoch !== root.refreshEpoch) return;
                 try {
-                    var d = JSON.parse(text);
-                    root.doctorChecks = Array.isArray(d.checks) ? d.checks : [];
-                    root.doctorOnline = d.daemon_online === true;
-                    root.dataControlName = d.data_control || "unknown";
-                } catch (err) {}
+                    root.acceptStatus(JSON.parse(text));
+                } catch (err) { root.healthData = null; root.healthError = "Status response could not be read"; }
             }
+        }
+    }
+
+    Timer {
+        id: actionProcDeadline
+        interval: 10000
+        onTriggered: {
+            if (actionProc.running) actionProc.running = false;
+            root.actionBusy = false;
+            root.showToast("Action timed out; check Diagnostics", "#fa4d56");
+        }
+    }
+
+    Process {
+        id: actionProc
+        property string action: ""
+        onExited: (code) => {
+            actionProcDeadline.stop();
+            root.actionBusy = false;
+            if (code !== 0) {
+                root.showToast(actionProc.action === "restart" ? "Restart failed" : (actionProc.action === "reset" ? "Reset failed" : (actionProc.action === "undo" ? "Undo failed" : "V.O.L.D. action failed")), "#fa4d56");
+                root.refreshAll();
+                return;
+            }
+            if (["restart","reset","undo"].indexOf(actionProc.action) >= 0) {
+                root.verification = actionProc.action;
+                restartVerifyDeadline.restart();
+                root.showToast("Verifying result…", "#33b1ff");
+            } else {
+                root.showToast("Request sent", "#33b1ff");
+            }
+            root.refreshAll();
         }
     }
 
@@ -411,14 +664,13 @@ Rectangle {
         stdout: StdioCollector {
             onStreamFinished: {
                 if (telemetryProc.epoch !== root.refreshEpoch) return;
-                root.vramText = "—"; root.gpuName = "NVIDIA CUDA"; root.modelProfileText = "Parakeet TDT 0.6B + Qwen2.5 1.5B CUDA";
+                root.vramText = "—"; root.gpuName = "Unavailable";
                 try {
                     var p = JSON.parse(text);
                     if (p && p.data) {
                         var d = p.data;
-                        root.modelProfileText = d.model_profile || root.modelProfileText;
                         if (d.gpu && typeof d.gpu.used_mib === "number" && isFinite(d.gpu.used_mib) && typeof d.gpu.total_mib === "number" && isFinite(d.gpu.total_mib)) {
-                            root.gpuName = d.gpu.name || "NVIDIA CUDA";
+                            root.gpuName = typeof d.gpu.name === "string" ? d.gpu.name : "Unknown GPU";
                             root.vramText = (d.gpu.used_mib / 1024.0).toFixed(1) + " / " + (d.gpu.total_mib / 1024.0).toFixed(1) + " GiB";
                         }
                     }
@@ -506,16 +758,26 @@ Rectangle {
         }
     }
 
+    Timer {
+        interval: 10000
+        running: cfgSetProc.running || snipMutProc.running || dictMutProc.running
+        onTriggered: {
+            if (cfgSetProc.running) cfgSetProc.running = false;
+            if (snipMutProc.running) snipMutProc.running = false;
+            if (dictMutProc.running) dictMutProc.running = false;
+            root.showToast("Save timed out. Check your entries.", "#f1c21b");
+        }
+    }
     Process {
         id: cfgSetProc
         stdout: StdioCollector {
             onStreamFinished: {
                 try {
                     var p = JSON.parse(text);
-                    if (p && p.ok) {
+                    if (p && p.ok && cfgSetProc.command[4] === JSON.stringify(root.cfg)) {
                         root.dirty = false;
-                        root.showToast("Saved (0600) & restarting vold…", "#42be65");
-                        root.restartService();
+                        root.showToast("Settings saved. Restart to apply.", "#42be65");
+                        if (root.isDisruptiveActionAllowed()) root.restartService();
                     } else {
                         root.showToast((p && p.message) ? p.message : "Config save failed", "#fa4d56");
                     }
@@ -530,6 +792,10 @@ Rectangle {
         id: dictMutProc
         onExited: (code) => {
             if (code === 0) {
+                if (command[2] === "add" && command[3] === dictSpokenIn.text.trim() && command[4] === dictCanonIn.text.trim()) {
+                    dictSpokenIn.text = "";
+                    dictCanonIn.text = "";
+                }
                 root.showToast("Dictionary updated", "#42be65");
             } else {
                 root.dictError = "Dictionary operation failed (exit " + code + ")";
@@ -542,6 +808,10 @@ Rectangle {
         id: snipMutProc
         onExited: (code) => {
             if (code === 0) {
+                if (command[2] === "add" && command[3] === snipTrigIn.text.trim() && command[4] === snipBodyIn.text.trim()) {
+                    snipTrigIn.text = "";
+                    snipBodyIn.text = "";
+                }
                 root.showToast("Snippets updated", "#42be65");
             } else {
                 root.snipError = "Snippet operation failed (exit " + code + ")";
@@ -555,11 +825,17 @@ Rectangle {
         property bool primary: false
         property bool danger: false
         property bool activeState: false
+        opacity: enabled ? 1 : 0.5
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: label
+        Keys.onReturnPressed: clicked()
+        Keys.onSpacePressed: clicked()
         signal clicked()
         implicitWidth: btnTxt.implicitWidth + 20
-        implicitHeight: 30
+        implicitHeight: 36
         color: primary ? "#0f62fe" : (activeState ? "#2f2f2f" : "#262626")
-        border.color: primary ? "#0f62fe" : (danger ? "#fa4d56" : (activeState ? "#4589ff" : "#393939"))
+        border.color: activeFocus ? "#f4f4f4" : primary ? "#0f62fe" : (danger ? "#fa4d56" : (activeState ? "#4589ff" : "#393939"))
         border.width: 1
         Text {
             id: btnTxt
@@ -572,6 +848,7 @@ Rectangle {
         }
         MouseArea {
             anchors.fill: parent
+            enabled: parent.enabled
             cursorShape: Qt.PointingHandCursor
             onClicked: parent.clicked()
         }
@@ -597,7 +874,7 @@ Rectangle {
         Rectangle {
             Layout.preferredWidth: 210
             Layout.fillHeight: true
-            color: "#191919"
+            color: "#262626"
             border.color: "#393939"
             border.width: 0
 
@@ -632,7 +909,8 @@ Rectangle {
                         Layout.fillWidth: true
                         spacing: 2
                         Text {
-                            text: "V.O.L.D. v1.2.1"
+                            text: "V.O.L.D."
+                            Accessible.name: "V.O.L.D. v1.3.0"
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
@@ -641,7 +919,8 @@ Rectangle {
                             elide: Text.ElideRight
                         }
                         Text {
-                            text: "Void Oriented Linux Dictation"
+                            Accessible.name: "Void Oriented Linux Dictation"
+                            text: "v1.3.0"
                             color: "#8d8d8d"
                             font.family: Spec.TOKENS.fontMono
                             font.pixelSize: 10
@@ -657,8 +936,12 @@ Rectangle {
                     model: root.navItems
                     delegate: Rectangle {
                         Layout.fillWidth: true
-                        height: 36
-                        color: root.activeTab === modelData.id ? "#262626" : "transparent"
+                        height: root.height < 600 ? 33 : 44
+                        activeFocusOnTab: true
+                        Keys.onReturnPressed: root.activeTab = modelData.id
+                        Keys.onSpacePressed: root.activeTab = modelData.id
+                        border.color: activeFocus ? "#f4f4f4" : "transparent"
+                        color: root.activeTab === modelData.id ? "#393939" : "transparent"
 
                         Rectangle {
                             anchors.left: parent.left
@@ -674,16 +957,17 @@ Rectangle {
                             anchors.rightMargin: 14
                             Text {
                                 text: modelData.label
+                                elide: Text.ElideRight
                                 color: root.activeTab === modelData.id ? "#f4f4f4" : "#c6c6c6"
                                 font.family: Spec.TOKENS.fontSans
-                                font.pixelSize: 12
+                                font.pixelSize: 14
                                 font.weight: root.activeTab === modelData.id ? Font.Medium : Font.Normal
                                 Layout.fillWidth: true
                             }
                             Text {
                                 text: modelData.id === "dictionary" ? String(root.dictEntries.length)
                                     : (modelData.id === "snippets" ? String(root.snippetEntries.length)
-                                    : (modelData.id === "overview" ? (root.doctorChecks.filter(c => c.ok).length + "/" + root.doctorChecks.length) : ""))
+                                    : (modelData.id === "overview" ? ((root.healthData ? (root.online ? "LIVE" : "OFF") : "?")) : ""))
                                 color: "#8d8d8d"
                                 font.family: Spec.TOKENS.fontMono
                                 font.pixelSize: 11
@@ -702,6 +986,7 @@ Rectangle {
 
                 Rectangle {
                     Layout.fillWidth: true
+                    visible: root.height >= 620
                     Layout.margins: 12
                     height: 32
                     color: "#262626"
@@ -750,8 +1035,8 @@ Rectangle {
             // Header
             Rectangle {
                 Layout.fillWidth: true
-                height: 58
-                color: "#262626"
+                height: 70
+                color: "#161616"
 
                 Rectangle {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
@@ -771,13 +1056,16 @@ Rectangle {
                             text: (root.navItems.find(x => x.id === root.activeTab) || { label: "Overview" }).label
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
-                            font.pixelSize: 16
-                            font.weight: Font.DemiBold
+                            font.pixelSize: 26
+                            font.weight: Font.Normal
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                         }
                         Text {
-                            text: root.activeTab === "overview" ? "Live daemon health, GPU VRAM, RMS input monitor & redacted outcomes"
+                            visible: ["overview","diagnostics","teach"].indexOf(root.activeTab) < 0
+                            text: root.activeTab === "overview" ? "Recording, daemon status and redacted recent outcomes"
+                                : root.activeTab === "diagnostics" ? "Capture, recognition, cleanup and recovery state"
+                                : root.activeTab === "teach" ? "Private correction learning and one-step undo"
                                 : root.activeTab === "hotkeys" ? "Push-to-talk key, device match, generated keyd & Niri snippets"
                                 : root.activeTab === "dictionary" ? "Custom spoken-to-canonical replacements via daemon SQLite IPC"
                                 : root.activeTab === "snippets" ? "Exact literal expansions triggered by voice (bypass LLM rewrite)"
@@ -809,13 +1097,13 @@ Rectangle {
                         }
                     }
 
-                    CarbonButton { label: "Run Doctor"; onClicked: { root.refreshAll(); root.showToast("Doctor refreshed", "#42be65"); } }
-                    CarbonButton { label: "Restart Daemon"; onClicked: root.restartService() }
+                    Body { visible: !root.toastText; Layout.fillWidth: false; text: "On-device only"; font.pixelSize: 13 }
                 }
             }
 
             // Scrollable tab content
             ScrollView {
+                id: contentScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -835,156 +1123,305 @@ Rectangle {
                         anchors.topMargin: 16
                         spacing: 14
 
-                    // --- TAB 1: OVERVIEW ---
+                    Rectangle {
+                        visible: root.confirmAction.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: confirmColumn.implicitHeight + 28
+                        color: "#2a2a2a"
+                        border.color: root.confirmAction === "restart" ? "#fa4d56" : "#f1c21b"
+                        border.width: 1
+                        ColumnLayout {
+                            id: confirmColumn
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 8
+                            Text {
+                                text: root.confirmAction === "restart" ? "Confirm restart"
+                                    : root.confirmAction === "reset" ? "Confirm reset"
+                                    : root.confirmAction === "undo" ? "Confirm undo"
+                                    : root.confirmAction === "stop" ? "Confirm stop"
+                                    : "Confirm cancel"
+                                color: "#f4f4f4"; font.pixelSize: 14; font.weight: Font.DemiBold
+                                font.family: Spec.TOKENS.fontSans; textFormat: Text.PlainText
+                            }
+                            Text {
+                                text: root.confirmAction === "restart" ? "Restart V.O.L.D. and verify a new daemon instance. Current audio will be discarded."
+                                    : root.confirmAction === "reset" ? "Clear the paused retry breaker and check worker health. This does not replay discarded audio."
+                                    : root.confirmAction === "undo" ? "Remove the most recently saved correction from learning."
+                                    : root.confirmAction === "stop" ? "Stop the current recording and submit through the existing focus checks."
+                                    : "Cancel the current recording. Its audio will be discarded."
+                                color: "#c6c6c6"; font.pixelSize: 12; wrapMode: Text.WordWrap
+                                Layout.fillWidth: true; font.family: Spec.TOKENS.fontSans; textFormat: Text.PlainText
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                CarbonButton { label: "Cancel"; onClicked: root.confirmAction = "" }
+                                CarbonButton {
+                                    label: root.confirmAction === "restart" ? "Confirm restart"
+                                        : root.confirmAction === "reset" ? "Confirm reset"
+                                        : root.confirmAction === "undo" ? "Confirm undo"
+                                        : root.confirmAction === "stop" ? "Confirm stop" : "Confirm cancel"
+                                    primary: true
+                                    danger: root.confirmAction === "restart"
+                                    onClicked: root.runConfirmedAction()
+                                }
+                            }
+                        }
+                    }
+
+                    // --- OVERVIEW ---
                     ColumnLayout {
                         visible: root.activeTab === "overview"
                         Layout.fillWidth: true
-                        spacing: 14
-
-                        GridLayout {
-                            Layout.fillWidth: true
-                            columns: root.width < 880 ? 2 : 4
-                            columnSpacing: 10
-                            rowSpacing: 10
-
-                            Repeater {
-                                model: [
-                                    { label: "DAEMON", value: root.doctorOnline ? "ONLINE" : "OFFLINE", sub: "runsv · /usr/bin/vold", accent: root.doctorOnline ? "#42be65" : "#fa4d56" },
-                                    { label: "GPU VRAM", value: root.vramText, sub: root.gpuName, accent: "#4589ff" },
-                                    { label: "MODELS", value: "39/39", sub: "Parakeet + Qwen 1.5B", accent: "#a56eff" },
-                                    { label: "AUDIO RMS", value: root.model.rms.toFixed(2), sub: "live events.sock stream", accent: "#4589ff" }
-                                ]
-                                delegate: Rectangle {
-                                    Layout.fillWidth: true
-                                    height: 82
-                                    color: "#262626"
-                                    border.color: "#393939"
-                                    border.width: 1
-                                    clip: true
-                                    Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: modelData.accent }
-                                    ColumnLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 14
-                                        anchors.rightMargin: 12
-                                        anchors.topMargin: 12
-                                        anchors.bottomMargin: 12
-                                        spacing: 4
-                                        Text { text: modelData.label; color: "#8d8d8d"; font.pixelSize: 10; font.family: Spec.TOKENS.fontSans; Layout.fillWidth: true; elide: Text.ElideRight }
-                                        Text { text: modelData.value; color: "#f4f4f4"; font.pixelSize: 18; font.weight: Font.Bold; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
-                                        Text { text: modelData.sub; color: "#c6c6c6"; font.pixelSize: 11; font.family: Spec.TOKENS.fontMono; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Live 18-bar waveform monitor
+                        spacing: 24
                         Rectangle {
                             Layout.fillWidth: true
-                            height: 84
+                            implicitHeight: hero.implicitHeight + 44
                             color: "#262626"
-                            border.color: "#393939"
-                            border.width: 1
-                            Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; color: "#4589ff" }
-
+                            Rectangle { height: parent.height; width: 3; color: root.paused ? "#fa4d56" : root.listening ? "#4589ff" : root.online ? "#42be65" : "#8d8d8d" }
                             ColumnLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 16
-                                anchors.rightMargin: 16
-                                anchors.topMargin: 10
-                                anchors.bottomMargin: 10
+                                id: hero
+                                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 22 }
+                                spacing: 16
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Text { text: "Live Input Waveform Monitor"; color: "#f4f4f4"; font.weight: Font.DemiBold; font.pixelSize: 12; Layout.fillWidth: true }
-                                    Text { text: "audio_level · 30 Hz"; color: "#4589ff"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
+                                    spacing: 12
+                                    Rectangle { implicitWidth: 11; implicitHeight: 11; radius: 6; color: root.paused ? "#fa4d56" : root.listening ? "#4589ff" : root.online ? "#42be65" : "#8d8d8d" }
+                                    Body { text: root.headline; font.pixelSize: root.width < 900 ? 22 : 28; color: "#f4f4f4" }
+                                    Text {
+                                        visible: root.listening || root.processing
+                                        text: root.elapsedLabel
+                                        font.family: Spec.TOKENS.fontMono
+                                        font.pixelSize: 22
+                                        color: "#f4f4f4"
+                                    }
                                 }
-                                RowLayout {
+                                Body { visible: text.length > 0; text: root.explanation }
+                                Row {
+                                    id: levels
+                                    visible: root.listening && !root.reducedMotion
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 30
-                                    spacing: 4
+                                    Layout.preferredHeight: 82
+                                    spacing: 3
                                     Repeater {
-                                        model: 18
+                                        model: Math.max(1,Math.floor(levels.width/6))
                                         Rectangle {
-                                            Layout.preferredWidth: 8
-                                            Layout.preferredHeight: Math.max(4, Math.min(28, Math.round(4 + (root.model.rms * 24) * (0.55 + 0.45 * Math.abs(Math.sin(waveTimer.phase + index * 0.65))))))
-                                            color: "#4589ff"
-                                            Layout.alignment: Qt.AlignVCenter
+                                            width: 3
+                                            height: Math.max(4, Math.min(80, 110 * (root.samples[root.samples.length - levels.children.length + index + 1] || 0)))
+                                            y: (82 - height) / 2
+                                            radius: 1
+                                            color: index % 4 === 0 ? "#33b1ff" : "#4589ff"
                                         }
                                     }
-                                    Item { Layout.fillWidth: true }
+                                }
+                                ProgressBar { visible: root.listening && root.reducedMotion; value: root.model.rms; Layout.fillWidth: true }
+                                Line {}
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Body {
+                                        visible: !root.paused
+                                        text: root.listening ? "Microphone  ·  " + Math.round(root.model.rms * 100) + "%" : root.processing ? "Processing on this device" : "On-device dictation"
+                                    }
+                                    CarbonButton { visible: root.paused; label: "Run Doctor & reset"; primary: true; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("reset") }
+                                    CarbonButton { visible: !root.listening && !root.processing; label: "View diagnostics  →"; onClicked: root.activeTab = "diagnostics" }
+                                    CarbonButton { visible: root.listening || root.processing; label: "Cancel"; enabled: !root.actionBusy; onClicked: root.submit("cancel") }
+                                    CarbonButton { visible: root.listening; label: "Stop & send"; primary: true; enabled: !root.actionBusy; onClicked: root.submit("stop") }
                                 }
                             }
                         }
-
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: root.width < 920 ? 1 : 2
-                            columnSpacing: 12
-                            rowSpacing: 12
-
-                            Rectangle {
+                            columns: root.width < 910 ? 1 : 2
+                            columnSpacing: 28
+                            rowSpacing: 20
+                            ColumnLayout {
                                 Layout.fillWidth: true
-                                Layout.minimumHeight: 200
                                 Layout.alignment: Qt.AlignTop
-                                implicitHeight: Math.max(200, docCol.implicitHeight + 28)
-                                clip: true
-                                color: "#262626"
-                                border.color: "#393939"
-                                border.width: 1
-                                ColumnLayout {
-                                    id: docCol
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.margins: 14
-                                    spacing: 6
-                                    Text { text: "DOCTOR HEALTH MATRIX"; color: "#8d8d8d"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    Repeater {
-                                        model: root.doctorChecks
-                                        delegate: RowLayout {
+                                Layout.preferredWidth: 430
+                                spacing: 0
+                                RowLayout {
+                                    Heading { text: "Recent activity" }
+                                    Body { Layout.fillWidth: false; text: "Total time"; font.pixelSize: 12 }
+                                }
+                                Line {}
+                                Body {
+                                    visible: !root.outcomesList.length
+                                    text: root.online ? "Your next result will appear here." : "Waiting for session activity."
+                                    Layout.topMargin: 14
+                                }
+                                Repeater {
+                                    model: root.outcomesList.slice(0,4)
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 0
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            Text { text: modelData.name + " (" + modelData.detail + ")"; color: "#f4f4f4"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                                            Text { text: modelData.ok ? "OK" : "FAIL"; color: modelData.ok ? "#42be65" : "#fa4d56"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
+                                            Layout.minimumHeight: 46
+                                            property var outcome: Spec.lookupOutcome(modelData.outcome)
+                                            Text { text: parent.outcome && parent.outcome.icon === "check" ? "✓" : "•"; font.pixelSize: 18; color: parent.outcome ? parent.outcome.accent : "#c6c6c6" }
+                                            Body { text: root.outcomeCopy(modelData); color: "#f4f4f4"; font.pixelSize: 13 }
+                                            Body { Layout.fillWidth: false; text: root.modeLabel(modelData.mode); font.pixelSize: 12 }
+                                            Body { Layout.fillWidth: false; text: typeof modelData.latency_ms === "number" ? (modelData.latency_ms/1000).toFixed(1)+" s" : "—"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 12 }
                                         }
+                                        Line {}
+                                    }
+                                }
+                                Body { Layout.topMargin: 14; text: "This session only. No transcript text."; font.pixelSize: 12; color: "#a8a8a8" }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.alignment: Qt.AlignTop
+                                Layout.preferredWidth: 320
+                                spacing: 0
+                                RowLayout {
+                                    Heading { text: "System health" }
+                                    CarbonButton { label: "Details  →"; onClicked: root.activeTab = "diagnostics" }
+                                }
+                                Line {}
+                                Repeater {
+                                    model: root.parts
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 0
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumHeight: 46
+                                            Body { text: modelData[0]; color: "#f4f4f4" }
+                                            Text { text: "●"; color: ["ready","connected"].indexOf(modelData[1])>=0 ? "#42be65" : ["unavailable","paused","offline"].indexOf(modelData[1])>=0 ? "#ff8389" : "#78a9ff" }
+                                            Body { Layout.fillWidth: false; text: root.titleCase(modelData[1]); font.pixelSize: 13 }
+                                        }
+                                        Line {}
                                     }
                                 }
                             }
+                        }
+                    }
 
-                            Rectangle {
+                    // --- DIAGNOSTICS ---
+                    ColumnLayout {
+                        visible: root.activeTab === "diagnostics"
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Heading { text: root.headline }
+                        Body { text: root.explanation; visible: text.length > 0 }
+                        Line {}
+                        Repeater {
+                            model: root.parts.concat([
+                                ["Model profile",root.healthData && root.healthData.model_profile || "Unavailable"],
+                                ["Graphics processor",root.gpuName + "  ·  " + root.vramText],
+                                ["Last failure",root.failureCopy],
+                                ["Daemon instance",root.healthData ? root.healthData.instance_id : "Unavailable"],
+                                ["Crash protection",root.healthData ? (root.healthData.reset_pending ? "Reset pending" : "5 failures in 60 seconds pause retries") : "Unknown"]
+                            ])
+                            RowLayout {
                                 Layout.fillWidth: true
-                                Layout.minimumHeight: 200
-                                Layout.alignment: Qt.AlignTop
-                                implicitHeight: Math.max(200, outCol.implicitHeight + 28)
-                                clip: true
-                                color: "#262626"
-                                border.color: "#393939"
-                                border.width: 1
+                                Body { text: modelData[0]; Layout.preferredWidth: 164; Layout.fillWidth: false }
+                                Body { text: modelData[1]; color: "#f4f4f4"; horizontalAlignment: Text.AlignRight }
+                            }
+                        }
+                        Line {}
+                        Body { text: "Discarded audio is never replayed. If only text cleanup is unavailable, dictation continues with local rules. Commands require the cleanup model." }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            CarbonButton { label: "Run Doctor & reset"; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("reset") }
+                            CarbonButton { label: "Restart service"; danger: true; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("restart") }
+                        }
+                    }
+
+                    // --- TEACH ---
+                    ColumnLayout {
+                        visible: root.activeTab === "teach"
+                        Layout.fillWidth: true
+                        spacing: 20
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: optIn.implicitHeight + 32
+                            color: "#262626"
+                            RowLayout {
+                                id: optIn
+                                anchors.fill: parent
+                                anchors.margins: 16
                                 ColumnLayout {
-                                    id: outCol
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.margins: 14
-                                    spacing: 6
-                                    Text { text: "RECENT OUTCOMES (REDACTED · R4)"; color: "#8d8d8d"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    Text {
-                                        visible: root.outcomesList.length === 0
-                                        text: "No recent utterances recorded in this daemon session."
-                                        color: "#8d8d8d"
-                                        font.pixelSize: 12
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.WordWrap
-                                    }
-                                    Repeater {
-                                        model: root.outcomesList
-                                        delegate: RowLayout {
-                                            Layout.fillWidth: true
-                                            Text { text: "#" + (modelData.utterance_id || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 40 }
-                                            Text { text: String(modelData.mode || "—"); color: "#c6c6c6"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.preferredWidth: 72; elide: Text.ElideRight }
-                                            Text { text: String(modelData.outcome || "—"); color: modelData.outcome === "PASTE_DISPATCHED" ? "#42be65" : "#f1c21b"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
-                                            Text { text: modelData.latency_ms !== null && modelData.latency_ms !== undefined ? (modelData.latency_ms + " ms") : "—"; color: "#8d8d8d"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
-                                        }
+                                    Body { text: "Learn from corrections"; font.pixelSize: 16; font.weight: Font.Medium; color: "#f4f4f4" }
+                                    Body { text: "Only when you use the Teach shortcut in your editor." }
+                                }
+                                Text { text: !root.cfg ? "Unknown" : optSwitch.checked ? "On" : "Off"; color: "#f4f4f4" }
+                                Switch {
+                                    id: optSwitch
+                                    enabled: !!root.cfg
+                                    checked: !!(root.cfg && root.cfg.learning && root.cfg.learning.enabled)
+                                    Accessible.name: "Learn from corrections"
+                                    onToggled: root.updateCfg(c => { if (!c.learning) c.learning = {}; c.learning.enabled = checked; })
+                                    indicator: Rectangle {
+                                        implicitWidth: 44; implicitHeight: 24; radius: 12
+                                        color: optSwitch.checked ? "#198038" : "#525252"
+                                        border.color: optSwitch.activeFocus ? "white" : "transparent"
+                                        Rectangle { x: optSwitch.checked ? 23 : 3; y: 3; width: 18; height: 18; radius: 9; color: "white" }
                                     }
                                 }
+                            }
+                        }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: root.width < 910 ? 1 : 2
+                            columnSpacing: 28
+                            rowSpacing: 20
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 420
+                                Layout.alignment: Qt.AlignTop
+                                spacing: 10
+                                Heading { text: "Teach a phrase" }
+                                Line {}
+                                Step { number: "01"; title: "Correct one phrase"; detail: "Keep a unique, unchanged word on each side of the edit." }
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 32
+                                    implicitHeight: example.implicitHeight + 26
+                                    color: "#262626"
+                                    ColumnLayout {
+                                        id: example
+                                        anchors.fill: parent
+                                        anchors.margins: 13
+                                        spacing: 6
+                                        Body { text: "EXAMPLE"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
+                                        Body { textFormat: Text.RichText; text: "Before &nbsp; Open the <font color='#ff8389'><s>cash</s></font> folder." }
+                                        Body { textFormat: Text.RichText; text: "Select &nbsp; <span style='background-color:#0043ce;color:white'>Open the <b>cache</b> folder.</span>"; Accessible.name: "Full corrected passage" }
+                                    }
+                                }
+                                Line {}
+                                Step { number: "02"; title: "Select the whole corrected passage"; detail: "Select just the text V.O.L.D. pasted, including your edit. Stay in the same window." }
+                                Line {}
+                                Step { number: "03"; title: "Press the shortcut within 60 seconds"; detail: "The timer starts when the text is pasted." }
+                                Body { Layout.leftMargin: 32; font.family: Spec.TOKENS.fontMono; color: "#f4f4f4"; text: "Super + Alt + T   ·   Example binding" }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 330
+                                Layout.alignment: Qt.AlignTop
+                                spacing: 10
+                                Heading { text: "Last attempt" }
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: lesson.implicitHeight + 34
+                                    color: "#262626"
+                                    Rectangle { width: 3; height: parent.height; color: root.teachResult[2] }
+                                    ColumnLayout {
+                                        id: lesson
+                                        anchors.fill: parent
+                                        anchors.margins: 17
+                                        spacing: 10
+                                        Body { text: root.teachResult[0]; font.pixelSize: 18; color: "#f4f4f4"; font.weight: Font.Medium }
+                                        Body { text: root.teachResult[1] }
+                                        CarbonButton { visible: !!root.healthData && root.healthData.can_undo; label: "Undo last correction"; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("undo") }
+                                    }
+                                }
+                                Body { text: "Use Dictionary for several edits, changes at the start or end, or editors that cannot share a selection." }
+                                CarbonButton { label: "Open Dictionary  →"; onClicked: root.activeTab = "dictionary" }
+                                Line {}
+                                Body { text: "Selection is never shown here."; color: "#a8a8a8"; font.pixelSize: 12 }
                             }
                         }
                     }
@@ -1091,9 +1528,7 @@ Rectangle {
                                     CarbonButton {
                                         label: "+ Add Entry"; primary: true
                                         onClicked: {
-                                            if (root.addDictEntry(dictSpokenIn.text, dictCanonIn.text, dictCiChk.checked)) {
-                                                dictSpokenIn.text = ""; dictCanonIn.text = "";
-                                            }
+                                            root.addDictEntry(dictSpokenIn.text, dictCanonIn.text, dictCiChk.checked);
                                         }
                                     }
                                 }
@@ -1148,9 +1583,7 @@ Rectangle {
                                     CarbonButton {
                                         label: "+ Add Snippet"; primary: true
                                         onClicked: {
-                                            if (root.addSnippetEntry(snipTrigIn.text, snipBodyIn.text)) {
-                                                snipTrigIn.text = ""; snipBodyIn.text = "";
-                                            }
+                                            root.addSnippetEntry(snipTrigIn.text, snipBodyIn.text);
                                         }
                                     }
                                 }
@@ -1380,9 +1813,10 @@ Rectangle {
 
             // Sticky footer
             Rectangle {
+                visible: root.dirty
                 Layout.fillWidth: true
                 height: 46
-                color: "#191919"
+                color: "#262626"
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: "#393939" }
 
                 RowLayout {
@@ -1391,7 +1825,7 @@ Rectangle {
                     anchors.rightMargin: 20
                     spacing: 10
                     Text {
-                        text: root.dirty ? "● Unsaved changes — click Save & Restart Daemon" : ("Config clean · " + root.cfgPath + " (0600)")
+                        text: root.dirty ? "Unsaved changes" : ("Config clean · " + root.cfgPath + " (0600)")
                         color: root.dirty ? "#f1c21b" : "#c6c6c6"
                         font.family: Spec.TOKENS.fontMono
                         font.pixelSize: 11
@@ -1399,7 +1833,7 @@ Rectangle {
                         elide: Text.ElideRight
                     }
                     CarbonButton { label: "Revert"; onClicked: root.revertConfig() }
-                    CarbonButton { label: "Save & Restart Daemon"; primary: true; onClicked: root.saveConfig() }
+                    CarbonButton { label: "Save settings"; primary: true; onClicked: root.saveConfig() }
                 }
             }
         }

@@ -129,6 +129,13 @@ Item {
     }
 
     Timer {
+        interval: 100
+        repeat: true
+        running: root.model.active_notices.some(n => !!n.expires)
+        onTriggered: root.model = Reducer.expireNotices(root.model, Spec, Date.now())
+    }
+
+    Timer {
         id: snapshotTimer
         interval: 5000
         onTriggered: {
@@ -304,9 +311,9 @@ Item {
 
                 // Metadata (elides first).
                 Text {
-                    visible: !root.model.outcome_view && root.model.profile !== null && root.model.profile.length > 0 && root.model.show_waveform
+                    visible: !root.model.outcome_view && (root.model.show_waveform || root.model.show_progress) && (root.model.active_notices.length > 0 || !!root.model.profile)
                     Layout.maximumWidth: 96
-                    text: root.model.profile || ""
+                    text: root.model.active_notices.length ? root.model.active_notices[root.model.active_notices.length-1].copy : root.model.profile || ""
                     color: Spec.TOKENS.textSecondary
                     font.family: Spec.TOKENS.fontMono
                     font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)

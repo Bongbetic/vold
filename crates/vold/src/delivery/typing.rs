@@ -267,6 +267,32 @@ impl SystemDirectTyper {
     }
 }
 
+fn bounded_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+            result => {
+                // SAFETY: the unreaped child leads a new group containing only this helper and its descendants.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+            }
+        }
+    }
+}
 impl DirectTyper for SystemDirectTyper {
     fn backend(&self) -> Option<DirectTypeBackend> {
         self.backend
@@ -282,18 +308,22 @@ impl DirectTyper for SystemDirectTyper {
 
     fn type_chunk(&mut self, chunk: &str) -> Result<(), DeliveryError> {
         let status = match self.backend {
-            Some(DirectTypeBackend::Wtype) => Command::new("wtype")
-                .args(["--", chunk])
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
-            Some(DirectTypeBackend::Ydotool) => Command::new("ydotool")
-                .args(["type", "--key-delay", "0", "--", chunk])
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
-            Some(DirectTypeBackend::Xdotool) => Command::new("xdotool")
-                .args(xdotool_type_args(chunk))
-                .status()
-                .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
+            Some(DirectTypeBackend::Wtype) => {
+                bounded_status(Command::new("wtype").args(["--", chunk]))
+                    .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
+            }
+            Some(DirectTypeBackend::Ydotool) => bounded_status(Command::new("ydotool").args([
+                "type",
+                "--key-delay",
+                "0",
+                "--",
+                chunk,
+            ]))
+            .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
+            Some(DirectTypeBackend::Xdotool) => {
+                bounded_status(Command::new("xdotool").args(xdotool_type_args(chunk)))
+                    .map_err(|e| DeliveryError::Io(e.kind().to_string()))?
+            }
             None => return Err(DeliveryError::BackendUnavailable),
         };
         if !status.success() {
@@ -311,9 +341,7 @@ impl DirectTyper for SystemDirectTyper {
     ) -> Result<(), DeliveryError> {
         if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
             verify_x11_window_class(target.app_id.as_deref())?;
-            let status = Command::new("xdotool")
-                .args(xdotool_type_args(chunk))
-                .status()
+            let status = bounded_status(Command::new("xdotool").args(xdotool_type_args(chunk)))
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?;
             if !status.success() {
                 return Err(DeliveryError::Io(

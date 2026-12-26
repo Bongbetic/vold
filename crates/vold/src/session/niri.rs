@@ -765,47 +765,56 @@ impl SessionSource for NiriSessionClient {
             self.cache.apply_update(update.clone());
             return Ok(Some(update));
         }
-        let Some(reader) = self.event_reader.as_mut() else {
-            return Ok(None);
-        };
-        match reader.read_line(&mut self.event_line_buf) {
-            Ok(0) => {
-                self.event_reader = None;
-                self.event_line_buf.clear();
-                self.cache.apply_update(SessionUpdate::SessionDisconnected);
-                Ok(Some(SessionUpdate::SessionDisconnected))
-            }
-            Ok(_) => {
-                if !self.event_line_buf.ends_with('\n') {
-                    return Ok(None);
+        // Ignored events can precede queued focus loss. Bound the drain and
+        // invalidate the session on overload instead of trusting stale focus.
+        for _ in 0..256 {
+            let Some(reader) = self.event_reader.as_mut() else {
+                return Ok(None);
+            };
+            return match reader.read_line(&mut self.event_line_buf) {
+                Ok(0) => {
+                    self.event_reader = None;
+                    self.event_line_buf.clear();
+                    self.cache.apply_update(SessionUpdate::SessionDisconnected);
+                    Ok(Some(SessionUpdate::SessionDisconnected))
                 }
-                let line = std::mem::take(&mut self.event_line_buf);
-                let mut updates = match self.parse_event_line(&line) {
-                    Ok(updates) => updates,
-                    Err(error) => {
-                        self.event_reader = None;
-                        self.cache.apply_update(SessionUpdate::SessionDisconnected);
-                        return Err(error);
+                Ok(_) => {
+                    if !self.event_line_buf.ends_with('\n') {
+                        return Ok(None);
                     }
-                };
-                if updates.is_empty() {
-                    Ok(None)
-                } else {
-                    let first = updates.remove(0);
-                    self.pending_updates = updates;
-                    self.cache.apply_update(first.clone());
-                    Ok(Some(first))
+                    let line = std::mem::take(&mut self.event_line_buf);
+                    let mut updates = match self.parse_event_line(&line) {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            self.event_reader = None;
+                            self.cache.apply_update(SessionUpdate::SessionDisconnected);
+                            return Err(error);
+                        }
+                    };
+                    if updates.is_empty() {
+                        continue;
+                    } else {
+                        let first = updates.remove(0);
+                        self.pending_updates = updates;
+                        self.cache.apply_update(first.clone());
+                        Ok(Some(first))
+                    }
                 }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
-            Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
-                self.event_reader = None;
-                self.event_line_buf.clear();
-                self.cache.apply_update(SessionUpdate::SessionDisconnected);
-                Ok(Some(SessionUpdate::SessionDisconnected))
-            }
-            Err(e) => Err(SessionError::Io(e.kind().to_string())),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    Ok(None)
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) =>
+                {
+                    self.event_reader = None;
+                    self.event_line_buf.clear();
+                    self.cache.apply_update(SessionUpdate::SessionDisconnected);
+                    Ok(Some(SessionUpdate::SessionDisconnected))
+                }
+                Err(e) => Err(SessionError::Io(e.kind().to_string())),
+            };
         }
+        Err(SessionError::Io("event queue overloaded".into()))
     }
 }
 

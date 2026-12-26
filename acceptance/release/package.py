@@ -19,7 +19,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = Path(__file__).resolve()
-ASSETS = ('vold-1.2.1_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
+ASSETS = ('vold-1.3.0_1.x86_64.xbps', 'x86_64-repodata', 'SHA256SUMS')
 
 
 def _archive(path):
@@ -71,7 +71,7 @@ def verified_bundle_bytes(repo, stage):
             raise ValueError('unexpected index members')
         if set(record) != (set(props) - {'pkgname', 'version'}) | {'filename-sha256', 'filename-size'} or any(record.get(k) != v for k, v in props.items() if k not in ('pkgname', 'version')):
             raise ValueError('index metadata mismatch')
-        if set(meta) != {'vold'} or props['pkgname'] != 'vold' or props['version'] != '1.2.1_1' or props['pkgver'] != 'vold-1.2.1_1' or props['architecture'] != 'x86_64' or record['pkgver'] != props['pkgver'] or record['architecture'] != 'x86_64' or record['filename-sha256'] != hashlib.sha256(contents[ASSETS[0]]).hexdigest() or record['filename-size'] != len(contents[ASSETS[0]]):
+        if set(meta) != {'vold'} or props['pkgname'] != 'vold' or props['version'] != '1.3.0_1' or props['pkgver'] != 'vold-1.3.0_1' or props['architecture'] != 'x86_64' or record['pkgver'] != props['pkgver'] or record['architecture'] != 'x86_64' or record['filename-sha256'] != hashlib.sha256(contents[ASSETS[0]]).hexdigest() or record['filename-size'] != len(contents[ASSETS[0]]):
             raise ValueError('package metadata mismatch')
         expected = {}
         for path in stage.rglob('*'):
@@ -273,7 +273,7 @@ def build():
         bundle = verified_bundle_bytes(repo, stage)
         dist = ROOT / 'dist'
         dist.mkdir(exist_ok=True)
-        destination = dist / 'vold-1.2.1-x86_64.tar'
+        destination = dist / 'vold-1.3.0-x86_64.tar'
         if destination.exists():
             raise ValueError('release output already exists')
         destination.write_bytes(bundle)
