@@ -1,6 +1,6 @@
 # `VoldStatusBar` (DMS `v2.2.1` Composite Plugin & Standalone UI)
 
-Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.3`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
+Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.4`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
 
 ## DMS `v2.2.1` Composite Plugin (`id: "voldStatusBar"`)
 

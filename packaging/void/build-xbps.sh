@@ -2,7 +2,7 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PKGVER="${PKGVER:-1.3.3_1}"
+PKGVER="${PKGVER:-1.3.4_1}"
 ARCH="${ARCH:-$(xbps-uhelper arch)}"
 OUT_DIR="${OUT_DIR:-${ROOT}/target/release-xbps}"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target/release-xbps-build}"

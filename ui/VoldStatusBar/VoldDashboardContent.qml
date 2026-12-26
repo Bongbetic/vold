@@ -918,7 +918,7 @@ Rectangle {
                         spacing: 2
                         Text {
                             text: "V.O.L.D."
-                            Accessible.name: "V.O.L.D. v1.3.3"
+                            Accessible.name: "V.O.L.D. v1.3.4"
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
@@ -928,7 +928,7 @@ Rectangle {
                         }
                         Text {
                             Accessible.name: "Void Oriented Linux Dictation"
-                            text: "v1.3.3"
+                            text: "v1.3.4"
                             color: "#8d8d8d"
                             font.family: Spec.TOKENS.fontMono
                             font.pixelSize: 10

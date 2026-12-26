@@ -4,7 +4,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Active Focus
 
-- Long dictation uses the exact unpadded Parakeet tensor width. The pinned FP16 length branch also controls internal masks. Recheck its rounding and mask coverage when changing exports. Recording limits are 5–120 seconds. Recent outcomes include per-attempt content-free timing and reason codes.
+- [v1.3.4](releases/v1.3.4.md) uses the exact unpadded Parakeet tensor width. The pinned FP16 length branch also controls internal masks. Recheck its rounding and mask coverage when changing exports. Recording limits are 5–120 seconds. Recent outcomes include per-attempt content-free timing and reason codes.
 
 - [v1.3.3](releases/v1.3.3.md) aligns up to eight interior Teach edits in both directions. One SQLite transaction and one Undo cover a whole selection. The existing undo row owns additional rollback entries by foreign key.
 
