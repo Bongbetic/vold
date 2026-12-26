@@ -14,7 +14,7 @@
   <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[Download V.O.L.D. v1.3.0](https://github.com/Bongbetic/vold/releases/tag/v1.3.0)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[Download V.O.L.D. v1.3.1](https://github.com/Bongbetic/vold/releases/tag/v1.3.1)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
@@ -47,7 +47,7 @@ We built a friendly helper script that walks you through **everything** one step
 Open a terminal and paste this single command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.0/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
+curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.1/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
 ```
 
 Want to check your computer first **without changing anything**? Run:
@@ -57,7 +57,7 @@ Want to check your computer first **without changing anything**? Run:
 ```
 
 The assistant guides you through 6 simple steps:
-1. Checks your computer (tools, NVIDIA card, free disk space, and `wtype`).
+1. Checks your computer (tools, NVIDIA card, free disk space, and paste helpers).
 2. Installs the small **V.O.L.D.** app (`~3.7 MB`).
 3. Downloads, checks, and installs the **4 Voice & AI brain files** (`~4.1 GB`).
 4. Creates your private settings file and sets up your talk button.
@@ -72,21 +72,21 @@ Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
 
 ### Step 1: Install the V.O.L.D. App (~3.7 MB)
 
-This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.0 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.0).
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.1 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.1).
 
-Copy and paste into your terminal:
+XBPS installs `wtype` for native Wayland paste and `xdotool` for XWayland using your configured Void repositories. You can use your existing editor. No GTK editor or custom paste wrapper is required.
 
 ```sh
-mkdir -p ~/vold-install && cd ~/vold-install
+mkdir -p ~/vold-install/1.3.1 && cd ~/vold-install/1.3.1
 
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.0/vold-1.3.0_1.x86_64.xbps
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.0/x86_64-repodata
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.0/SHA256SUMS
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/vold-1.3.1_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/SHA256SUMS
 
 sha256sum -c SHA256SUMS
-xbps-install -n -i -R "$PWD" vold-1.3.0_1
+sudo xbps-install -n -R "$PWD" vold-1.3.1_1
 # After reviewing the transaction and making a verified backup, run with operator privilege:
-xbps-install -i -R "$PWD" vold-1.3.0_1
+sudo xbps-install -R "$PWD" vold-1.3.1_1
 ```
 
 **What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.
@@ -240,7 +240,7 @@ It shows a green check for everything that works and points right to anything mi
 | **No sound / mic doesn't move** | Check your microphone in your audio settings and make sure PipeWire is running. |
 | **Models check fails** | Re-run Step 2b (or `./setup-vold.sh`) and run `voldctl models verify`. |
 | **Hold-to-talk key does nothing** | Make sure you ran `sudo usermod -aG input "$USER"` and **logged out and back in once**. |
-| **Words don't get typed** | Install `wtype` with `sudo xbps-install -Sy wtype`. |
+| **Words don’t get pasted** | Check the focused editor and run `voldctl doctor`. For XWayland, run `voldctl attach-session` from a terminal in the active desktop session. The X11 window class must match the focused Niri application. |
 | **Want to start fresh** | Run `voldctl status` or restart the service with `sv restart ~/.local/service/vold`. |
 
 ---

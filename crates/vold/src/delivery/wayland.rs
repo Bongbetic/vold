@@ -2,8 +2,7 @@
 //! and deterministic `MockClipboardAdapter` for race/ownership testing.
 use super::classify::{SECRET_CLIPBOARD_MIME, SECRET_CLIPBOARD_VALUE};
 use super::typing::{
-    display_is_available, find_in_path, verify_x11_window_class, xdotool_paste_args,
-    xdotool_route_active,
+    display_is_available, find_in_path, use_xdotool, verify_x11_window_class, xdotool_paste_args,
 };
 use super::{
     ClipboardAdapter, ClipboardOffer, ClipboardPayload, ClipboardSnapshot, DeliveryError,
@@ -158,14 +157,41 @@ fn write_all_and_close(fd: OwnedFd, bytes: &[u8]) {
 
 fn spawn_paste_command(shortcut: PasteShortcut) -> Result<std::process::Child, DeliveryError> {
     let backend = SystemDirectTyper::detect_from_path().backend();
+    // wtype builds its virtual keymap from named keys. GTK can ignore a
+    // v-only map. Explicitly release Control_L as well as the modifier mask
+    // so the map includes Control without sending a second key press.
     let child = match (backend, shortcut) {
         (Some(super::DirectTypeBackend::Wtype), PasteShortcut::CtrlV) => Command::new("wtype")
-            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl", "-s", "50"])
+            .args([
+                "-M",
+                "ctrl",
+                "-k",
+                "v",
+                "-m",
+                "ctrl",
+                "-p",
+                "Control_L",
+                "-s",
+                "50",
+            ])
             .spawn()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
         (Some(super::DirectTypeBackend::Wtype), PasteShortcut::CtrlShiftV) => Command::new("wtype")
             .args([
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", "-s", "50",
+                "-M",
+                "ctrl",
+                "-M",
+                "shift",
+                "-k",
+                "v",
+                "-m",
+                "shift",
+                "-m",
+                "ctrl",
+                "-p",
+                "Control_L",
+                "-s",
+                "50",
             ])
             .spawn()
             .map_err(|e| DeliveryError::Io(e.kind().to_string()))?,
@@ -192,7 +218,7 @@ fn spawn_paste_command_for_target(
     shortcut: PasteShortcut,
     target: &PasteTarget,
 ) -> Result<std::process::Child, DeliveryError> {
-    if xdotool_route_active(target, find_in_path("xdotool"), display_is_available()) {
+    if use_xdotool(target, find_in_path("xdotool"), display_is_available())? {
         verify_x11_window_class(target.app_id.as_deref())?;
         return Command::new("xdotool")
             .args(xdotool_paste_args(shortcut))

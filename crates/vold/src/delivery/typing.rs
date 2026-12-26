@@ -159,12 +159,18 @@ pub(crate) fn display_is_available() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
-pub(crate) fn xdotool_route_active(
+/// XWayland clients can ignore virtual Wayland keys even when wtype exits
+/// successfully. Never silently fall through to a different display backend.
+pub(crate) fn use_xdotool(
     target: &PasteTarget,
     has_xdotool: bool,
     display_present: bool,
-) -> bool {
-    target.is_xwayland && has_xdotool && display_present
+) -> Result<bool, DeliveryError> {
+    match (target.is_xwayland, has_xdotool, display_present) {
+        (false, _, _) => Ok(false),
+        (true, true, true) => Ok(true),
+        _ => Err(DeliveryError::BackendUnavailable),
+    }
 }
 
 pub fn xdotool_paste_args(shortcut: PasteShortcut) -> &'static [&'static str] {
@@ -299,10 +305,10 @@ impl DirectTyper for SystemDirectTyper {
     }
 
     fn supports_target(&self, target: &PasteTarget) -> bool {
-        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
-            true
-        } else {
-            self.backend.is_some()
+        match use_xdotool(target, self.has_xdotool, display_is_available()) {
+            Ok(true) => true,
+            Ok(false) => self.backend.is_some(),
+            Err(_) => false,
         }
     }
 
@@ -339,7 +345,7 @@ impl DirectTyper for SystemDirectTyper {
         chunk: &str,
         target: &PasteTarget,
     ) -> Result<(), DeliveryError> {
-        if xdotool_route_active(target, self.has_xdotool, display_is_available()) {
+        if use_xdotool(target, self.has_xdotool, display_is_available())? {
             verify_x11_window_class(target.app_id.as_deref())?;
             let status = bounded_status(Command::new("xdotool").args(xdotool_type_args(chunk)))
                 .map_err(|e| DeliveryError::Io(e.kind().to_string()))?;
