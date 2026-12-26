@@ -1008,6 +1008,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 };
                 daemon.worker_state = (status, "unknown", ms);
             }
+            daemon.update_worker_notice();
             let cur_state = daemon.state();
             let cur_uid = daemon.policy.active_utterance_id();
             let is_listening = matches!(

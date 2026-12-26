@@ -26,7 +26,7 @@ class M3HarnessTests(unittest.TestCase):
         out = harness.verify_replay()
         self.assertTrue(out['ok'])
         self.assertEqual(out['outcomes'], 30)
-        self.assertEqual(out['transients'], 3)
+        self.assertEqual(out['transients'], 5)
         self.assertTrue(out['warmupClearedByComplete'])
 
     def test_valid_m3_evidence(self):

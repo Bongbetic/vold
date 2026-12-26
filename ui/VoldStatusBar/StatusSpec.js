@@ -28,6 +28,8 @@ var TOKENS = {
 };
 
 var TRANSIENTS = {
+  SPEECH_PAUSED: { copy: "Speech paused. Check V.O.L.D.", icon: "warning", accent: "#fa4d56", destination: "none", duration_ms: 5000 },
+  CLEANUP_PAUSED: { copy: "Cleanup paused. Check V.O.L.D.", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 5000 },
   COLD_WARMUP: { copy: "Warming up...", icon: "info", accent: "#33b1ff", destination: "none", duration_ms: null },
   MAX_UTTERANCE_WARNING: { copy: "15s remaining", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 2000 },
   BUSY: { copy: "Busy", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 1500 }

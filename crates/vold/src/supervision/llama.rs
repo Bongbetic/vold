@@ -4,9 +4,11 @@ use super::{
     asr_launch::{absolute_dir, create, invalid, open_child, private, unlink, verify_child},
     valid_loader_path, Deadline,
 };
+#[cfg(test)]
+use crate::models::VerifiedGeneration;
 use crate::{
     cleanup::LlmTransport,
-    models::{ModelStore, VerifiedGeneration},
+    models::{ModelStore, VerifiedAssets},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -193,7 +195,7 @@ impl LlamaTree {
     }
 }
 
-fn held_fds(generation: &VerifiedGeneration, assets: &[&str]) -> io::Result<Vec<OwnedFd>> {
+fn held_fds(generation: &VerifiedAssets, assets: &[&str]) -> io::Result<Vec<OwnedFd>> {
     let mut fds = Vec::with_capacity(assets.len());
     for name in assets {
         let source = generation
@@ -522,7 +524,7 @@ fn verify_generation_cancellable(
     home: &Path,
     deadline: Deadline,
     cancel: Option<&AtomicBool>,
-) -> io::Result<VerifiedGeneration> {
+) -> io::Result<VerifiedAssets> {
     check_startup_cancel(deadline, cancel)?;
     if VERIFY_IN_PROGRESS
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -538,7 +540,7 @@ fn verify_generation_cancellable(
     std::thread::spawn(move || {
         let _permit = VerifyPermit;
         let result = ModelStore::production(&home)
-            .and_then(|s| s.verified_generation())
+            .and_then(|s| s.verified_assets(if s.is_cuda() { CUDA_ASSETS } else { ASSETS }))
             .map_err(|_| invalid());
         let _ = tx.send(result);
     });
@@ -568,7 +570,7 @@ type ChildRegistry = std::sync::Arc<
 
 pub struct ManagedLlama {
     child: Option<std::sync::Arc<std::sync::Mutex<Child>>>,
-    generation: Option<VerifiedGeneration>,
+    generation: Option<VerifiedAssets>,
     fds: Vec<OwnedFd>,
     tree: LlamaTree,
     pinned_socket: PathBuf,
@@ -632,10 +634,17 @@ impl ManagedLlama {
         deadline: Deadline,
         after_health: impl FnMut(),
     ) -> io::Result<Self> {
-        Self::spawn_verified_inner(generation, runtime, deadline, None, None, after_health)
+        Self::spawn_verified_inner(
+            generation.into_assets(),
+            runtime,
+            deadline,
+            None,
+            None,
+            after_health,
+        )
     }
     fn spawn_verified_inner(
-        generation: VerifiedGeneration,
+        generation: VerifiedAssets,
         runtime: &Path,
         deadline: Deadline,
         cancel: Option<&AtomicBool>,
@@ -1056,7 +1065,7 @@ impl ManagedLlama {
                 if self
                     .generation
                     .as_ref()
-                    .is_some_and(VerifiedGeneration::is_cuda)
+                    .is_some_and(VerifiedAssets::is_cuda)
                 {
                     CUDA_ASSETS
                 } else {
@@ -1545,7 +1554,7 @@ int main(int argc,char**argv) {
                     MAPS_BARRIER
                         .with(|barrier| *barrier.borrow_mut() = Some((entered_tx, release_rx)));
                     ManagedLlama::spawn_verified_inner(
-                        generation,
+                        generation.into_assets(),
                         &runtime,
                         Deadline(Instant::now() + Duration::from_secs(10)),
                         Some(&cancel),
@@ -1591,7 +1600,7 @@ int main(int argc,char**argv) {
         let generation = model_store.verified_generation().unwrap();
         let registry = super::super::ManagedAsr::new_child_registry();
         let mut worker = ManagedLlama::spawn_verified_inner(
-            generation,
+            generation.into_assets(),
             &runtime,
             Deadline(Instant::now() + Duration::from_secs(5)),
             None,
@@ -1637,7 +1646,7 @@ int main(int argc,char**argv) {
         let exit_registry = super::super::ManagedAsr::new_child_registry();
         let generation = model_store.verified_generation().unwrap();
         let exited = ManagedLlama::spawn_verified_inner(
-            generation,
+            generation.into_assets(),
             &runtime,
             Deadline(Instant::now() + Duration::from_secs(5)),
             None,
@@ -1671,7 +1680,7 @@ int main(int argc,char**argv) {
         let cancel = AtomicBool::new(false);
         let generation = model_store.verified_generation().unwrap();
         let cancelled = ManagedLlama::spawn_verified_inner(
-            generation,
+            generation.into_assets(),
             &runtime,
             Deadline(Instant::now() + Duration::from_secs(5)),
             Some(&cancel),

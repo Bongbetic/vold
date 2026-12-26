@@ -1,13 +1,13 @@
 # `VoldStatusBar` (DMS `v2.2.1` Composite Plugin & Standalone UI)
 
-Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.1`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
+Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.2`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
 
 ## DMS `v2.2.1` Composite Plugin (`id: "voldStatusBar"`)
 
 Symlink or copy `ui/VoldStatusBar` into `~/.config/DankMaterialShell/plugins/voldStatusBar`:
 
 - `daemon` (`VoldStatusBar.qml`) — click-through bottom-center `vold-overlay` (`WlrLayer.Overlay`, `WlrKeyboardFocus.None`, live 30 Hz RMS waveform, static bar under `VOLD_REDUCED_MOTION=1`)
-- `widget` (`VoldBarWidget.qml`) — top-bar status pill (`V.O.L.D. · IDLE/REC/CMD/RUN/ERR`) with the derived V.O.L.D. symbol and quick-action popout (`Dictate`, `Command`, `Cancel`, `Stop & send`, `Dashboard`)
+- `widget` (`VoldBarWidget.qml`) — top-bar status pill (`V.O.L.D. · IDLE/WARMING/REC/CMD/RUN/ERR`) with the derived V.O.L.D. symbol and quick-action popout (`Dictate`, `Command`, `Cancel`, `Stop & send`, `Dashboard`)
 - `dash` (`VoldDashboard.qml` / `VoldDashboardContent.qml`) — 9-tab dashboard (`Overview`, `Teach`, `Diagnostics`, `Hotkeys & Input`, `Dictionary`, `Snippets`, `Profiles & Format`, `Audio, LLM & Paste`, `Privacy & Launcher`)
 - `dashCard` (`VoldDashCard.qml`) — compact overview card
 - `launcher` (`VoldLauncher.qml`, trigger `v`) — launcher quick actions, enabled snippets, and dictionary terms

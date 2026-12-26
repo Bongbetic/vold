@@ -4,6 +4,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 ## Active Focus
 
+- [v1.3.2](releases/v1.3.2.md) checks the full model inventory but hashes only the files each consumer loads. Worker notices use ID zero, separate from recordings, and replay after the event snapshot while warming.
+
 - [v1.3.1](releases/v1.3.1.md) fixes GTK native paste with an explicit Control key release. XWayland delivery requires the X display, `xdotool` and a matching window class. Run `python3 acceptance/recovery/editor_paste.py` to check isolated GTK 3 and 4 paste on both paths.
 
 - App-only [v1.3.0](releases/v1.3.0.md) adds bounded worker recovery, Niri session reattachment, correction feedback and a passive health dashboard. Model bundles remain at v1.0.0.

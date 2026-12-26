@@ -633,6 +633,7 @@ pub struct DesktopDaemon<C, T, E> {
     breaker_reset_dirty: bool,
     command_copied_at: Option<Instant>,
     cold_warmup_active: bool,
+    worker_notice: Option<NoticeCode>,
     rejected_seq: u64,
     config_path: Option<PathBuf>,
     recent_outcomes: VecDeque<RedactedOutcomeRecord>,
@@ -684,6 +685,7 @@ where
             breaker_reset_dirty: false,
             command_copied_at: None,
             cold_warmup_active: false,
+            worker_notice: None,
             rejected_seq: 1_000_000,
             config_path: None,
             recent_outcomes: VecDeque::with_capacity(MAX_RECENT_OUTCOMES),
@@ -1275,6 +1277,49 @@ where
             candidate.window = window.clone();
         }
         self.policy.on_session_update(&snap);
+    }
+
+    /// Publish once per worker transition, independently of any recording.
+    /// Intentionally unloaded models stay quiet until work is scheduled.
+    pub fn update_worker_notice(&mut self) {
+        use vold_contract::WORKER_NOTICE_ID;
+        let (asr, cleanup, _) = self.worker_state;
+        let next = match (asr, cleanup) {
+            ("paused", _) => Some(NoticeCode::SpeechPaused),
+            ("warming" | "retrying", _) | (_, "warming" | "retrying") => {
+                Some(NoticeCode::ColdWarmup)
+            }
+            (_, "paused") => Some(NoticeCode::CleanupPaused),
+            _ => None,
+        };
+        if self.worker_notice == next {
+            return;
+        }
+        if let Some(code) = self.worker_notice.take() {
+            let _ = self.events.publish(
+                &Event::redacted(EventWire::TransientCleared {
+                    code,
+                    utterance_id: WORKER_NOTICE_ID,
+                })
+                .expect("valid worker notice clear"),
+            );
+        }
+        if let Some(code) = next {
+            let event = Event::redacted(EventWire::TransientNotice {
+                code,
+                utterance_id: Some(WORKER_NOTICE_ID),
+                duration_ms: if code == NoticeCode::ColdWarmup {
+                    None
+                } else {
+                    Some(5000)
+                },
+                output: self.session.active_output(),
+            })
+            .expect("valid worker notice");
+            if self.events.publish(&event).is_ok() {
+                self.worker_notice = next;
+            }
+        }
     }
 
     pub fn notify_cold_warmup(&mut self, utterance_id: u64) {
@@ -2678,6 +2723,59 @@ mod learning_integration_tests {
         )
         .unwrap();
         (p.finish(p.input(), "stop").unwrap(), p.fallback().unwrap())
+    }
+
+    #[test]
+    fn startup_notices_track_required_workers_and_stop_at_failure() {
+        let dir = std::env::temp_dir().join(format!("vold-worker-notice-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut d = make(SqliteStore::open(&dir.join("store.sqlite")).unwrap());
+        for health in [
+            ("cold", "cold", 0),
+            ("warming", "unknown", 0),
+            ("retrying", "unknown", 50),
+            ("ready", "warming", 0),
+            ("ready", "ready", 0),
+            ("cold", "cold", 0),
+            ("warming", "disabled", 0),
+            ("paused", "disabled", 0),
+            ("paused", "disabled", 0),
+            ("ready", "disabled", 0),
+        ] {
+            d.worker_state = health;
+            d.update_worker_notice();
+        }
+        let transitions: Vec<_> = d
+            .events
+            .0
+            .iter()
+            .map(|e| match e.as_wire() {
+                EventWire::TransientNotice {
+                    code,
+                    utterance_id: Some(0),
+                    ..
+                } => (*code, true),
+                EventWire::TransientCleared {
+                    code,
+                    utterance_id: 0,
+                } => (*code, false),
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        use NoticeCode::*;
+        assert_eq!(
+            transitions,
+            [
+                (ColdWarmup, true),
+                (ColdWarmup, false),
+                (ColdWarmup, true),
+                (ColdWarmup, false),
+                (SpeechPaused, true),
+                (SpeechPaused, false)
+            ]
+        );
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

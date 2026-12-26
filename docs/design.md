@@ -45,6 +45,7 @@ Typography:
 All 36 SRS v3.6 §5 rows are locked verbatim in `.bong/prototypes/vold-status-bar.html` and implemented in `ui/VoldStatusBar/StatusSpec.js`:
 - 3 active states: `LISTENING_PTT` / `LISTENING_TOGGLE`, `LISTENING_CMD_*`, `TRANSCRIBING` / `FORMATTING` (with ordered `chunk_progress` `Formatting k/n...`).
 - 3 transient notices: `COLD_WARMUP` (`duration_ms: null`), `MAX_UTTERANCE_WARNING` (`2,000 ms`), `BUSY` (`1,500 ms`).
+- During startup or recovery, replay persistent `COLD_WARMUP` for worker ID zero after the snapshot. Show it under active recording, processing and result text, with a single copy at idle. Clear it on readiness, intentional unload or failure. Show `SPEECH_PAUSED` or `CLEANUP_PAUSED` for five seconds on a worker pause.
 - 30 outcomes with exact copy, icon, accent, destination, and duration (`1,200 ms`–`4,500 ms`).
 - Secondary `Fallback` badge renders strictly when `fallback_used === true`.
 - `utterance_completed` independently drops every open notice for that `utterance_id`.

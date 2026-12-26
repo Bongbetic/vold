@@ -14,7 +14,7 @@
   <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[Download V.O.L.D. v1.3.1](https://github.com/Bongbetic/vold/releases/tag/v1.3.1)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[Download V.O.L.D. v1.3.2](https://github.com/Bongbetic/vold/releases/tag/v1.3.2)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
@@ -47,7 +47,7 @@ We built a friendly helper script that walks you through **everything** one step
 Open a terminal and paste this single command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.1/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
+curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.2/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
 ```
 
 Want to check your computer first **without changing anything**? Run:
@@ -72,21 +72,21 @@ Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
 
 ### Step 1: Install the V.O.L.D. App (~3.7 MB)
 
-This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.1 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.1).
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.2 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.2).
 
 XBPS installs `wtype` for native Wayland paste and `xdotool` for XWayland using your configured Void repositories. You can use your existing editor. No GTK editor or custom paste wrapper is required.
 
 ```sh
-mkdir -p ~/vold-install/1.3.1 && cd ~/vold-install/1.3.1
+mkdir -p ~/vold-install/1.3.2 && cd ~/vold-install/1.3.2
 
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/vold-1.3.1_1.x86_64.xbps
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/x86_64-repodata
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.1/SHA256SUMS
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/vold-1.3.2_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/SHA256SUMS
 
 sha256sum -c SHA256SUMS
-sudo xbps-install -n -R "$PWD" vold-1.3.1_1
+sudo xbps-install -n -R "$PWD" vold-1.3.2_1
 # After reviewing the transaction and making a verified backup, run with operator privilege:
-sudo xbps-install -R "$PWD" vold-1.3.1_1
+sudo xbps-install -R "$PWD" vold-1.3.2_1
 ```
 
 **What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.

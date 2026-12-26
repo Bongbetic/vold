@@ -119,8 +119,14 @@ protocol_enum!(State {
     TypingInProgress,
     CommandCopied
 });
+/// Real utterance IDs begin at one. Worker notices use zero so they
+/// survive the end of an individual recording without inventing an outcome.
+pub const WORKER_NOTICE_ID: u64 = 0;
+
 protocol_enum!(NoticeCode {
     ColdWarmup,
+    SpeechPaused,
+    CleanupPaused,
     MaxUtteranceWarning,
     Busy
 });
@@ -453,6 +459,7 @@ impl EventWire {
                     NoticeCode::Busy => Some(1500),
                     NoticeCode::MaxUtteranceWarning => Some(2000),
                     NoticeCode::ColdWarmup => None,
+                    NoticeCode::SpeechPaused | NoticeCode::CleanupPaused => Some(5000),
                 };
                 if *duration_ms != expected {
                     return Err("notice duration mismatch");

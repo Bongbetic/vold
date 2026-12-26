@@ -136,7 +136,8 @@ pub struct DaemonPipeline<S, V> {
     asr_retry: Option<Instant>,
     last_activity: Instant,
     idle_unload: Option<Duration>,
-    _vad_generation: Option<crate::models::VerifiedGeneration>,
+    #[cfg(feature = "native-capture")]
+    _vad_generation: Option<crate::models::VerifiedAssets>,
 }
 impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     #[allow(clippy::too_many_arguments)]
@@ -246,6 +247,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             asr_retry: None,
             last_activity: Instant::now(),
             idle_unload: Some(Duration::from_secs(600)),
+            #[cfg(feature = "native-capture")]
             _vad_generation: None,
         })
     }
@@ -957,7 +959,7 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
         let store = PcmStore::open(runtime)?;
         store.sweep()?;
         let generation = crate::models::ModelStore::production(home)
-            .and_then(|store| store.verified_generation())
+            .and_then(|store| store.verified_vad())
             .map_err(|_| io::Error::other("model verification failed"))?;
         let core = generation
             .artifact_fd(std::ffi::OsStr::new("libonnxruntime.so.1.22.0"))

@@ -147,6 +147,32 @@ if (m47.active_notices.length !== 0 || !m47.fallback_badge || m47.copy !== 'Text
 }
 warmupClearedByComplete = true;
 
+// Worker warm-up survives recording completion and short-lived notices.
+let cold = Reducer.createInitialState();
+function feed(event) {
+  cold = Reducer.applyEvent(cold, event, ['eDP-1'], Spec).model;
+}
+feed({event:'state_snapshot', state:'IDLE'});
+feed({event:'transient_notice', code:'COLD_WARMUP', utterance_id:0, duration_ms:null});
+if (cold.copy !== 'Warming up...' || cold.detail || Reducer.barBadge(cold).chip !== 'WARMING') throw new Error('idle warm-up missing');
+feed({event:'state_changed', state:'LISTENING_TOGGLE', utterance_id:1});
+feed({event:'transient_notice', code:'COLD_WARMUP', utterance_id:1, duration_ms:null});
+for (let n=1; n<=10; n++) feed({event:'transient_notice', code:'BUSY', utterance_id:n, duration_ms:1500});
+if (!cold.show_waveform || cold.detail !== 'Warming up...') throw new Error('warm-up hidden while recording');
+feed({event:'state_changed', state:'TRANSCRIBING', utterance_id:1});
+if (!cold.show_progress || cold.detail !== 'Warming up...') throw new Error('warm-up hidden while processing');
+feed({event:'utterance_completed', outcome:'NO_SPEECH', utterance_id:1});
+if (!cold.outcome_view || cold.detail !== 'Warming up...') throw new Error('completion cleared worker warm-up');
+cold = Reducer.dismissOutcome(cold, Spec);
+cold = Reducer.expireNotices(cold, Spec, Date.now()+60000);
+if (cold.copy !== 'Warming up...' || cold.detail) throw new Error('warm-up expired early');
+feed({event:'transient_cleared', code:'COLD_WARMUP', utterance_id:0});
+if (cold.visible || cold.detail) throw new Error('warm-up stuck on ready');
+feed({event:'transient_notice', code:'SPEECH_PAUSED', utterance_id:0, duration_ms:5000});
+if (!cold.visible || !cold.copy.includes('paused')) throw new Error('missing failure');
+cold = Reducer.expireNotices(cold, Spec, Date.now()+6000);
+if (cold.visible) throw new Error('stuck failure');
+
 // Sensitive app_id masking defense-in-depth
 let ms = Reducer.createInitialState();
 ms = Reducer.applyEvent(ms, { event: 'state_snapshot', state: 'LISTENING_PTT', mode: 'ptt', utterance_id: 1, profile: 'default', app_id: 'secret-app', sensitive: true, output: 'eDP-1' }, ['eDP-1'], Spec).model;
