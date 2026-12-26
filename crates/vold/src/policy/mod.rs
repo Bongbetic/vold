@@ -59,6 +59,7 @@ impl PolicyConfig {
                 s("kitty"),
                 s("org.wezfurlong.wezterm"),
                 s("ghostty"),
+                s("herdr-app"),
             ]
         };
         Self {

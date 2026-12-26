@@ -621,6 +621,29 @@ fn v11_launcher_dictation_allows_sole_mapped_launcher_and_blocks_password_or_loc
 }
 
 #[test]
+fn herdr_uses_terminal_text_paste_and_profiles() {
+    for (title, expected) in [
+        ("Antigravity", Profile::Prompt),
+        ("nvim main.rs", Profile::Code),
+    ] {
+        let mut engine = PolicyEngine::new(PolicyConfig::reference_default()).unwrap();
+        let snap = window_snap(4, "herdr-app", title, "eDP-1");
+        let capture = engine.evaluate_trigger(Mode::Ptt, &snap);
+        assert!(matches!(
+            engine.evaluate_pre_staging(ClipboardClass::Restorable),
+            AuthorizedEffect::StageAndPaste {
+                shortcut: PasteShortcut::CtrlShiftV,
+                ..
+            }
+        ));
+        assert!(matches!(
+            capture,
+            AuthorizedEffect::StartCapture { profile, .. } if profile == expected
+        ));
+    }
+}
+
+#[test]
 fn reverse_dns_terminal_app_id_uses_ctrl_shift_v() {
     let config = PolicyConfig::reference_default();
     assert!(vold::policy::is_terminal_app(

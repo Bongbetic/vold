@@ -841,7 +841,7 @@ max_clipboard_snapshot_bytes = 1048576        # 1 MiB, combined restorable paylo
 restorable_mimes = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", "text/html"]
 ignorable_mimes = ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "text/_moz_htmlcontext", "text/_moz_htmlinfo", "chromium/x-*"]  # AS-07, OQ-04
 allow_rich_clipboard_overwrite = false
-terminal_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+terminal_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty", "herdr-app"]
 
 [privacy]
 blacklist_app_ids = ["org.keepassxc.KeePassXC", "bitwarden", "1password"]   # exact, case-insensitive
@@ -857,7 +857,7 @@ reduced_motion = false
 # Profiles are evaluated in declaration order (REQ-CTX-01). Attributes: REQ-CTX-03.
 [profiles.code]
 match_app_ids = ["code", "dev.zed.Zed", "neovide"]
-title_scope_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+title_scope_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty", "herdr-app"]
 match_title_regex = ["(?i)\\b(nvim|vim|helix)\\b"]
 capitalize_sentences = false
 terminal_punctuation = false
@@ -867,7 +867,7 @@ ascii_punctuation = true
 trailing_space = false
 
 [profiles.prompt]
-match_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty"]
+match_app_ids = ["foot", "Alacritty", "kitty", "org.wezfurlong.wezterm", "ghostty", "herdr-app"]
 title_scope_app_ids = ["firefox", "chromium", "google-chrome", "brave-browser"]
 match_title_regex = ["(?i)(ChatGPT|Claude|Gemini|Perplexity)"]
 capitalize_sentences = true
