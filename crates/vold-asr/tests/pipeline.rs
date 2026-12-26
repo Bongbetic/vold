@@ -66,7 +66,11 @@ fn adapter_preserves_typed_backend_errors() {
     for (failure, expected) in [
         (DecoderError::CudaOom, ProviderError::CudaOom),
         (DecoderError::Cancelled, ProviderError::Cancelled),
-        (DecoderError::GraphFailed, ProviderError::Failed),
+        (DecoderError::GraphFailed, ProviderError::Graph),
+        (
+            DecoderError::InvalidGraphOutput,
+            ProviderError::InvalidOutput,
+        ),
     ] {
         let vocab = Vocabulary::from_reader(&include_bytes!("tokens.txt")[..]).unwrap();
         let mut adapter = Pipeline::new(Failing(failure), vocab);

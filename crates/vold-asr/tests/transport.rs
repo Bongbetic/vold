@@ -627,7 +627,7 @@ fn transport_rejects_forged_or_tampered_capture_proof() {
     BufReader::new(client.try_clone().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert!(line.contains("\"code\":\"ASR_FAILED\""));
+    assert!(line.contains("\"code\":\"PCM_READ_FAILED\""));
     assert!(rx.try_recv().is_err());
     drop(client);
     worker.join().unwrap();
@@ -938,6 +938,39 @@ fn production_worker_qualification() {
         normalized == "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
         "public fixture transcription mismatch"
     );
+    // End each recording with the known clip, including at lengths where
+    // FP16 would otherwise mask its last frame or overrun the tensor.
+    for frames in [2049usize, 2303, 2503, 2800, 4097, 8193, 8607] {
+        let count = (frames - 1) * 160;
+        let mut long = vec![0i16; count - samples.len()];
+        long.extend_from_slice(&samples);
+        let mut long_lease = store
+            .create(
+                frames as u64,
+                &long,
+                Duration::from_millis((count / 16) as u64),
+            )
+            .unwrap();
+        let request = serde_json::json!({"op":"transcribe","utterance_id":frames,"pcm_path":long_lease.worker_path()});
+        writeln!(stream, "{request}").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        long_lease.cleanup().unwrap();
+        assert!(
+            reply["status"] == "ok" && reply["utterance_id"] == frames,
+            "failed at {frames} frames"
+        );
+        assert!(
+            reply["text"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase()
+                .ends_with("tents"),
+            "missing final word at {frames} frames"
+        );
+    }
     for (request, expected) in [
         ("unload", "{\"op\":\"unload\",\"status\":\"ok\"}\n"),
         ("warmup", "{\"op\":\"warmup\",\"status\":\"ready\"}\n"),

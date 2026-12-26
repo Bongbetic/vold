@@ -316,6 +316,46 @@ pub struct CudaGraphs {
     _core: Library,
     _generation: VerifiedGeneration,
 }
+// The pinned unpadded Parakeet export reduces time by three stride-2
+// convolutions. Its separate mask/length branch uses FP16 arithmetic.
+// Simulate the export exactly for integer frame counts in 2..=12001.
+// Division by two is exact, so apply the +1 as +2 before halving.
+fn exported_length(mut x: usize) -> usize {
+    fn half_integer(n: usize) -> usize {
+        let step = match n {
+            0..=2048 => 1,
+            2049..=4096 => 2,
+            4097..=8192 => 4,
+            _ => 8,
+        };
+        let q = n / step;
+        let twice = 2 * (n % step);
+        (q + usize::from(twice > step || (twice == step && q % 2 == 1))) * step
+    }
+    for _ in 0..3 {
+        x = half_integer(half_integer(half_integer(x) - 1) + 2) / 2;
+    }
+    x
+}
+
+// Only the mask branch consumes this scalar. Round up at the seven
+// undercounting inputs so the last real position is never masked out.
+// This changes neither the features nor the convolution output width.
+fn mask_length(frames: usize) -> usize {
+    match frames {
+        2049 => 2050,
+        4097..=4098 => 4099,
+        8193..=8196 => 8197,
+        _ => frames,
+    }
+}
+
+fn valid_width(frames: usize, width: i64, reported: i64) -> bool {
+    let expected = frames.div_ceil(8) as i64;
+    width == expected
+        && reported >= expected
+        && reported == exported_length(mask_length(frames)) as i64
+}
 impl CudaGraphs {
     pub(crate) fn open_production(
         runtime: &crate::native::NativeRuntime,
@@ -435,7 +475,7 @@ impl CudaGraphs {
         }
         let output = self.encoder.run(ort::inputs![
             "audio_signal" => Tensor::from_array(([1usize,128,frames], features.to_vec())).map_err(|_| DecoderError::GraphFailed)?,
-            "length" => Tensor::from_array(([1usize], vec![frames as i64])).map_err(|_| DecoderError::GraphFailed)?,
+            "length" => Tensor::from_array(([1usize], vec![mask_length(frames) as i64])).map_err(|_| DecoderError::GraphFailed)?,
         ]).map_err(|error| classify_ort(&error, cancelled.load(Ordering::Acquire)))?;
         if cancelled.load(Ordering::Acquire) {
             return Err(DecoderError::Cancelled);
@@ -456,15 +496,14 @@ impl CudaGraphs {
             || shape[2] <= 0
             || *length_shape.as_ref() != [1]
             || length.len() != 1
-            || length[0] <= 0
-            || length[0] > shape[2]
+            || !valid_width(frames, shape[2], length[0])
             || shape[2] > 16000
             || data.iter().any(|v| !v.is_finite())
         {
             return Err(DecoderError::InvalidGraphOutput);
         }
         let width = shape[2] as usize;
-        let mut frames_out = vec![[0.0; ENCODER_WIDTH]; length[0] as usize];
+        let mut frames_out = vec![[0.0; ENCODER_WIDTH]; width];
         for (t, frame) in frames_out.iter_mut().enumerate() {
             for (c, v) in frame.iter_mut().enumerate() {
                 *v = data[c * width + t];
@@ -560,6 +599,41 @@ impl Graph for CudaGraphs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_dictation_mask_coverage() {
+        let mut changed = Vec::new();
+        for n in 2usize..=12001 {
+            let mask = mask_length(n);
+            let width = n.div_ceil(8);
+            assert_eq!(mask.div_ceil(8), width);
+            assert!(
+                valid_width(n, width as i64, exported_length(mask) as i64),
+                "{n}"
+            );
+            if n != mask {
+                changed.push(n);
+                assert!(exported_length(n) < width);
+            }
+        }
+        assert_eq!(changed, [2049, 4097, 4098, 8193, 8194, 8195, 8196]);
+        assert!(!valid_width(2049, 257, 256));
+        assert!(!valid_width(200, 25, 26));
+    }
+    #[test]
+    fn long_dictation_encoder_width() {
+        for (frames, width, reported) in [
+            (2303, 288, 289),
+            (2503, 313, 314),
+            (2800, 350, 351),
+            (8607, 1076, 1077),
+            (8197, 1025, 1027),
+            (12001, 1501, 1501),
+        ] {
+            assert!(valid_width(frames, width, reported), "{frames}");
+            assert!(!valid_width(frames, width + 1, reported));
+            assert!(!valid_width(frames, width, reported + 1));
+        }
+    }
     #[test]
     fn native_encoder_advisory_requires_exact_partition() {
         const ID: &str = "vold-asr-1";

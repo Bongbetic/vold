@@ -80,7 +80,21 @@ pub struct RedactedOutcomeRecord {
     pub mode: Option<Mode>,
     pub outcome: Outcome,
     pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<AttemptTiming>,
     pub fallback_used: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AttemptTiming {
+    pub capture_ms: u64,
+    pub post_vad_ms: Option<u64>,
+    pub mel_frames: Option<u64>,
+    pub expected_encoder_frames: Option<u64>,
+    pub asr_ms: Option<u64>,
+    pub cleanup_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -715,6 +729,10 @@ pub struct DesktopDaemon<C, T, E> {
     pub last_failure: Option<&'static str>,
     pub clipboard_ready: bool,
     warned_uid: Option<u64>,
+    capture_unavailable: bool,
+    pub legacy_limit: Option<u64>,
+    active_limit: u64,
+    attempt_timing: Option<AttemptTiming>,
 }
 
 impl<C, T, E> DesktopDaemon<C, T, E>
@@ -774,6 +792,10 @@ where
             last_failure: None,
             clipboard_ready: true,
             warned_uid: None,
+            capture_unavailable: false,
+            legacy_limit: None,
+            active_limit: 0,
+            attempt_timing: None,
         })
     }
 
@@ -784,7 +806,7 @@ where
             | State::ListeningToggle
             | State::ListeningCmdDraft
             | State::ListeningCmdClip => "recording",
-            _ if self.last_failure == Some("capture") => "unavailable",
+            _ if self.capture_unavailable => "unavailable",
             _ if matches!(asr, "ready" | "cold" | "warming") => "ready",
             _ => "unknown",
         };
@@ -814,6 +836,27 @@ where
             })
     }
 
+    pub fn recording_limit(&self) -> u32 {
+        self.active_limit as u32
+    }
+    pub fn mark_capture_end(&mut self, now: Instant) {
+        self.attempt_timing = Some(AttemptTiming {
+            capture_ms: self.capture_elapsed(now).as_millis() as u64,
+            ..Default::default()
+        });
+    }
+    pub fn record_stage_timing(&mut self, t: crate::pipeline::StageTiming) {
+        if let Some(m) = self.attempt_timing.as_mut() {
+            if !t.post_vad.is_zero() {
+                m.post_vad_ms = Some(t.post_vad.as_millis() as u64);
+                let frames = t.post_vad.as_millis() as u64 / 10 + 1;
+                m.mel_frames = Some(frames);
+                m.expected_encoder_frames = Some(frames.div_ceil(8));
+            }
+            m.asr_ms = (!t.asr.is_zero()).then_some(t.asr.as_millis() as u64);
+            m.cleanup_ms = (!t.cleanup.is_zero()).then_some(t.cleanup.as_millis() as u64);
+        }
+    }
     pub fn tick_capture_limit(&mut self, now: Instant) {
         if !matches!(
             self.state(),
@@ -827,12 +870,12 @@ where
         let Some(uid) = self.policy.active_utterance_id() else {
             return;
         };
-        let remaining = Duration::from_secs(self.config.general.max_utterance_sec)
-            .saturating_sub(self.capture_elapsed(now));
+        let remaining =
+            Duration::from_secs(self.active_limit).saturating_sub(self.capture_elapsed(now));
         if remaining.is_zero() {
             self.stop_recording();
-        } else if self.config.general.max_utterance_sec > 15
-            && remaining <= Duration::from_secs(15)
+        } else if self.capture_elapsed(now)
+            >= Duration::from_secs(self.active_limit.saturating_sub(15).max(1))
             && self.warned_uid != Some(uid)
         {
             self.warned_uid = Some(uid);
@@ -1484,7 +1527,44 @@ where
         if self.recent_outcomes.len() >= MAX_RECENT_OUTCOMES {
             self.recent_outcomes.pop_back();
         }
+        if mode.is_some() {
+            if matches!(
+                outcome,
+                Outcome::MicUnavailable | Outcome::DeviceDisconnected
+            ) {
+                self.capture_unavailable = true;
+            } else if matches!(
+                outcome,
+                Outcome::PasteDispatched
+                    | Outcome::TypedDirectly
+                    | Outcome::CommandCopied
+                    | Outcome::NoSpeech
+            ) || self
+                .attempt_timing
+                .as_ref()
+                .is_some_and(|m| m.post_vad_ms.is_some())
+            {
+                self.capture_unavailable = false;
+            }
+        }
+        let reason = match outcome {
+            Outcome::TranscriptionFailed
+            | Outcome::CleanupFailed
+            | Outcome::CaptureFailed
+            | Outcome::AsrTimeout
+            | Outcome::AsrCrash
+            | Outcome::CudaUnavailable
+            | Outcome::MicUnavailable => self.last_failure,
+            Outcome::DeviceDisconnected => Some("capture"),
+            _ => None,
+        };
         self.recent_outcomes.push_front(RedactedOutcomeRecord {
+            timing: if mode.is_some() {
+                self.attempt_timing.take()
+            } else {
+                None
+            },
+            reason,
             utterance_id,
             mode,
             outcome,
@@ -1554,6 +1634,8 @@ where
                 sensitive,
             } => {
                 self.active_started_at = Some((utterance_id, mode, Instant::now()));
+                self.active_limit = self.config.general.max_utterance_sec;
+                self.attempt_timing = None;
                 let app_id = match destination {
                     TargetDestination::Window { app_id, .. } => Some(app_id),
                     _ => None,
@@ -2457,7 +2539,9 @@ where
                 ok_data_response(
                     self.policy.state(),
                     self.policy.active_utterance_id(),
-                    Some(json!({ "config": cfg_json, "path": path })),
+                    Some(
+                        json!({ "config": cfg_json, "path": path, "legacy_max_utterance_sec":self.legacy_limit }),
+                    ),
                 )
             }
             ControlRequestWire::ConfigSet { config } => {
@@ -2487,6 +2571,7 @@ where
                 self.learned_revoked.set(self.policy.active_utterance_id());
                 self.clear_learning();
                 self.config = parsed;
+                self.legacy_limit = None;
                 ok_data_response(
                     self.policy.state(),
                     self.policy.active_utterance_id(),
@@ -2797,6 +2882,73 @@ mod learning_integration_tests {
     }
     fn request(wire: ControlRequestWire) -> ControlRequest {
         ControlRequest::try_from(wire).unwrap()
+    }
+    #[test]
+    fn long_dictation_limits() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        for n in [5, 15, 16, 119, 120, 121, 600] {
+            d.config.general.max_utterance_sec = n;
+            assert_eq!(d.config.validate().is_ok(), n <= 120);
+            assert_eq!(d.config.apply_legacy_limit(), (n > 120).then_some(n));
+            assert_eq!(d.config.general.max_utterance_sec, n.min(120));
+            assert_eq!(d.config.general.idle_unload_sec, 600);
+            assert!(d.config.validate().is_ok());
+        }
+    }
+    #[test]
+    fn long_dictation_warning() {
+        for n in [5u64, 15, 16, 119, 120] {
+            let mut d = make(SqliteStore::open_in_memory().unwrap());
+            d.config.general.max_utterance_sec = n;
+            d.trigger_ptt_press();
+            let (id, _, t) = d.active_started_at.unwrap();
+            d.config.general.max_utterance_sec = 60;
+            assert_eq!(d.recording_limit() as u64, n);
+            let warning = t + Duration::from_secs(n.saturating_sub(15).max(1));
+            d.tick_capture_limit(warning - Duration::from_millis(1));
+            assert_eq!(d.warned_uid, None);
+            d.tick_capture_limit(warning);
+            assert_eq!(d.warned_uid, Some(id));
+            d.tick_capture_limit(t + Duration::from_secs(n));
+            assert_eq!(d.state(), State::Transcribing);
+        }
+    }
+    #[test]
+    fn long_dictation_diagnostics_follow_one_attempt() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.trigger_ptt_press();
+        let (id, _, start) = d.active_started_at.unwrap();
+        d.trigger_ptt_release();
+        d.mark_capture_end(start + Duration::from_millis(29500));
+        d.record_stage_timing(crate::pipeline::StageTiming {
+            post_vad: Duration::from_millis(27996),
+            asr: Duration::from_millis(149),
+            ..Default::default()
+        });
+        d.last_failure = Some("invalid_graph_output");
+        d.abort_from_pipeline(id, Outcome::TranscriptionFailed);
+        let entry = &d.recent_outcomes[0];
+        assert_eq!(entry.reason, Some("invalid_graph_output"));
+        let timing = entry.timing.as_ref().unwrap();
+        assert_eq!(timing.capture_ms, 29500);
+        assert_eq!(timing.mel_frames, Some(2800));
+        assert_eq!(timing.expected_encoder_frames, Some(350));
+        assert_eq!(timing.asr_ms, Some(149));
+        assert_eq!(timing.cleanup_ms, None);
+        dispatched(&mut d);
+        assert_eq!(d.recent_outcomes[0].reason, None);
+        assert_eq!(d.recent_outcomes[0].timing, None);
+    }
+    #[test]
+    fn long_dictation_health_after_recovery() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.worker_state = ("ready", "ready", 0);
+        d.last_failure = Some("capture");
+        d.capture_unavailable = true;
+        assert_eq!(d.passive_health()["capture"], "unavailable");
+        dispatched(&mut d);
+        assert_eq!(d.passive_health()["capture"], "ready");
+        assert_eq!(d.last_failure, Some("capture"));
     }
     fn dispatched(d: &mut Daemon) {
         dispatched_text(d, "a blue berry pie");

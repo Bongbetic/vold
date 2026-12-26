@@ -296,12 +296,22 @@ impl VoldConfig {
         Self::from_toml_str(&raw)
     }
 
+    // Only existing files get this compatibility treatment. New saves validate strictly.
+    pub fn apply_legacy_limit(&mut self) -> Option<u64> {
+        let n = self.general.max_utterance_sec;
+        if (121..=600).contains(&n) {
+            self.general.max_utterance_sec = 120;
+            Some(n)
+        } else {
+            None
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.general.ptt_key.trim().is_empty() {
             return Err("general.ptt_key must not be empty".into());
         }
-        if self.general.max_utterance_sec < 5 || self.general.max_utterance_sec > 600 {
-            return Err("general.max_utterance_sec must be between 5 and 600".into());
+        if self.general.max_utterance_sec < 5 || self.general.max_utterance_sec > 120 {
+            return Err("general.max_utterance_sec must be between 5 and 120".into());
         }
         if !(0.0..=1.0).contains(&self.asr.vad_threshold) || !self.asr.vad_threshold.is_finite() {
             return Err("asr.vad_threshold must be between 0.0 and 1.0".into());

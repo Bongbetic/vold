@@ -57,7 +57,8 @@ pub enum StageOutcome {
     AsrTimeout,
     CudaUnavailable,
     AsrCrashed,
-    AsrFailed,
+    AsrFailed(&'static str),
+    CaptureFailed(&'static str),
     CleanupFailed,
     CommandFailed(CommandFailure),
 }
@@ -273,14 +274,17 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         let started = Instant::now();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
         self.timing.asr = started.elapsed();
-        let result = result?;
+        let result = match result {
+            Ok(value) => value,
+            Err(_) => return Ok(StageOutcome::AsrFailed("asr_io")),
+        };
         let (id, text) = match result {
             AsrOutcome::Text { utterance_id, text } => (utterance_id, text),
             AsrOutcome::Cancelled => return Ok(StageOutcome::Cancelled),
             AsrOutcome::Timeout => return Ok(StageOutcome::AsrTimeout),
             AsrOutcome::CudaUnavailable => return Ok(StageOutcome::CudaUnavailable),
             AsrOutcome::Crashed => return Ok(StageOutcome::AsrCrashed),
-            AsrOutcome::Failed => return Ok(StageOutcome::AsrFailed),
+            AsrOutcome::Failed(reason) => return Ok(StageOutcome::AsrFailed(reason)),
         };
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);
@@ -384,14 +388,17 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
         let started = Instant::now();
         let result = self.asr.transcribe(lease, deadline, &cancel.cancelled);
         self.timing.asr = started.elapsed();
-        let result = result?;
+        let result = match result {
+            Ok(value) => value,
+            Err(_) => return Ok(StageOutcome::AsrFailed("asr_io")),
+        };
         let (id, instruction) = match result {
             AsrOutcome::Text { utterance_id, text } => (utterance_id, text),
             AsrOutcome::Cancelled => return Ok(StageOutcome::Cancelled),
             AsrOutcome::Timeout => return Ok(StageOutcome::AsrTimeout),
             AsrOutcome::CudaUnavailable => return Ok(StageOutcome::CudaUnavailable),
             AsrOutcome::Crashed => return Ok(StageOutcome::AsrCrashed),
-            AsrOutcome::Failed => return Ok(StageOutcome::AsrFailed),
+            AsrOutcome::Failed(reason) => return Ok(StageOutcome::AsrFailed(reason)),
         };
         if cancel.cancelled.load(Ordering::Acquire) {
             return Ok(StageOutcome::Cancelled);

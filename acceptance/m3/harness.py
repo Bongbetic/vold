@@ -178,7 +178,7 @@ let ms = Reducer.createInitialState();
 ms = Reducer.applyEvent(ms, { event: 'state_snapshot', state: 'LISTENING_PTT', mode: 'ptt', utterance_id: 1, profile: 'default', app_id: 'secret-app', sensitive: true, output: 'eDP-1' }, ['eDP-1'], Spec).model;
 if (ms.app_id !== null) throw new Error('sensitive app_id leak');
 
-// Ensure all 30 outcomes were exercised.
+// Ensure all outcomes were exercised.
 const allOutcomes = Object.keys(Spec.OUTCOMES);
 const missing = allOutcomes.filter(o => !outcomesSeen.has(o));
 if (missing.length > 0) throw new Error('missing outcomes in replay fixtures: ' + missing.join(','));

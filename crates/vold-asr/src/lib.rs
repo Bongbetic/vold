@@ -36,6 +36,10 @@ pub enum ProviderError {
     CudaInitFailed,
     CudaOom,
     Cancelled,
+    PcmRead,
+    InvalidInput,
+    InvalidOutput,
+    Graph,
     Failed,
 }
 impl ProviderError {
@@ -44,6 +48,10 @@ impl ProviderError {
             Self::CudaInitFailed => ("CUDA_INIT_FAILED", "CUDA provider unavailable"),
             Self::CudaOom => ("CUDA_OOM", "CUDA provider out of memory"),
             Self::Cancelled => ("ASR_FAILED", "ASR request cancelled"),
+            Self::PcmRead => ("PCM_READ_FAILED", "Could not read audio"),
+            Self::InvalidInput => ("INVALID_AUDIO", "Invalid audio features"),
+            Self::InvalidOutput => ("INVALID_GRAPH_OUTPUT", "Invalid model output"),
+            Self::Graph => ("GRAPH_FAILED", "Model execution failed"),
             Self::Failed => ("ASR_FAILED", "ASR provider failed"),
         }
     }
@@ -119,7 +127,9 @@ impl From<tdt::DecoderError> for ProviderError {
         match error {
             tdt::DecoderError::Cancelled => Self::Cancelled,
             tdt::DecoderError::CudaOom => Self::CudaOom,
-            _ => Self::Failed,
+            tdt::DecoderError::InvalidInput => Self::InvalidInput,
+            tdt::DecoderError::InvalidGraphOutput => Self::InvalidOutput,
+            tdt::DecoderError::GraphFailed => Self::Graph,
         }
     }
 }
@@ -430,7 +440,7 @@ fn start_request<A: Adapter>(
                 pcm.fill(0);
                 result
             }
-            Err(_) => Err(ProviderError::Failed),
+            Err(_) => Err(ProviderError::PcmRead),
         };
         let _ = tx.send(Event::Done(
             id,

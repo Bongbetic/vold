@@ -618,7 +618,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                     AsrControl::CudaUnavailable => StageOutcome::CudaUnavailable,
                     AsrControl::Timeout => StageOutcome::AsrTimeout,
                     AsrControl::Crashed => StageOutcome::AsrCrashed,
-                    _ => StageOutcome::AsrFailed,
+                    _ => StageOutcome::AsrFailed("warmup"),
                 },
             ));
         }
@@ -688,10 +688,21 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 self.clear_notice(id);
                 return Ok(StageOutcome::DeviceDisconnected);
             }
-            Err(_) => {
+            Err(error) => {
+                use crate::capture::{CaptureError, SourceError};
                 self.active = None;
                 self.clear_notice(id);
-                return Err(io::Error::other("capture failed"));
+                return Ok(match error {
+                    CaptureError::Source(SourceError::Cancelled) => StageOutcome::Cancelled,
+                    CaptureError::Source(SourceError::InvalidBuffer) => {
+                        StageOutcome::CaptureFailed("invalid_buffer")
+                    }
+                    CaptureError::Source(_) => StageOutcome::CaptureFailed("capture"),
+                    CaptureError::Storage(_) => StageOutcome::CaptureFailed("pcm_storage"),
+                    CaptureError::Vad(_) => StageOutcome::CaptureFailed("vad"),
+                    CaptureError::InvalidState => StageOutcome::CaptureFailed("capture_state"),
+                    CaptureError::NoSpeech => StageOutcome::NoSpeech,
+                });
             }
         };
         while self.asr_task.is_some() {
@@ -714,7 +725,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 AsrControl::CudaUnavailable => StageOutcome::CudaUnavailable,
                 AsrControl::Timeout => StageOutcome::AsrTimeout,
                 AsrControl::Crashed => StageOutcome::AsrCrashed,
-                _ => StageOutcome::AsrFailed,
+                _ => StageOutcome::AsrFailed("warmup"),
             });
         }
         let deadline = Deadline(

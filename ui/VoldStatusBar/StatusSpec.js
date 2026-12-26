@@ -31,7 +31,7 @@ var TRANSIENTS = {
   SPEECH_PAUSED: { copy: "Speech paused. Check V.O.L.D.", icon: "warning", accent: "#fa4d56", destination: "none", duration_ms: 5000 },
   CLEANUP_PAUSED: { copy: "Cleanup paused. Check V.O.L.D.", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 5000 },
   COLD_WARMUP: { copy: "Warming up...", icon: "info", accent: "#33b1ff", destination: "none", duration_ms: null },
-  MAX_UTTERANCE_WARNING: { copy: "15s remaining", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 2000 },
+  MAX_UTTERANCE_WARNING: { copy: "Recording limit approaching", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 2000 },
   BUSY: { copy: "Busy", icon: "warning", accent: "#f1c21b", destination: "none", duration_ms: 1500 }
 };
 
@@ -61,6 +61,9 @@ var OUTCOMES = {
   PRIVACY_NO_DIRECT_BACKEND: { copy: "Private typing unavailable. Discarded.", icon: "shield", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
   MIC_UNAVAILABLE: { copy: "Microphone unavailable.", icon: "error", accent: "#fa4d56", destination: "none", duration_ms: 3500 },
   DEVICE_DISCONNECTED: { copy: "Input device lost. Aborted.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 3500 },
+  TRANSCRIPTION_FAILED: { copy: "Transcription failed. Try again.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
+  CLEANUP_FAILED: { copy: "Formatting failed. Nothing sent.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
+  CAPTURE_FAILED: { copy: "Audio capture failed. Try again.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
   ASR_CRASH: { copy: "Speech engine crashed. Restarting.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
   ASR_TIMEOUT: { copy: "Speech engine timed out. Restarting.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4000 },
   CUDA_UNAVAILABLE: { copy: "GPU unavailable. Check CUDA.", icon: "error", accent: "#fa4d56", destination: "discarded", duration_ms: 4500 },

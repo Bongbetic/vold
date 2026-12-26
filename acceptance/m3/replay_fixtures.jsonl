@@ -40,3 +40,6 @@
 {"event":"utterance_completed","utterance_id":73,"outcome":"CUDA_UNAVAILABLE","destination":"discarded","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4500}
 {"event":"utterance_completed","utterance_id":74,"outcome":"LLM_UNAVAILABLE","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4500}
 {"event":"utterance_completed","utterance_id":null,"outcome":"NO_TARGET_WINDOW","destination":"none","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"DP-1","duration_ms":3000}
+{"event":"utterance_completed","utterance_id":75,"outcome":"TRANSCRIPTION_FAILED","destination":"discarded","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4000}
+{"event":"utterance_completed","utterance_id":76,"outcome":"CLEANUP_FAILED","destination":"discarded","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4000}
+{"event":"utterance_completed","utterance_id":77,"outcome":"CAPTURE_FAILED","destination":"discarded","fallback_used":false,"fallback_reason":null,"fallback_chunks":0,"total_chunks":1,"output":"eDP-1","duration_ms":4000}

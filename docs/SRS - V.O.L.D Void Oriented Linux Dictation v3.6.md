@@ -629,7 +629,7 @@ States: `IDLE`, `LISTENING_PTT`, `LISTENING_TOGGLE`, `LISTENING_CMD_DRAFT`, `LIS
 | `state: LISTENING_CMD_*` | `"Command"` *(+ mode)* | Terminal Icon + `#a56eff` | N/A | Active | `AT-11a`, `AT-11b` | 
 | `state: TRANSCRIBING / FORMATTING` | `"Processing..."` / `"Formatting 2/3..."` | Spinner + `#33b1ff` | N/A | Active | `AT-12`, `AT-29` | 
 | `transient: COLD_WARMUP` | `"Warming up..."` | Info Icon + `#33b1ff` | N/A | Until warm | `AT-19a` | 
-| `transient: MAX_UTTERANCE_WARNING` | `"15s remaining"` | Warning Icon + `#f1c21b` | N/A | `2,000 ms` | `AT-18b` | 
+| `transient: MAX_UTTERANCE_WARNING` | `"Recording limit approaching"` | Warning Icon + `#f1c21b` | N/A | `2,000 ms` | `AT-18b` |
 | `transient: BUSY` | `"Busy"` *(inline badge)* | Warning Icon + `#f1c21b` | Unchanged | `1,500 ms` | `AT-14` | 
 | `outcome: PASTE_DISPATCHED` | `"Text sent."` | Checkmark + `#42be65` | Active window (paste) | `1,200 ms` | `AT-01`, `AT-03` | 
 | `outcome: TYPED_DIRECTLY` | `"Typed directly."` | Checkmark + `#42be65` | Active window (keys) | `1,200 ms` | `AT-16a` | 
@@ -656,6 +656,9 @@ States: `IDLE`, `LISTENING_PTT`, `LISTENING_TOGGLE`, `LISTENING_CMD_DRAFT`, `LIS
 | `outcome: PRIVACY_NO_DIRECT_BACKEND` | `"Private typing unavailable. Discarded."` | Shield Icon + `#fa4d56` | Discarded | `4,000 ms` | `AT-05c` | 
 | `outcome: MIC_UNAVAILABLE` | `"Microphone unavailable."` | Error Icon + `#fa4d56` | None | `3,500 ms` | `AT-19b` | 
 | `outcome: DEVICE_DISCONNECTED` | `"Input device lost. Aborted."` | Error Icon + `#fa4d56` | Discarded | `3,500 ms` | `AT-19c` | 
+| `outcome: TRANSCRIPTION_FAILED` | `"Transcription failed. Try again."` | Error Icon + `#fa4d56` | Discarded | `4,000 ms` | Recoverable request failure |
+| `outcome: CLEANUP_FAILED` | `"Formatting failed. Nothing sent."` | Error Icon + `#fa4d56` | Discarded | `4,000 ms` | Recoverable request failure |
+| `outcome: CAPTURE_FAILED` | `"Audio capture failed. Try again."` | Error Icon + `#fa4d56` | Discarded | `4,000 ms` | Recoverable request failure |
 | `outcome: ASR_CRASH` | `"Speech engine crashed. Restarting."` | Error Icon + `#fa4d56` | Discarded | `4,000 ms` | `AT-20a` | 
 | `outcome: ASR_TIMEOUT` | `"Speech engine timed out. Restarting."` | Error Icon + `#fa4d56` | Discarded | `4,000 ms` | `AT-49` | 
 | `outcome: CUDA_UNAVAILABLE` | `"GPU unavailable. Check CUDA."` | Error Icon + `#fa4d56` | Discarded | `4,500 ms` | `AT-20b` | 
@@ -810,7 +813,7 @@ Every key below has a requirement that defines its effect. `max_vram_mb` and `ma
 [general]
 ptt_key = "KEY_F13"                           # Sole default; use keyd on laptops without F13
 ptt_device_match = "keyd virtual keyboard"    # Glob or exact evdev device name; "*" = any keyboard. No match -> REQ-OPS-05
-max_utterance_sec = 120                       # REQ-CAP-03
+max_utterance_sec = 120                       # REQ-CAP-03, 5–120 seconds
 idle_unload_sec = 600                         # REQ-OPS-01
 history_enabled = false                       # Normative default: disabled
 

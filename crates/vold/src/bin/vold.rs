@@ -195,9 +195,8 @@ fn map_start_outcome(outcome: vold::pipeline::StartOutcome) -> vold_contract::Ou
         StartOutcome::MicUnavailable => Outcome::MicUnavailable,
         StartOutcome::CudaUnavailable => Outcome::CudaUnavailable,
         StartOutcome::AsrTimeout => Outcome::AsrTimeout,
-        StartOutcome::AsrCrashed | StartOutcome::AsrFailed | StartOutcome::Busy => {
-            Outcome::AsrCrash
-        }
+        StartOutcome::AsrCrashed => Outcome::AsrCrash,
+        StartOutcome::AsrFailed | StartOutcome::Busy => Outcome::TranscriptionFailed,
         StartOutcome::Recording => Outcome::NoSpeech,
     }
 }
@@ -212,9 +211,10 @@ fn map_stage_outcome(outcome: &vold::pipeline::StageOutcome) -> vold_contract::O
         StageOutcome::DeviceDisconnected => Outcome::DeviceDisconnected,
         StageOutcome::AsrTimeout => Outcome::AsrTimeout,
         StageOutcome::CudaUnavailable => Outcome::CudaUnavailable,
-        StageOutcome::AsrCrashed | StageOutcome::AsrFailed | StageOutcome::CleanupFailed => {
-            Outcome::AsrCrash
-        }
+        StageOutcome::AsrCrashed => Outcome::AsrCrash,
+        StageOutcome::AsrFailed(_) => Outcome::TranscriptionFailed,
+        StageOutcome::CaptureFailed(_) => Outcome::CaptureFailed,
+        StageOutcome::CleanupFailed => Outcome::CleanupFailed,
         StageOutcome::Cancelled => Outcome::Cancelled,
         StageOutcome::CommandFailed(CommandFailure::Timeout) => Outcome::CommandTimeout,
         StageOutcome::CommandFailed(CommandFailure::Unavailable) => Outcome::LlmUnavailable,
@@ -314,7 +314,8 @@ fn settle_lost_worker<C, T, E>(
     E: vold::ipc::EventSink,
 {
     if let Some(uid) = lost_worker_utterance(worker, daemon.policy.active_utterance_id()) {
-        daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
+        daemon.last_failure = Some("pipeline_lost");
+        daemon.abort_from_pipeline(uid, vold_contract::Outcome::TranscriptionFailed);
     }
 }
 
@@ -330,13 +331,18 @@ fn restore_open_recovery<T>(
 fn handle_unavailable_capture<C, T, E>(
     daemon: &mut vold::daemon::DesktopDaemon<C, T, E>,
     uid: u64,
-    _worker_pending: bool,
+    worker_pending: bool,
 ) where
     C: vold::delivery::ClipboardAdapter,
     T: vold::delivery::DirectTyper,
     E: vold::ipc::EventSink,
 {
-    daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
+    daemon.last_failure = Some(if worker_pending {
+        "asr_busy"
+    } else {
+        "pipeline_unavailable"
+    });
+    daemon.abort_from_pipeline(uid, vold_contract::Outcome::TranscriptionFailed);
 }
 
 #[cfg(feature = "native-capture")]
@@ -611,7 +617,13 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
         return Err("DATA_CONTROL_UNAVAILABLE".into());
     }
 
-    let config = VoldConfig::load_or_default(&config_path)?;
+    let mut config = VoldConfig::load_or_default(&config_path)?;
+    let legacy_limit = config.apply_legacy_limit();
+    if legacy_limit.is_some() {
+        eprintln!(
+            "Recording limit reduced to 120 seconds for this session. Update Settings to save it."
+        );
+    }
     config.validate()?;
     ensure_private_dir(&runtime_dir).map_err(|e| e.to_string())?;
     ensure_private_dir(&data_dir).map_err(|e| e.to_string())?;
@@ -653,6 +665,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut daemon = DesktopDaemon::new(config, session, clipboard, typer, events, store)
         .map_err(|e| e.to_string())?;
     daemon.set_config_path(config_path);
+    daemon.legacy_limit = legacy_limit;
 
     SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: `handle_shutdown_signal` only stores to an `AtomicBool`.
@@ -1042,6 +1055,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                 Instant::now()
                                     + Duration::from_millis(daemon.config.asr.warmup_timeout_ms),
                             );
+                            p.source_mut().set_limit(daemon.recording_limit());
                             match p.start(uid, dl) {
                                 Ok(StartOutcome::Recording) => {
                                     for notice in p.take_notices() {
@@ -1069,6 +1083,8 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                         StartOutcome::MicUnavailable => "capture",
                                         StartOutcome::CudaUnavailable => "cuda",
                                         StartOutcome::AsrTimeout => "asr_timeout",
+                                        StartOutcome::Busy => "asr_busy",
+                                        StartOutcome::AsrFailed => "warmup",
                                         _ => "asr_crash",
                                     });
                                     daemon.abort_from_pipeline(uid, map_start_outcome(other));
@@ -1110,7 +1126,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     cur_uid.filter(|_| active_capture_uid != cur_uid && worker_uid != cur_uid)
                 {
                     daemon.last_failure = Some("capture");
-                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::NoSpeech);
+                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::CaptureFailed);
                 }
                 if let (Some(uid), Some(token)) = (active_capture_uid, cancel_token.clone()) {
                     if cur_uid == Some(uid) {
@@ -1144,6 +1160,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     seconds.saturating_mul(cfg.transcribe_timeout_per_audio_sec_ms),
                                 )
                                 .saturating_add(12000);
+                            daemon.mark_capture_end(Instant::now());
                             worker_started = Some(Instant::now());
                             watchdog = Instant::now().checked_add(Duration::from_millis(limit));
                             expired_at = None;
@@ -1163,7 +1180,7 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     Mode::CommandDraft => p.finish_command(uid, None, &token),
                                     Mode::Ptt | Mode::Toggle => p.finish_dictation(uid, &token),
                                 }
-                                .unwrap_or(StageOutcome::AsrFailed);
+                                .unwrap_or(StageOutcome::AsrFailed("pipeline_io"));
                                 let category = match &outcome {
                                     StageOutcome::AsrCrashed => "crash",
                                     StageOutcome::AsrTimeout => "timeout",
@@ -1238,6 +1255,11 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                             reset_pending = false;
                         }
                         recovery_snapshot = Some(res.pipeline.recovery_snapshot());
+                        if is_current {
+                            if let Some(t) = res.pipeline.stage_timing() {
+                                daemon.record_stage_timing(t);
+                            }
+                        }
                         pipeline_slot = Some(res.pipeline);
                         cancel_token = None;
                         if is_current {
@@ -1285,6 +1307,8 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                         StageOutcome::AsrCrashed => Some("asr_crash"),
                                         StageOutcome::CleanupFailed => Some("cleanup"),
                                         StageOutcome::CommandFailed(_) => Some("command"),
+                                        StageOutcome::AsrFailed(reason)
+                                        | StageOutcome::CaptureFailed(reason) => Some(*reason),
                                         _ => Some("transcription"),
                                     };
                                     daemon.abort_from_pipeline(
@@ -1346,10 +1370,13 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 if let Some((uid, term)) = p.take_terminal() {
                     active_capture_uid = None;
                     cancel_token = None;
-                    daemon.last_failure = Some(match term {
+                    daemon.last_failure = Some(match &term {
                         StageOutcome::CudaUnavailable => "cuda",
                         StageOutcome::AsrTimeout => "asr_timeout",
                         StageOutcome::DeviceDisconnected => "capture",
+                        StageOutcome::AsrFailed(reason) | StageOutcome::CaptureFailed(reason) => {
+                            reason
+                        }
                         _ => "asr_crash",
                     });
                     daemon.abort_from_pipeline(uid, map_stage_outcome(&term));
@@ -1367,7 +1394,8 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                 active_capture_uid = None;
                 cancel_token = None;
                 if let Some(uid) = daemon.policy.active_utterance_id() {
-                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::AsrCrash);
+                    daemon.last_failure = Some("pipeline_io");
+                    daemon.abort_from_pipeline(uid, vold_contract::Outcome::TranscriptionFailed);
                 }
             }
         }
@@ -1625,6 +1653,23 @@ mod dispatch_tests {
         }
     }
 
+    #[cfg(feature = "native-capture")]
+    #[test]
+    fn long_dictation_recoverable_failure() {
+        use vold::pipeline::{StageOutcome, StartOutcome};
+        use vold_contract::Outcome;
+        for outcome in [
+            map_start_outcome(StartOutcome::Busy),
+            map_stage_outcome(&StageOutcome::AsrFailed("transcription")),
+            map_stage_outcome(&StageOutcome::CleanupFailed),
+        ] {
+            assert_ne!(outcome, Outcome::AsrCrash);
+        }
+        assert_eq!(
+            map_stage_outcome(&StageOutcome::AsrCrashed),
+            Outcome::AsrCrash
+        );
+    }
     #[cfg(feature = "native-capture")]
     #[test]
     fn disconnected_inference_settles_only_its_matching_active_utterance() {

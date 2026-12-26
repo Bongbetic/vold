@@ -327,6 +327,11 @@ impl PipeWireSource {
         }
     }
 
+    pub fn set_limit(&mut self, seconds: u32) {
+        if self.attempt.is_none() {
+            self.max_seconds = seconds;
+        }
+    }
     pub fn has_started(&mut self) -> bool {
         self.update();
         self.attempt

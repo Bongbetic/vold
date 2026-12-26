@@ -131,7 +131,7 @@ pub enum AsrOutcome {
     Cancelled,
     Timeout,
     CudaUnavailable,
-    Failed,
+    Failed(&'static str),
     Crashed,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,7 +591,7 @@ impl AsrSession {
             return Ok(AsrOutcome::Cancelled);
         }
         let Some(path) = lease.worker_path().to_str() else {
-            return Ok(AsrOutcome::Failed);
+            return Ok(AsrOutcome::Failed("pcm_path"));
         };
         if self
             .send(
@@ -752,7 +752,16 @@ impl AsrSession {
                         {
                             AsrOutcome::CudaUnavailable
                         }
-                        AsrResponse::Error { .. } => AsrOutcome::Failed,
+                        AsrResponse::Error { code, .. } => {
+                            AsrOutcome::Failed(match code.as_str() {
+                                "BUSY" => "asr_busy",
+                                "PCM_READ_FAILED" => "pcm_read",
+                                "INVALID_AUDIO" => "invalid_audio",
+                                "INVALID_GRAPH_OUTPUT" => "invalid_graph_output",
+                                "GRAPH_FAILED" => "graph_failed",
+                                _ => "transcription",
+                            })
+                        }
                     });
                 }
                 Ok(_) => {

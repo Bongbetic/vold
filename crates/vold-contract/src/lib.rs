@@ -156,6 +156,9 @@ protocol_enum!(Outcome {
     PrivacyNoDirectBackend,
     MicUnavailable,
     DeviceDisconnected,
+    TranscriptionFailed,
+    CleanupFailed,
+    CaptureFailed,
     AsrCrash,
     AsrTimeout,
     CudaUnavailable,
@@ -782,6 +785,9 @@ impl Outcome {
             | RecoveryBlockedRichClipboard
             | FocusChangedDiscarded
             | PrivacyNoDirectBackend
+            | TranscriptionFailed
+            | CleanupFailed
+            | CaptureFailed
             | AsrCrash
             | AsrTimeout => (Discarded, 4000),
             PartialTypingAborted => (PartialKeys, 4500),

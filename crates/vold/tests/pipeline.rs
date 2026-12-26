@@ -166,6 +166,63 @@ fn crash_breaker_counts_five_exits_within_the_rolling_minute() {
 }
 
 #[test]
+fn long_dictation_worker_errors_are_redacted_and_reusable() {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use vold::{
+        capture::PcmStore,
+        supervision::{AsrOutcome, AsrSession, Deadline},
+    };
+    let root = home();
+    let store = PcmStore::open(&root).unwrap();
+    store.sweep().unwrap();
+    let (parent, worker) = UnixStream::pair().unwrap();
+    let input: std::os::fd::OwnedFd = worker.try_clone().unwrap().into();
+    let output: std::os::fd::OwnedFd = worker.into();
+    let child=Command::new("/bin/sh").arg("-c").arg(r#"
+        id=0
+        for code in BUSY INVALID_GRAPH_OUTPUT private-marker; do
+            IFS= read -r request || exit 1
+            id=$((id+1))
+            printf '{"status":"error","utterance_id":%s,"code":"%s","message":"private-detail"}\n' "$id" "$code"
+        done
+        IFS= read -r request
+        echo '{"status":"ok","utterance_id":4,"text":"result","latency_ms":2}'
+        IFS= read -r stop
+    "#).stdin(std::process::Stdio::from(input)).stdout(std::process::Stdio::from(output)).spawn().unwrap();
+    let mut session = AsrSession::new(child, parent);
+    for (id, expected) in [
+        (1, AsrOutcome::Failed("asr_busy")),
+        (2, AsrOutcome::Failed("invalid_graph_output")),
+        (3, AsrOutcome::Failed("transcription")),
+        (
+            4,
+            AsrOutcome::Text {
+                utterance_id: 4,
+                text: "result".into(),
+            },
+        ),
+    ] {
+        let lease = store.create(id, &[1, 2], Duration::from_secs(1)).unwrap();
+        let path = lease.worker_path().to_owned();
+        let outcome = session
+            .transcribe(
+                lease,
+                Deadline(Instant::now() + Duration::from_secs(2)),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert!(!path.exists());
+    }
+    session.terminate().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn asr_owned_process_transcribes_and_scrubs_pcm() {
     use std::{
         os::unix::net::UnixStream,

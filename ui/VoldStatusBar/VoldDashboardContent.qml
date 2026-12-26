@@ -33,6 +33,7 @@ Rectangle {
     property string vramText: "—"
     property string gpuName: "Unavailable"
     property var outcomesList: []
+    property bool legacyLimit: false
     property var dictEntries: []
     property var snippetEntries: []
     property string dictFilter: ""
@@ -104,7 +105,7 @@ Rectangle {
     readonly property string failureCopy: {
         if (!healthData) return "Unknown";
         if (!healthData.last_failure) return "None this session";
-        return ({empty_transcript:"No transcription returned",no_speech:"No speech detected",capture:"Audio input unavailable",session:"Lost desktop connection",asr_timeout:"Speech engine timed out",asr_crash:"Speech engine stopped",cuda:"GPU unavailable",cleanup:"Formatting failed",command:"Command failed",typing:"Typing interrupted",clipboard:"Could not publish clipboard"})[healthData.last_failure] || "Processing interrupted";
+        return ({transcription:"Transcription failed",asr_busy:"Speech engine busy",pipeline_unavailable:"Processing unavailable",pipeline_lost:"Processing stopped",pipeline_io:"Processing interrupted",asr_io:"Speech worker communication failed",warmup:"Speech engine warm-up failed",invalid_graph_output:"Invalid speech model output",invalid_audio:"Invalid audio features",graph_failed:"Speech model execution failed",pcm_path:"Audio path unavailable",pcm_storage:"Could not store temporary audio",pcm_read:"Could not read temporary audio",vad:"Speech detection failed",invalid_buffer:"Invalid audio buffer",capture_state:"Recording interrupted",inference_timeout:"Processing timed out",empty_transcript:"No transcription returned",no_speech:"No speech detected",capture:"Audio input unavailable",session:"Lost desktop connection",asr_timeout:"Speech engine timed out",asr_crash:"Speech engine stopped",cuda:"GPU unavailable",cleanup:"Formatting failed",command:"Command failed",typing:"Typing interrupted",clipboard:"Could not publish clipboard"})[healthData.last_failure] || "Processing interrupted";
     }
     readonly property var teachResult: {
         var code = healthData ? healthData.last_teach : null;
@@ -126,7 +127,7 @@ Rectangle {
     function modeLabel(value) { return ({ptt:"Push to talk",toggle:"Toggle",command_draft:"Draft",command_clip:"Clipboard"})[String(value).toLowerCase()] || ""; }
     function outcomeCopy(item) {
         var spec = Spec.lookupOutcome(item.outcome);
-        if (item.outcome === "ASR_CRASH") return "Processing interrupted";
+        if (item.reason === "asr_busy") return "Speech engine busy. Try again.";
         if (item.fallback_used && item.outcome === "PASTE_DISPATCHED") return "Text sent with local rules";
         return spec ? spec.copy : "Outcome unavailable";
     }
@@ -209,6 +210,11 @@ Rectangle {
 
     function saveConfig() {
         if (!root.cfg || cfgSetProc.running) return;
+        var limit = root.cfg.general.max_utterance_sec;
+        if (!Number.isInteger(limit) || limit < 5 || limit > 120) {
+            root.showToast("Choose a recording limit of 5–120 seconds.", "#fa4d56");
+            return;
+        }
         cfgSetProc.command = [
             "sh", "-c",
             "printf '%s' \"$1\" | voldctl config set --stdin",
@@ -749,6 +755,7 @@ Rectangle {
                     var p = JSON.parse(text);
                     if (p && p.data && p.data.config && typeof p.data.config === "object" && !Array.isArray(p.data.config)) {
                         root.cfg = p.data.config;
+                        root.legacyLimit = p.data.legacy_max_utterance_sec > 120;
                         root.cfgPath = p.data.path || "~/.config/vold/config.toml";
                         root.reducedMotion = Boolean(root.cfg.ui && root.cfg.ui.reduced_motion);
                         root.cfgVersion++;
@@ -776,6 +783,7 @@ Rectangle {
                     var p = JSON.parse(text);
                     if (p && p.ok && cfgSetProc.command[4] === JSON.stringify(root.cfg)) {
                         root.dirty = false;
+                        root.legacyLimit = false;
                         root.showToast("Settings saved. Restart to apply.", "#42be65");
                         if (root.isDisruptiveActionAllowed()) root.restartService();
                     } else {
@@ -1452,13 +1460,13 @@ Rectangle {
                                     text: root.cfg ? root.cfg.general.ptt_device_match : ""
                                     onTextEdited: root.updateCfg(c => { c.general.ptt_device_match = text; })
                                 }
-                                Text { text: "MAX UTTERANCE (sec) / IDLE UNLOAD (sec)"; color: "#8d8d8d"; font.pixelSize: 10 }
+                                Text { text: root.legacyLimit ? "LIMIT REDUCED TO 120s / IDLE UNLOAD (sec)" : "MAX UTTERANCE (5–120s) / IDLE UNLOAD (sec)"; color: "#8d8d8d"; font.pixelSize: 10 }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 8
                                     CarbonInput {
                                         Layout.fillWidth: true
                                         text: root.cfg ? String(root.cfg.general.max_utterance_sec) : "120"
-                                        onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { c.general.max_utterance_sec = n; }); }
+                                        onTextEdited: { var n = /^\d+$/.test(text) ? Number(text) : 0; root.updateCfg(c => { c.general.max_utterance_sec = n; }); }
                                     }
                                     CarbonInput {
                                         Layout.fillWidth: true

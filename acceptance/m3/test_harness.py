@@ -25,7 +25,7 @@ class M3HarnessTests(unittest.TestCase):
     def test_replay_passes_all_36_srs_rows(self):
         out = harness.verify_replay()
         self.assertTrue(out['ok'])
-        self.assertEqual(out['outcomes'], 30)
+        self.assertEqual(out['outcomes'], 33)
         self.assertEqual(out['transients'], 5)
         self.assertTrue(out['warmupClearedByComplete'])
 
