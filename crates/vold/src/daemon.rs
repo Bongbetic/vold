@@ -515,79 +515,148 @@ struct LearningCandidate {
     created_at: Instant,
 }
 
-/// Extract a single unambiguous substitution surrounded by unchanged words.
+/// Fail closed if the selected passage cannot be aligned without guessing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CorrectionError {
     Ambiguous,
     Unsupported,
 }
 
-fn correction_phrase(original: &str, selected: &str) -> Result<(String, String), CorrectionError> {
+#[derive(Debug, PartialEq, Eq)]
+struct Edit {
+    old: std::ops::Range<usize>,
+    new: std::ops::Range<usize>,
+}
+
+// Only look for the next shared word within the allowed replacement length.
+// Match from both ends below to reject competing boundaries, even around repeats.
+// This keeps a large selection linear in length and stores only the changed spans.
+fn edit_spans(old: &[String], new: &[String]) -> Result<Vec<Edit>, CorrectionError> {
+    let mut edits = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if i == 0 || j == 0 {
+            return Err(CorrectionError::Ambiguous);
+        }
+        if edits.len() == crate::store::MAX_TEACH_EDITS {
+            return Err(CorrectionError::Unsupported);
+        }
+        let a = &old[i..old.len().min(i + 9)];
+        let b = &new[j..new.len().min(j + 9)];
+        let (Some(x), Some(y)) = (
+            a.iter().position(|w| b.contains(w)),
+            b.iter().position(|w| a.contains(w)),
+        ) else {
+            return Err(if a.len() == 9 || b.len() == 9 {
+                CorrectionError::Unsupported
+            } else {
+                CorrectionError::Ambiguous
+            });
+        };
+        if x == 0 || y == 0 || a[x] != b[y] || a[x].is_empty() || old[i - 1].is_empty() {
+            return Err(CorrectionError::Ambiguous);
+        }
+        edits.push(Edit {
+            old: i..i + x,
+            new: j..j + y,
+        });
+        i += x;
+        j += y;
+    }
+    if i != old.len() || j != new.len() || edits.is_empty() {
+        return Err(CorrectionError::Ambiguous);
+    }
+    Ok(edits)
+}
+
+fn correction_phrases(
+    original: &str,
+    selected: &str,
+) -> Result<Vec<(String, String)>, CorrectionError> {
     let old: Vec<&str> = original.split_whitespace().collect();
     let new: Vec<&str> = selected.split_whitespace().collect();
-    let alignment_key = |word: &str| -> String {
-        word.nfkc()
-            .flat_map(char::to_lowercase)
-            .filter(|c| c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(*c))
+    // Ignore cosmetic punctuation and capitalization of the outside anchors.
+    // Inside the passage a case change can itself be a lesson.
+    fn keys(words: &[&str]) -> Vec<String> {
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                let token: String = word
+                    .trim_matches(|c: char| {
+                        !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c)
+                    })
+                    .nfkc()
+                    .collect();
+                if i == 0 || i + 1 == words.len() {
+                    token.to_lowercase()
+                } else {
+                    token
+                }
+            })
             .collect()
-    };
-    let old_keys: Vec<_> = old.iter().map(|word| alignment_key(word)).collect();
-    let new_keys: Vec<_> = new.iter().map(|word| alignment_key(word)).collect();
-    // Preserve a single intentional change of case when the words otherwise match.
-    let (old_keys, new_keys) = if old_keys == new_keys {
-        (
-            old.iter().map(|s| s.to_string()).collect(),
-            new.iter().map(|s| s.to_string()).collect(),
-        )
-    } else {
-        (old_keys, new_keys)
-    };
-    let prefix = old_keys
-        .iter()
-        .zip(&new_keys)
-        .take_while(|(a, b)| a == b)
-        .count();
-    if prefix == 0 {
+    }
+    let mut old_keys = keys(&old);
+    let mut new_keys = keys(&new);
+    let edits = edit_spans(&old_keys, &new_keys)?;
+    let first = &edits[0];
+    let last = edits.last().expect("at least one edit");
+    // A common word like "the" can still be part of a unique unchanged run.
+    let left = &old_keys[first.old.start.saturating_sub(8)..first.old.start];
+    let right = &old_keys[last.old.end..old_keys.len().min(last.old.end + 8)];
+    for context in [left, right] {
+        if !context.iter().any(|w| w.chars().any(char::is_alphanumeric))
+            || [&old_keys, &new_keys].iter().any(|keys| {
+                keys.windows(context.len())
+                    .filter(|w| *w == context)
+                    .take(2)
+                    .count()
+                    != 1
+            })
+        {
+            return Err(CorrectionError::Ambiguous);
+        }
+    }
+    old_keys.reverse();
+    new_keys.reverse();
+    let backwards = edit_spans(&old_keys, &new_keys)?;
+    if edits.len() != backwards.len()
+        || edits.iter().zip(backwards.iter().rev()).any(|(f, b)| {
+            f.old != (old.len() - b.old.end..old.len() - b.old.start)
+                || f.new != (new.len() - b.new.end..new.len() - b.new.start)
+        })
+    {
         return Err(CorrectionError::Ambiguous);
     }
-    let suffix = old_keys[prefix..]
-        .iter()
-        .rev()
-        .zip(new_keys[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    if suffix == 0 {
-        return Err(CorrectionError::Ambiguous);
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for edit in edits {
+        let (spoken, replacement) = phrase_pair(&old[edit.old], &new[edit.new])?;
+        let key = crate::store::normalize_key(&spoken).map_err(|_| CorrectionError::Unsupported)?;
+        if let Some((prior, value)) = pairs
+            .iter()
+            .find(|(src, _)| crate::store::normalize_key(src).ok().as_ref() == Some(&key))
+        {
+            if value != &replacement || prior != &spoken {
+                return Err(CorrectionError::Ambiguous);
+            }
+        } else {
+            pairs.push((spoken, replacement));
+        }
     }
-    let a = &old[prefix..old.len() - suffix];
-    let b = &new[prefix..new.len() - suffix];
-    if a.is_empty()
-        || b.is_empty()
-        || a.len() > 8
-        || b.len() > 8
-        || a.iter()
-            .chain(b)
-            .any(|word| crate::store::sqlite::normalize_key(word).is_err())
+    Ok(pairs)
+}
+
+fn phrase_pair(a: &[&str], b: &[&str]) -> Result<(String, String), CorrectionError> {
+    if a.iter()
+        .chain(b)
+        .any(|word| crate::store::normalize_key(word).is_err())
     {
         return Err(CorrectionError::Unsupported);
-    }
-    // A shared word inside the changed spans makes a multi-edit interpretation possible.
-    if a.iter().any(|word| b.contains(word)) {
-        return Err(CorrectionError::Ambiguous);
-    }
-    let left = old[prefix - 1];
-    let right = old[old.len() - suffix];
-    if !left.chars().any(char::is_alphanumeric) || !right.chars().any(char::is_alphanumeric) {
-        return Err(CorrectionError::Ambiguous);
-    }
-    let left_key = old_keys[prefix - 1].clone();
-    let right_key = old_keys[old.len() - suffix].clone();
-    if old_keys.iter().filter(|word| **word == left_key).count() != 1
-        || new_keys.iter().filter(|word| **word == left_key).count() != 1
-        || old_keys.iter().filter(|word| **word == right_key).count() != 1
-        || new_keys.iter().filter(|word| **word == right_key).count() != 1
-    {
-        return Err(CorrectionError::Ambiguous);
     }
     let spoken = a.join(" ");
     let replacement = b.join(" ");
@@ -1139,14 +1208,14 @@ where
                 "Use Dictionary for this correction",
             );
         }
-        let (spoken, replacement) = match correction_phrase(&candidate.text, selection) {
-            Ok(pair) => pair,
+        let pairs = match correction_phrases(&candidate.text, selection) {
+            Ok(pairs) => pairs,
             Err(CorrectionError::Ambiguous) => {
                 self.last_teach = Some("ambiguous");
                 return err_response(
                     "LEARN_AMBIGUOUS",
                     ExitCode::General,
-                    "Correction is ambiguous; use Dictionary",
+                    "Could not separate the edits in the selected passage",
                 );
             }
             Err(CorrectionError::Unsupported) => {
@@ -1170,9 +1239,8 @@ where
                 "Teach handling timed out",
             );
         }
-        if let Err(error) = self.store.teach_phrase(
-            &spoken,
-            &replacement,
+        if let Err(error) = self.store.teach_phrases(
+            &pairs,
             Instant::now() + deadline.saturating_duration_since(now()),
         ) {
             if matches!(error, crate::store::StoreError::InvalidInput) {
@@ -1192,7 +1260,11 @@ where
         }
         self.learned_revoked.set(self.policy.active_utterance_id());
         self.last_teach = Some("saved");
-        ok_response(self.policy.state(), None)
+        ok_data_response(
+            self.policy.state(),
+            None,
+            (pairs.len() > 1).then(|| json!({"saved_count":pairs.len()})),
+        )
     }
 
     pub fn clear_learning(&mut self) {
@@ -2510,46 +2582,81 @@ where
 
 #[cfg(test)]
 mod correction_phrase_tests {
-    use super::{correction_phrase, CorrectionError};
+    use super::{correction_phrases, CorrectionError};
+
+    #[test]
+    fn mixed_case_and_word_edits_preserve_both_corrections() {
+        assert_eq!(
+            correction_phrases(
+                "Use linux and open the cash directory.",
+                "Use Linux and open the cache directory."
+            ),
+            Ok(vec![
+                ("linux".into(), "Linux".into()),
+                ("cash".into(), "cache".into())
+            ])
+        );
+        assert_eq!(
+            correction_phrases(
+                "start blue berry near pine tree and end",
+                "start blueberry near green pinecone and end"
+            ),
+            Ok(vec![
+                ("blue berry".into(), "blueberry".into()),
+                ("pine tree".into(), "green pinecone".into())
+            ])
+        );
+        let a = "first a then b then c then d then e then f then g then h last";
+        let b = "first aa then bb then cc then dd then ee then ff then gg then hh last";
+        assert_eq!(correction_phrases(a, b).unwrap().len(), 8);
+        assert!(correction_phrases(&format!("{a} i stop"), &format!("{b} ii stop")).is_err());
+    }
 
     #[test]
     fn extracts_only_bounded_unambiguous_substitutions() {
         assert_eq!(
-            correction_phrase("a cafe\u{301}, pie", "a Cafe\u{301}, pie"),
-            Ok(("cafe\u{301}".into(), "Cafe\u{301}".into()))
+            correction_phrases("a cafe\u{301}, pie", "a Cafe\u{301}, pie"),
+            Ok(vec![("cafe\u{301}".into(), "Cafe\u{301}".into())])
         );
         assert_eq!(
-            correction_phrase("a blue berry, pie", "a BlueBerry, pie"),
-            Ok(("blue berry".into(), "BlueBerry".into()))
+            correction_phrases("a blue berry, pie", "a BlueBerry, pie"),
+            Ok(vec![("blue berry".into(), "BlueBerry".into())])
         );
         assert_eq!(
-            correction_phrase("a blue berry pie", "a blueberry pie"),
-            Ok(("blue berry".into(), "blueberry".into()))
+            correction_phrases("a blue berry pie", "a blueberry pie"),
+            Ok(vec![("blue berry".into(), "blueberry".into())])
+        );
+        // Two independently aligned occurrences teach the same rule once.
+        assert_eq!(
+            correction_phrases("a x q x z", "a y q y z"),
+            Ok(vec![("x".into(), "y".into())])
         );
         for (a, b) in [
+            ("a x q x z", "a y q p z"),
+            ("a x y z", "a y x z"),
+            ("a x x z", "a x z"),
             ("blue berry pie", "blueberry pie"),
             ("a blue berry", "a blueberry"),
             ("a blue berry pie", "a blue berry pie"),
             ("a x a y z", "a q a r z"),
-            ("a x q x z", "a y q y z"),
             ("a x a z", "a y a z"),
         ] {
             assert_eq!(
-                correction_phrase(a, b),
+                correction_phrases(a, b),
                 Err(CorrectionError::Ambiguous),
                 "{a:?} -> {b:?}"
             );
         }
         assert_eq!(
-            correction_phrase("left color word right", "left ! right"),
+            correction_phrases("left color word right", "left ! right"),
             Err(CorrectionError::Unsupported)
         );
         assert_eq!(
-            correction_phrase(&format!("a {} z", "x".repeat(129)), "a y z"),
+            correction_phrases(&format!("a {} z", "x".repeat(129)), "a y z"),
             Err(CorrectionError::Unsupported)
         );
         assert_eq!(
-            correction_phrase("a one two three four five six seven eight nine z", "a y z"),
+            correction_phrases("a one two three four five six seven eight nine z", "a y z"),
             Err(CorrectionError::Unsupported)
         );
     }
@@ -3228,6 +3335,108 @@ mod learning_integration_tests {
             d.clipboard.ignore_max = true;
             assert_eq!(ok(d.learn_with_focus(|_, _| true)), accepted, "size {size}");
         }
+    }
+
+    #[test]
+    fn teach_several_corrections_reapply_and_undo_together_after_restart() {
+        let dir = std::env::temp_dir().join(format!("vold-teach-group-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let mut d = make(SqliteStore::open(&path).unwrap());
+        d.store.learn_phrase("cash", "old").unwrap();
+        dispatched_text(
+            &mut d,
+            "Please open the cash folder and bring blue berry muffins today.",
+        );
+        d.clipboard.selection =
+            b"Please open the cache folder and bring blueberry muffins today.".to_vec();
+        let reads = d.clipboard.regular_reads;
+        let result = d.learn_with_focus(|_, _| true);
+        assert!(ok(result.clone()));
+        assert!(!serde_json::to_string(&result).unwrap().contains("cache"));
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["data"]["saved_count"],
+            2
+        );
+        assert_eq!(d.clipboard.regular_reads, reads);
+        assert!(d.store.history_list(10).unwrap().is_empty());
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        drop(d);
+        let mut d = make(SqliteStore::open(&path).unwrap());
+        assert_eq!(
+            d.store.learned_phrases().unwrap(),
+            [
+                ("blue berry".into(), "blueberry".into()),
+                ("cash".into(), "cache".into())
+            ]
+        );
+        assert!(ok(d.handle_request(request(ControlRequestWire::Toggle {}))));
+        assert_eq!(
+            output(&d, "cash and blue berry"),
+            ("cache and blueberry".into(), "cache and blueberry".into())
+        );
+        assert!(d.store.undo_learned_phrase().unwrap());
+        assert!(!d.can_undo());
+        assert_eq!(
+            d.store.learned_phrases().unwrap(),
+            [("cash".into(), "old".into())]
+        );
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teach_several_rejects_entire_group_on_one_unsafe_edit() {
+        for (original, selected) in [
+            (
+                "start cash beside blue berry end",
+                "start cache beside blueberry end",
+            ),
+            ("start cash beside cash end", "start cache beside case end"),
+            ("start cash beside vote end", "start cache beside 123 end"),
+            (
+                "start cash beside cache end",
+                "start cache beside crate end",
+            ),
+            (
+                "start cash beside same end",
+                "start cache beside new same end",
+            ),
+            ("start cash beside same end", "start cache beside same else"),
+        ] {
+            let mut d = make(SqliteStore::open_in_memory().unwrap());
+            d.store.learn_phrase("kept", "prior").unwrap();
+            d.store.dict_add("blue berry", "manual").unwrap();
+            dispatched_text(&mut d, original);
+            d.clipboard.selection = selected.as_bytes().to_vec();
+            assert!(!ok(d.learn_with_focus(|_, _| true)));
+            assert_eq!(
+                d.store.learned_phrases().unwrap(),
+                [("kept".into(), "prior".into())]
+            );
+            assert!(d.store.undo_learned_phrase().unwrap());
+            assert!(d.store.learned_phrases().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn teach_uses_wider_context_when_common_neighbors_repeat() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched_text(
+            &mut d,
+            "Take the blue berry to the kitchen and return to work.",
+        );
+        d.clipboard.selection = b"Take the blueberry to the kitchen and return to work.".to_vec();
+        let reads = d.clipboard.regular_reads;
+        assert!(ok(d.learn_with_focus(|_, _| true)));
+        assert_eq!(
+            d.store.learned_phrases().unwrap(),
+            [("blue berry".into(), "blueberry".into())]
+        );
+        assert!(d.store.history_list(10).unwrap().is_empty());
+        assert_eq!(d.clipboard.regular_reads, reads);
+        assert!(d.store.undo_learned_phrase().unwrap());
+        assert!(d.store.learned_phrases().unwrap().is_empty());
     }
 
     #[test]

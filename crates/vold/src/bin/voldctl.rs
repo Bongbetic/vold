@@ -84,6 +84,15 @@ fn send_daemon_request(
                 eprintln!("{code}");
             }
             let status = match resp.as_wire() {
+                ControlResponseWire::Success {
+                    data: Some(data), ..
+                } if matches!(
+                    data.get("saved_count").and_then(|v| v.as_u64()),
+                    Some(2..=8)
+                ) =>
+                {
+                    Some("group")
+                }
                 ControlResponseWire::Success { .. } => Some("saved"),
                 ControlResponseWire::Error { code, .. } => match code.as_str() {
                     "LEARN_DISABLED" => Some("disabled"),
@@ -101,50 +110,75 @@ fn send_daemon_request(
         }
         Err(ClientError::DaemonOffline) => {
             eprintln!("DAEMON_OFFLINE");
-            (ExitCode::DaemonOffline as i32, Some("unavailable"))
+            (ExitCode::DaemonOffline as i32, None)
         }
         Err(ClientError::UnsafeSocket) => {
             eprintln!("UNSAFE_SOCKET");
-            (ExitCode::General as i32, Some("unavailable"))
+            (ExitCode::General as i32, None)
         }
         Err(ClientError::MalformedResponse) => {
             eprintln!("MALFORMED_RESPONSE");
-            (ExitCode::General as i32, Some("unavailable"))
+            (ExitCode::General as i32, None)
         }
         Err(ClientError::Io(_)) => {
             eprintln!("IO_ERROR");
-            (ExitCode::General as i32, Some("unavailable"))
+            (ExitCode::General as i32, None)
         }
     }
 }
 
-fn learning_notification(status: Option<&str>) -> &'static str {
+// Only fixed local copy reaches the notification service. Several desktop
+// shells collapse the body, so the title has to describe the result by itself.
+fn learning_notification(status: Option<&str>) -> (&'static str, &'static str) {
     match status {
-        Some("saved") => "Correction saved",
-        Some("disabled") => "Learning is disabled",
-        Some("expired") => "The 60-second window closed. Dictate again.",
-        Some("selection") => "Select the full corrected passage after a new paste.",
-        Some("context") => "Teach unavailable in this context",
-        Some("ambiguous") => "Use Dictionary for multiple or ambiguous edits.",
-        Some("unsupported") => "Use Dictionary for this correction",
-        Some("storage") => "Correction could not be saved",
-        _ => "Correction not confirmed",
+        Some("saved") => ("Correction saved", ""),
+        Some("group") => ("Corrections saved", ""),
+        Some("disabled") => ("Learning is disabled", ""),
+        Some("expired") => (
+            "Teach window expired",
+            "Dictate again and try within 60 seconds.",
+        ),
+        Some("selection") => (
+            "Teach needs a fresh selection",
+            "Dictate again and select the full corrected paste.",
+        ),
+        Some("context") => (
+            "Teach lost the original editor",
+            "Stay in the same eligible editor while correcting the text.",
+        ),
+        Some("ambiguous") => (
+            "Teach couldn’t separate the edits",
+            "Keep unchanged words around each edit. Select the full paste.",
+        ),
+        Some("unsupported") => (
+            "Teach can’t save these edits",
+            "Use Dictionary for protected or overlapping phrases. Nothing was saved.",
+        ),
+        Some("storage") => (
+            "Couldn’t save corrections",
+            "Check local storage before trying a new dictation.",
+        ),
+        Some("unavailable") => (
+            "No recent paste to teach",
+            "Dictate again and try within 60 seconds.",
+        ),
+        _ => ("Teach couldn’t reach V.O.L.D.", ""),
     }
 }
 
 fn notify_learning_status(status: Option<&str>) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let message = learning_notification(status);
+    let (summary, detail) = learning_notification(status);
     let mut command = Command::new("notify-send");
-    let summary = if status == Some("saved") {
-        "Correction saved"
+    let timeout = if matches!(status, Some("saved" | "group")) {
+        "1500"
     } else {
-        "Correction not confirmed"
+        "4000"
     };
-    command.args(["-e", "-t", "1500", summary]);
-    if message != summary {
-        command.arg(message);
+    command.args(["-e", "-t", timeout, summary]);
+    if !detail.is_empty() {
+        command.arg(detail);
     }
     let Ok(mut child) = command
         .stdin(Stdio::null())
@@ -502,7 +536,7 @@ mod learning_notification_tests {
         notify_learning_status(None);
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
-            "-e\n-t\n1500\nCorrection not confirmed\n"
+            "-e\n-t\n4000\nTeach couldn’t reach V.O.L.D.\n"
         );
         std::fs::write(
             &notifier,
@@ -559,6 +593,22 @@ mod learning_notification_tests {
                 Some("Correction saved"),
             ),
             (
+                "group",
+                "learn",
+                Some(r#"{"ok":true,"state":"IDLE","utterance_id":null,"data":{"saved_count":2}}"#),
+                0,
+                "",
+                Some("Corrections saved"),
+            ),
+            (
+                "ambiguous",
+                "learn",
+                Some(r#"{"ok":false,"code":"LEARN_AMBIGUOUS","exit_code":1,"message":"private peer detail"}"#),
+                1,
+                "LEARN_AMBIGUOUS",
+                Some("Teach couldn’t separate the edits\nKeep unchanged words around each edit. Select the full paste."),
+            ),
+            (
                 "disabled",
                 "learn",
                 Some(
@@ -566,7 +616,7 @@ mod learning_notification_tests {
                 ),
                 1,
                 "LEARN_DISABLED",
-                Some("Correction not confirmed\nLearning is disabled"),
+                Some("Learning is disabled"),
             ),
             (
                 "unavailable",
@@ -576,7 +626,7 @@ mod learning_notification_tests {
                 ),
                 1,
                 "LEARN_UNAVAILABLE",
-                Some("Correction not confirmed"),
+                Some("No recent paste to teach\nDictate again and try within 60 seconds."),
             ),
             (
                 "malformed",
@@ -584,7 +634,7 @@ mod learning_notification_tests {
                 Some("not json"),
                 1,
                 "MALFORMED_RESPONSE",
-                Some("Correction not confirmed"),
+                Some("Teach couldn’t reach V.O.L.D."),
             ),
             (
                 "false_success",
@@ -592,7 +642,7 @@ mod learning_notification_tests {
                 Some(r#"{"ok":false,"state":"IDLE","utterance_id":null}"#),
                 1,
                 "MALFORMED_RESPONSE",
-                Some("Correction not confirmed"),
+                Some("Teach couldn’t reach V.O.L.D."),
             ),
             (
                 "offline",
@@ -600,7 +650,7 @@ mod learning_notification_tests {
                 None,
                 3,
                 "DAEMON_OFFLINE",
-                Some("Correction not confirmed"),
+                Some("Teach couldn’t reach V.O.L.D."),
             ),
             (
                 "undo",
@@ -689,6 +739,7 @@ mod learning_notification_tests {
                 "{case}"
             );
             if expected_exit == 0
+                || expected_error == "LEARN_AMBIGUOUS"
                 || expected_error == "LEARN_DISABLED"
                 || expected_error == "LEARN_UNAVAILABLE"
             {
@@ -701,7 +752,7 @@ mod learning_notification_tests {
             if let Some(message) = expected_notice {
                 assert_eq!(
                     std::fs::read_to_string(&capture).unwrap_or_default(),
-                    format!("-e\n-t\n1500\n{message}\n"),
+                    format!("-e\n-t\n{}\n{message}\n", if expected_exit==0 {1500} else {4000}),
                     "{case}"
                 );
             } else {

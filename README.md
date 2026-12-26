@@ -14,7 +14,7 @@
   <p>Talk to your computer and watch your words appear on the screen — <strong>100% offline</strong> on <strong>Void Linux</strong>.</p>
 </div>
 
-**[Download V.O.L.D. v1.3.2](https://github.com/Bongbetic/vold/releases/tag/v1.3.2)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
+**[Download V.O.L.D. v1.3.3](https://github.com/Bongbetic/vold/releases/tag/v1.3.3)** · **[Download Voice & AI Models](https://github.com/Bongbetic/vold/releases/tag/v1.0.0)** · Built by [Bongbetic](https://github.com/Bongbetic)
 
 ---
 
@@ -47,7 +47,7 @@ We built a friendly helper script that walks you through **everything** one step
 Open a terminal and paste this single command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.2/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
+curl -fsSL https://raw.githubusercontent.com/Bongbetic/vold/v1.3.3/scripts/setup-vold.sh -o setup-vold.sh && chmod +x setup-vold.sh && ./setup-vold.sh
 ```
 
 Want to check your computer first **without changing anything**? Run:
@@ -72,21 +72,21 @@ Prefer doing each step yourself? Follow Steps 1, 2, and 3 below.
 
 ### Step 1: Install the V.O.L.D. App (~3.7 MB)
 
-This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.2 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.2).
+This installs the main **V.O.L.D.** program. You can either use your terminal **or** download the 3 files in your web browser from the [V.O.L.D. v1.3.3 release page](https://github.com/Bongbetic/vold/releases/tag/v1.3.3).
 
 XBPS installs `wtype` for native Wayland paste and `xdotool` for XWayland using your configured Void repositories. You can use your existing editor. No GTK editor or custom paste wrapper is required.
 
 ```sh
-mkdir -p ~/vold-install/1.3.2 && cd ~/vold-install/1.3.2
+mkdir -p ~/vold-install/1.3.3 && cd ~/vold-install/1.3.3
 
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/vold-1.3.2_1.x86_64.xbps
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/x86_64-repodata
-curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.2/SHA256SUMS
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/vold-1.3.3_1.x86_64.xbps
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/x86_64-repodata
+curl -fL -C - -O https://github.com/Bongbetic/vold/releases/download/v1.3.3/SHA256SUMS
 
 sha256sum -c SHA256SUMS
-sudo xbps-install -n -R "$PWD" vold-1.3.2_1
+sudo xbps-install -n -R "$PWD" vold-1.3.3_1
 # After reviewing the transaction and making a verified backup, run with operator privilege:
-sudo xbps-install -R "$PWD" vold-1.3.2_1
+sudo xbps-install -R "$PWD" vold-1.3.3_1
 ```
 
 **What this does:** Downloads the **V.O.L.D.** app, checks that the files weren't corrupted (`OK`), and installs it with Void's package manager.
@@ -296,12 +296,12 @@ Place all 39 exact files in one directory and run `voldctl models install --cuda
 
 Learning is off by default. Enable it in **Teach** or set `enabled = true` in the existing `[learning]` section of `~/.config/vold/config.toml`. Restart the idle daemon to apply the change.
 
-1. Dictate into an eligible editor and correct one short phrase. Leave a unique unchanged word on each side.
+1. Dictate into an eligible editor and correct up to eight separate phrases. Leave unchanged words before, between and after the edits. For example, change “Open cash and male folders” to “Open cache and mail folders”.
 2. Select the **whole corrected paste**, excluding other text. Keep the same editor focused.
 3. Within 60 seconds of the paste, press the configured Teach shortcut. The example `Super+Alt+T` in `packaging/void/niri/vold.kdl` is commented out by default. Check for conflicts before enabling it. The shortcut runs `voldctl learn`.
-4. Check the notification or open **Teach** after the attempt. Only the changed phrase pair is saved. If the editor does not share a fresh PRIMARY selection, or if the edit changes several phrases or an end word, use Dictionary.
+4. Check the notification or open **Teach** after the attempt. Teach saves only the changed pairs, together or not at all. Use Dictionary for edits at the start or end, or if the editor does not share a fresh PRIMARY selection. Each paste permits one attempt. Start a new dictation before retrying.
 
-See the [recording](docs/releases/v1.3.0/recording.png), [recovery](docs/releases/v1.3.0/recovery.png) and [Teach](docs/releases/v1.3.0/teach.png) screens with example activity.
+See the [recording](docs/releases/v1.3.0/recording.png), [recovery](docs/releases/v1.3.0/recovery.png) and [Teach](docs/releases/v1.3.3/teach.png) screens with example activity.
 
 Learned phrases apply to normal dictation in eligible non-terminal, non-sensitive windows, including when cleanup falls back. Commands, snippets, protected numbers, identifiers and negations are excluded; manual dictionary and snippet overlaps take priority. Learning is limited to 1,024 pairs, each at most eight words and 128 bytes. It is separate from the manual dictionary. Run `voldctl learn --undo` to reverse the most recent successful teaching operation, including restoring an earlier value when it was overwritten. Undo is one step; disabling learning stops application without deleting pairs or changing the dictionary.
 

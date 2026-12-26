@@ -1,6 +1,6 @@
 # `VoldStatusBar` (DMS `v2.2.1` Composite Plugin & Standalone UI)
 
-Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.2`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
+Approved Carbon v11 Gray 100 (`g100`) control suite (`v1.3.3`) wired to `$XDG_RUNTIME_DIR/vold/events.sock` and `voldctl` (`docs/design.md`).
 
 ## DMS `v2.2.1` Composite Plugin (`id: "voldStatusBar"`)
 
@@ -25,4 +25,4 @@ qs -p /usr/share/vold/ui/VoldStatusBar/tray-shell.qml      # Overlay + clickable
 
 Opening the dashboard reads status without resetting crash protection. Overview separates a live recording from the last result. Use Diagnostics to inspect the failing stage and worker state. Confirm a reset or service restart only when idle. Wait for the verification result before dictating again.
 
-Teach shows whether learning is enabled, the last attempt and one-step Undo. With learning enabled, correct a single short phrase in the original editor, select the entire corrected paste and use the configured Teach shortcut within 60 seconds. The optional Niri binding is Super+Alt+T. Opening the dashboard changes focus, so check Teach after using the shortcut. The dashboard never needs the selected text.
+Teach shows whether learning is enabled, the last attempt and one-step Undo. With learning enabled, correct up to eight separate phrases in the original editor, keeping unchanged words around and between them, select the entire corrected paste and use the configured Teach shortcut within 60 seconds. The optional Niri binding is Super+Alt+T. Opening the dashboard changes focus, so check Teach after using the shortcut. Undo restores the entire last Teach in one step. The dashboard never needs the selected text.

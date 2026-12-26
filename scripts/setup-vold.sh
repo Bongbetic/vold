@@ -8,8 +8,8 @@ set -euo pipefail
 # and resumes interrupted downloads automatically.
 # ==============================================================================
 
-VOLD_VERSION="1.3.2"
-VOLD_PKGVER="1.3.2_1"
+VOLD_VERSION="1.3.3"
+VOLD_PKGVER="1.3.3_1"
 APP_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v${VOLD_VERSION}"
 MODELS_BASE_URL="https://github.com/Bongbetic/vold/releases/download/v1.0.0"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/vold-setup"
@@ -129,7 +129,7 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
 fi
 
 # ------------------------------------------------------------------------------
-# Step 2/6 — Install the V.O.L.D. app (v1.3.2, ~3.7 MB)
+# Step 2/6 — Install the V.O.L.D. app (v1.3.3, ~3.7 MB)
 # ------------------------------------------------------------------------------
 header "Step 2/6 — Install the V.O.L.D. app (v${VOLD_VERSION}, ~3.7 MB)"
 

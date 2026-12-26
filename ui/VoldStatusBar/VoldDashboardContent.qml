@@ -109,14 +109,14 @@ Rectangle {
     readonly property var teachResult: {
         var code = healthData ? healthData.last_teach : null;
         var result = ({
-            saved:["Correction saved","The next matching dictation will use this correction."],
-            undone:["Correction undone","The previous lesson has been restored or removed."],
+            saved:["Saved","The next matching dictation will use your corrections."],
+            undone:["Last Teach undone","Restored the lessons from before your last Teach."],
             disabled:["Learning is off","Turn learning on and save your settings before dictating."],
             expired:["The 60 seconds elapsed","Start a new dictation. Correct and select it before the minute ends."],
             context:["Teach unavailable","Stay in the same eligible editor throughout the correction."],
             selection:["No new selection received","Some editors do not share selected text. Try a new dictation in another editor."],
-            ambiguous:["Edit unclear","Select the exact passage with one change between unique, unchanged words."],
-            unsupported:["Use Dictionary for this edit","Teach supports one short replacement of up to eight words on each side."],
+            ambiguous:["Edit unclear","Keep unchanged words around and between edits. Select the full corrected paste."],
+            unsupported:["Use Dictionary for this edit","Teach accepts up to eight separate edits. Keep each phrase to eight words or fewer."],
             storage:["Could not save","Local storage was busy or unavailable. Try a new dictation after checking storage."],
             unavailable:["No recent paste","Start a fresh dictation. Each paste allows one Teach attempt."]
         })[code] || ["No attempt yet","Your latest Teach result will appear here."];
@@ -306,7 +306,7 @@ Rectangle {
             same && h.last_teach === "undone" && !h.can_undo;
         if (confirmed) {
             restartVerifyDeadline.stop();
-            root.showToast(root.verification === "undo" ? "Correction undone" : "Service and workers ready", "#42be65");
+            root.showToast(root.verification === "undo" ? "Last Teach undone" : "Service and workers ready", "#42be65");
             root.verification = "";
         }
     }
@@ -910,7 +910,7 @@ Rectangle {
                         spacing: 2
                         Text {
                             text: "V.O.L.D."
-                            Accessible.name: "V.O.L.D. v1.3.2"
+                            Accessible.name: "V.O.L.D. v1.3.3"
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
@@ -920,7 +920,7 @@ Rectangle {
                         }
                         Text {
                             Accessible.name: "Void Oriented Linux Dictation"
-                            text: "v1.3.2"
+                            text: "v1.3.3"
                             color: "#8d8d8d"
                             font.family: Spec.TOKENS.fontMono
                             font.pixelSize: 10
@@ -1147,7 +1147,7 @@ Rectangle {
                             Text {
                                 text: root.confirmAction === "restart" ? "Restart V.O.L.D. and verify a new daemon instance. Current audio will be discarded."
                                     : root.confirmAction === "reset" ? "Clear the paused retry breaker and check worker health. This does not replay discarded audio."
-                                    : root.confirmAction === "undo" ? "Remove the most recently saved correction from learning."
+                                    : root.confirmAction === "undo" ? "Undo every correction saved by the last Teach, including any overwritten lessons."
                                     : root.confirmAction === "stop" ? "Stop the current recording and submit through the existing focus checks."
                                     : "Cancel the current recording. Its audio will be discarded."
                                 color: "#c6c6c6"; font.pixelSize: 12; wrapMode: Text.WordWrap
@@ -1373,9 +1373,9 @@ Rectangle {
                                 Layout.preferredWidth: 420
                                 Layout.alignment: Qt.AlignTop
                                 spacing: 10
-                                Heading { text: "Teach a phrase" }
+                                Heading { text: "Teach corrections" }
                                 Line {}
-                                Step { number: "01"; title: "Correct one phrase"; detail: "Keep a unique, unchanged word on each side of the edit." }
+                                Step { number: "01"; title: "Correct up to eight phrases"; detail: "Leave unchanged words before, between and after edits." }
                                 Rectangle {
                                     Layout.fillWidth: true
                                     Layout.leftMargin: 32
@@ -1387,12 +1387,12 @@ Rectangle {
                                         anchors.margins: 13
                                         spacing: 6
                                         Body { text: "EXAMPLE"; font.family: Spec.TOKENS.fontMono; font.pixelSize: 11 }
-                                        Body { textFormat: Text.RichText; text: "Before &nbsp; Open the <font color='#ff8389'><s>cash</s></font> folder." }
-                                        Body { textFormat: Text.RichText; text: "Select &nbsp; <span style='background-color:#0043ce;color:white'>Open the <b>cache</b> folder.</span>"; Accessible.name: "Full corrected passage" }
+                                        Body { textFormat: Text.RichText; text: "Before &nbsp; Open <font color='#ff8389'><s>cash</s></font> and <font color='#ff8389'><s>male</s></font> folders." }
+                                        Body { textFormat: Text.RichText; text: "Select &nbsp; <span style='background-color:#0043ce;color:white'>Open <b>cache</b> and <b>mail</b> folders.</span>"; Accessible.name: "Full corrected passage" }
                                     }
                                 }
                                 Line {}
-                                Step { number: "02"; title: "Select the whole corrected passage"; detail: "Select just the text V.O.L.D. pasted, including your edit. Stay in the same window." }
+                                Step { number: "02"; title: "Select the whole corrected passage"; detail: "Select just the text V.O.L.D. pasted, including your edits. Stay in the same window." }
                                 Line {}
                                 Step { number: "03"; title: "Press the shortcut within 60 seconds"; detail: "The timer starts when the text is pasted." }
                                 Body { Layout.leftMargin: 32; font.family: Spec.TOKENS.fontMono; color: "#f4f4f4"; text: "Super + Alt + T   ·   Example binding" }
@@ -1415,10 +1415,10 @@ Rectangle {
                                         spacing: 10
                                         Body { text: root.teachResult[0]; font.pixelSize: 18; color: "#f4f4f4"; font.weight: Font.Medium }
                                         Body { text: root.teachResult[1] }
-                                        CarbonButton { visible: !!root.healthData && root.healthData.can_undo; label: "Undo last correction"; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("undo") }
+                                        CarbonButton { visible: !!root.healthData && root.healthData.can_undo; label: "Undo last Teach"; enabled: root.isDisruptiveActionAllowed(); onClicked: root.requestAction("undo") }
                                     }
                                 }
-                                Body { text: "Use Dictionary for several edits, changes at the start or end, or editors that cannot share a selection." }
+                                Body { text: "Use Dictionary for changes at the start or end, or if your editor cannot share selected text." }
                                 CarbonButton { label: "Open Dictionary  →"; onClicked: root.activeTab = "dictionary" }
                                 Line {}
                                 Body { text: "Selection is never shown here."; color: "#a8a8a8"; font.pixelSize: 12 }

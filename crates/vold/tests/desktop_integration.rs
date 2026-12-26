@@ -1664,7 +1664,9 @@ mod learning_recovery_red {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("DAEMON_OFFLINE"));
         let args = fs::read_to_string(&capture).unwrap_or_default();
-        assert!(args.lines().any(|line| line == "Correction not confirmed"));
+        assert!(args
+            .lines()
+            .any(|line| line == "Teach couldn’t reach V.O.L.D."));
     }
 
     #[test]
@@ -1853,7 +1855,7 @@ mod learning_recovery_red {
         let expected = if success {
             "Correction saved"
         } else {
-            "Correction not confirmed"
+            "Learning is disabled"
         };
         assert!(args.lines().any(|line| line == expected));
     }
