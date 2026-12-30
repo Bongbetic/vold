@@ -8,6 +8,8 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 
 - [v1.3.6](releases/v1.3.6.md) adds the dashboard Live Transcript toggle (Pipeline settings: enable, silence hangover, max segment) via the existing config round-trip, and fixes the live tap: the PipeWire helper now streams CHUNKs during recording (it previously sent one AUDIO blob at the end, starving the segmenter so live text could never appear). Otherwise as 1.3.5.
 
+- [v1.3.7](releases/v1.3.7.md) fixes the live display path: the events broadcaster no longer applies logging redaction to partial transcripts sent to live subscribers, and all QML event validators accept `partial_transcript` (they previously rejected it and dropped the socket). Live text now renders in the Listening modal card.
+
 - [v1.3.4](releases/v1.3.4.md) uses the exact unpadded Parakeet tensor width. The pinned FP16 length branch also controls internal masks. Recheck its rounding and mask coverage when changing exports. Recording limits are 5–120 seconds. Recent outcomes include per-attempt content-free timing and reason codes.
 
 - [v1.3.3](releases/v1.3.3.md) aligns up to eight interior Teach edits in both directions. One SQLite transaction and one Undo cover a whole selection. The existing undo row owns additional rollback entries by foreign key.
