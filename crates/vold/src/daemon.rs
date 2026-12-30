@@ -522,11 +522,39 @@ fn learning_transition(
 }
 
 // This state is deliberately volatile and never serialized or logged.
+#[derive(Clone)]
 struct LearningCandidate {
     text: String,
     window: crate::session::WindowInfo,
-    offer: crate::delivery::PrimaryOffer,
+    /// `None` (T2): no primary offer existed at paste time; any new text
+    /// primary selection after paste qualifies, subject to alignment proof.
+    offer: Option<crate::delivery::PrimaryOffer>,
     created_at: Instant,
+}
+
+/// Content-free Teach outcome codes (T1) with a one-line next action each.
+/// Never carries selection or learned text (docs/design.md, R4).
+fn teach_next_action(code: &str) -> &'static str {
+    match code {
+        "disabled" => "Learning is off — enable it in Settings, then Learn again",
+        "unavailable_no_candidate" => "Dictate and paste a correction first, then Learn",
+        "unavailable_no_primary_at_paste" => "Select the corrected passage now and Learn again",
+        "expired" => "Teach again within 60 seconds of the paste",
+        "context_window" => "Return to the window you dictated into, then Learn again",
+        "context_focus_verify" => "Refocus the passage window, then Learn again",
+        "context_deadline" => "Retry Learn; the desktop was too slow to verify in time",
+        "selection_missing" => "Select the corrected passage again",
+        "selection_stale_generation" => "Select the corrected passage again",
+        "selection_secret_or_nontext" => "Select plain text (not a secret or non-text item)",
+        "selection_read_failed" => "Select the corrected passage again and retry",
+        "unsupported_control" => "Use Dictionary for this correction",
+        "ambiguous" => "Use Dictionary for this correction, or select a tighter passage",
+        "unsupported_too_many_edits" => "Use Dictionary for this correction",
+        "storage" => "Retry Learn; the correction could not be saved",
+        "saved" => "",
+        "undone" => "",
+        _ => "",
+    }
 }
 
 /// Fail closed if the selected passage cannot be aligned without guessing.
@@ -706,6 +734,20 @@ pub struct DesktopDaemon<C, T, E> {
     learning_candidate: Option<LearningCandidate>,
     learning_expired: bool,
     last_teach: Option<&'static str>,
+    teach_last_code: Option<&'static str>,
+    teach_attempts: u64,
+    teach_context_deadline_count: u64,
+    teach_candidate_absent_reason: Option<&'static str>,
+    learned_applied_last_utterance: std::cell::Cell<bool>,
+    partial_segments_emitted: u64,
+    partial_dropped: u64,
+    partial_queue: crate::pipeline::PartialQueue,
+    live_partial_utterance: Option<u64>,
+    live_partial_last_segment: Option<u32>,
+    live_partial_text: String,
+    last_loop_at: Option<Instant>,
+    stall_count: u64,
+    last_stall_ms: u64,
     learned_snapshot: std::cell::Cell<Option<u64>>,
     learned_revoked: std::cell::Cell<Option<u64>>,
     staged: Option<StagedDispatch>,
@@ -762,6 +804,20 @@ where
             learning_candidate: None,
             learning_expired: false,
             last_teach: None,
+            teach_last_code: None,
+            teach_attempts: 0,
+            teach_context_deadline_count: 0,
+            teach_candidate_absent_reason: None,
+            learned_applied_last_utterance: std::cell::Cell::new(false),
+            partial_segments_emitted: 0,
+            partial_dropped: 0,
+            partial_queue: crate::pipeline::PartialQueue::new(false),
+            live_partial_utterance: None,
+            live_partial_last_segment: None,
+            live_partial_text: String::new(),
+            last_loop_at: None,
+            stall_count: 0,
+            last_stall_ms: 0,
             learned_snapshot: std::cell::Cell::new(None),
             learned_revoked: std::cell::Cell::new(None),
             staged: None,
@@ -822,6 +878,20 @@ where
             "model_profile": self.model_profile,
             "learning_enabled": self.config.learning.enabled,
             "last_teach": self.last_teach(), "can_undo": self.can_undo(),
+            "teach_last_code": self.teach_last_code,
+            "teach_next_action": self.teach_last_code.map(teach_next_action),
+            "teach_candidate": if self.learning_expired && self.learning_candidate.is_none() { "expired" } else if self.learning_candidate.is_some() { "available" } else { "none" },
+            "teach_candidate_absent_reason": if self.learning_candidate.is_some() { None } else { self.teach_candidate_absent_reason },
+            "teach_attempts": self.teach_attempts,
+            "teach_context_deadline_count": self.teach_context_deadline_count,
+            "teach_dictionary_fallback": matches!(self.teach_last_code, Some("ambiguous" | "unsupported_control" | "unsupported_too_many_edits")),
+            "learned_pairs": self.store.learned_count().unwrap_or(0),
+            "learned_applied_last_utterance": self.learned_applied_last_utterance.get(),
+            "live_transcript_enabled": self.config.live_transcript.enabled,
+            "partial_segments_emitted": self.partial_segments_emitted,
+            "partial_dropped": self.partial_dropped,
+            "stall_count": self.stall_count,
+            "last_stall_ms": self.last_stall_ms,
             "protocol": match self.clipboard.protocol() {
                 vold_contract::DataControlProtocol::ExtDataControlV1 => "ext-data-control-v1",
                 _ => "zwlr_data_control_v1",
@@ -857,7 +927,20 @@ where
             m.cleanup_ms = (!t.cleanup.is_zero()).then_some(t.cleanup.as_millis() as u64);
         }
     }
+    /// T3.4 stall detector: detection/evidence only, never self-kills.
+    pub fn note_loop_iteration(&mut self, now: Instant) {
+        if let Some(prev) = self.last_loop_at {
+            let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
+            if gap_ms > 500 {
+                self.stall_count = self.stall_count.saturating_add(1);
+                self.last_stall_ms = (gap_ms / 100) * 100;
+            }
+        }
+        self.last_loop_at = Some(now);
+    }
+
     pub fn tick_capture_limit(&mut self, now: Instant) {
+        self.note_loop_iteration(now);
         if !matches!(
             self.state(),
             State::ListeningPtt
@@ -1027,9 +1110,11 @@ where
                 .focused_window
                 .as_ref()
                 .is_some_and(|w| self.learning_window_eligible(w));
+        self.learned_applied_last_utterance.set(false);
         if eligible {
             if let Ok(learned) = self.store.learned_phrases() {
                 if !learned.is_empty() {
+                    self.learned_applied_last_utterance.set(true);
                     if let Some(uid) = self.policy.active_utterance_id() {
                         if self.learned_snapshot.get() != Some(uid) {
                             self.learned_snapshot.set(Some(uid));
@@ -1099,9 +1184,99 @@ where
         self.staged.is_some()
     }
 
+    pub fn clear_live_partials(&mut self) {
+        self.live_partial_text.clear();
+        self.live_partial_utterance = None;
+        self.live_partial_last_segment = None;
+        self.partial_queue.invalidate(None);
+    }
+
+    /// Sync drop counter from the pipeline-owned segment queue (T5).
+    pub fn sync_partial_counters(&mut self, dropped: u64) {
+        self.partial_dropped = dropped;
+    }
+
+    pub fn enqueue_partial(
+        &mut self,
+        request: crate::pipeline::PartialRequest,
+    ) -> crate::pipeline::EnqueueOutcome {
+        let outcome = self.partial_queue.enqueue(request);
+        self.partial_dropped = self.partial_queue.dropped();
+        outcome
+    }
+
+    /// T5/T6: accept a display-only segment result. Gated on
+    /// `live_transcript.enabled`, the active utterance, monotonic
+    /// segment ids, and the sensitive latch (§8); the published event
+    /// rides the private events socket, and `Event::redacted` strips
+    /// its text for any logging/replay path.
+    pub fn submit_partial_text(
+        &mut self,
+        utterance_id: u64,
+        segment_id: u32,
+        text: &str,
+        final_segment: bool,
+    ) -> bool {
+        if !self.config.live_transcript.enabled || text.trim().is_empty() {
+            return false;
+        }
+        if self.policy.latches().is_some_and(|l| l.sensitive) {
+            self.clear_live_partials();
+            return false;
+        }
+        if self.policy.active_utterance_id() != Some(utterance_id) {
+            return false;
+        }
+        if self.live_partial_utterance == Some(utterance_id) {
+            if self
+                .live_partial_last_segment
+                .is_some_and(|last| segment_id <= last)
+            {
+                return false;
+            }
+        } else {
+            self.live_partial_text.clear();
+            self.live_partial_last_segment = None;
+        }
+        let Ok(event) = Event::try_from(EventWire::PartialTranscript {
+            utterance_id,
+            segment_id,
+            text: text.to_string(),
+            final_segment,
+        }) else {
+            return false;
+        };
+        if !self.live_partial_text.is_empty() && !self.live_partial_text.ends_with(' ') {
+            self.live_partial_text.push(' ');
+        }
+        self.live_partial_text.push_str(text);
+        self.live_partial_utterance = Some(utterance_id);
+        self.live_partial_last_segment = Some(segment_id);
+        self.partial_segments_emitted = self.partial_segments_emitted.saturating_add(1);
+        let _ = self.events.publish(&event);
+        true
+    }
+
+    pub fn live_partial_text(&self) -> &str {
+        &self.live_partial_text
+    }
+
     /// Fixed, content-free outcome of the most recent Teach or undo attempt.
     pub fn last_teach(&self) -> Option<&'static str> {
         self.last_teach
+    }
+
+    fn set_teach(&mut self, legacy: &'static str, code: &'static str) {
+        self.last_teach = Some(legacy);
+        self.teach_last_code = Some(code);
+        self.teach_attempts = self.teach_attempts.saturating_add(1);
+        if code == "context_deadline" {
+            self.teach_context_deadline_count = self.teach_context_deadline_count.saturating_add(1);
+        }
+    }
+
+    pub fn teach_last_code(&self) -> Option<&'static str> {
+        self.teach_last_code
     }
 
     /// Whether the private phrase store currently has a one-step undo record.
@@ -1137,17 +1312,23 @@ where
         mut verify: impl FnMut(&crate::session::WindowInfo, Instant) -> bool,
         mut now: impl FnMut() -> Instant,
     ) -> ControlResponse {
-        let candidate = self.learning_candidate.take();
+        // T1: peek-validate-commit. Failed attempts retain the candidate
+        // until its original 60 s expiry; only success/terminal expiry take it.
         if !self.config.learning.enabled {
-            self.last_teach = Some("disabled");
+            self.set_teach("disabled", "disabled");
             return err_response("LEARN_DISABLED", ExitCode::General, "Learning is disabled");
         }
-        let Some(candidate) = candidate else {
+        let Some(candidate) = self.learning_candidate.clone() else {
             if std::mem::take(&mut self.learning_expired) {
-                self.last_teach = Some("expired");
+                self.set_teach("expired", "expired");
                 return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
             }
-            self.last_teach = Some("unavailable");
+            let code = if self.teach_candidate_absent_reason == Some("no_primary_offer") {
+                "unavailable_no_primary_at_paste"
+            } else {
+                "unavailable_no_candidate"
+            };
+            self.set_teach("unavailable", code);
             return err_response(
                 "LEARN_UNAVAILABLE",
                 ExitCode::General,
@@ -1156,14 +1337,29 @@ where
         };
         let deadline = now() + Duration::from_millis(150);
         if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
-            self.last_teach = Some("expired");
+            self.learning_candidate = None;
+            self.learning_expired = true;
+            self.set_teach("expired", "expired");
             return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
         }
-        if !self.learning_window_eligible(&candidate.window)
-            || !verify(&candidate.window, deadline)
-            || now() >= deadline
-        {
-            self.last_teach = Some("context");
+        if !self.learning_window_eligible(&candidate.window) {
+            self.set_teach("context", "context_window");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
+        }
+        if !verify(&candidate.window, deadline) {
+            self.set_teach("context", "context_focus_verify");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
+        }
+        if now() >= deadline {
+            self.set_teach("context", "context_deadline");
             return err_response(
                 "LEARN_CONTEXT",
                 ExitCode::General,
@@ -1171,27 +1367,42 @@ where
             );
         }
         let Ok(offer) = self.clipboard.primary_offer() else {
-            self.last_teach = Some("selection");
+            self.set_teach("selection", "selection_missing");
             return err_response(
                 "LEARN_SELECTION",
                 ExitCode::General,
                 "Selection unavailable",
             );
         };
-        if now() >= deadline
-            || offer.connection_id != candidate.offer.connection_id
-            || offer.generation <= candidate.offer.generation
-            || is_secret_offer(
-                &crate::delivery::ClipboardOffer {
-                    mimes: offer.mimes.clone(),
-                },
-                &self.config.privacy.secret_clipboard_mimes,
-            )
-            || !has_text_mime(&crate::delivery::ClipboardOffer {
+        let stale_generation = candidate.offer.as_ref().is_some_and(|stored| {
+            offer.connection_id != stored.connection_id || offer.generation <= stored.generation
+        });
+        let secret_or_nontext = is_secret_offer(
+            &crate::delivery::ClipboardOffer {
                 mimes: offer.mimes.clone(),
-            })
-        {
-            self.last_teach = Some("selection");
+            },
+            &self.config.privacy.secret_clipboard_mimes,
+        ) || !has_text_mime(&crate::delivery::ClipboardOffer {
+            mimes: offer.mimes.clone(),
+        });
+        if now() >= deadline {
+            self.set_teach("selection", "context_deadline");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Select the corrected passage again",
+            );
+        }
+        if stale_generation {
+            self.set_teach("selection", "selection_stale_generation");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Select the corrected passage again",
+            );
+        }
+        if secret_or_nontext {
+            self.set_teach("selection", "selection_secret_or_nontext");
             return err_response(
                 "LEARN_SELECTION",
                 ExitCode::General,
@@ -1200,7 +1411,7 @@ where
         }
         let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
-            self.last_teach = Some("selection");
+            self.set_teach("selection", "context_deadline");
             return err_response(
                 "LEARN_SELECTION",
                 ExitCode::General,
@@ -1213,30 +1424,67 @@ where
             64 * 1024,
             remaining,
         ) else {
-            self.last_teach = Some("selection");
+            self.set_teach("selection", "selection_read_failed");
             return err_response(
                 "LEARN_SELECTION",
                 ExitCode::General,
                 "Selection unavailable",
             );
         };
-        if bytes.len() > 64 * 1024
-            || now() >= deadline
-            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
-            || !self.learning_window_eligible(&candidate.window)
-            || !verify(&candidate.window, deadline)
-            || now() >= deadline
-            || now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60)
-        {
-            self.last_teach = Some("context");
+        if bytes.len() > 64 * 1024 {
+            self.set_teach("selection", "selection_read_failed");
+            return err_response(
+                "LEARN_SELECTION",
+                ExitCode::General,
+                "Selection unavailable",
+            );
+        }
+        if now() >= deadline {
+            self.set_teach("context", "context_deadline");
             return err_response(
                 "LEARN_CONTEXT",
                 ExitCode::General,
                 "Teach is unavailable in this context",
             );
         }
+        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
+            self.learning_candidate = None;
+            self.learning_expired = true;
+            self.set_teach("expired", "expired");
+            return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
+        }
+        if !self.learning_window_eligible(&candidate.window) {
+            self.set_teach("context", "context_window");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
+        }
+        if !verify(&candidate.window, deadline) {
+            self.set_teach("context", "context_focus_verify");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
+        }
+        if now() >= deadline {
+            self.set_teach("context", "context_deadline");
+            return err_response(
+                "LEARN_CONTEXT",
+                ExitCode::General,
+                "Teach is unavailable in this context",
+            );
+        }
+        if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
+            self.learning_candidate = None;
+            self.learning_expired = true;
+            self.set_teach("expired", "expired");
+            return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
+        }
         let Ok(selection) = std::str::from_utf8(&bytes) else {
-            self.last_teach = Some("selection");
+            self.set_teach("selection", "selection_read_failed");
             return err_response(
                 "LEARN_SELECTION",
                 ExitCode::General,
@@ -1244,7 +1492,7 @@ where
             );
         };
         if selection.chars().any(char::is_control) {
-            self.last_teach = Some("unsupported");
+            self.set_teach("unsupported", "unsupported_control");
             return err_response(
                 "LEARN_UNSUPPORTED",
                 ExitCode::General,
@@ -1254,7 +1502,7 @@ where
         let pairs = match correction_phrases(&candidate.text, selection) {
             Ok(pairs) => pairs,
             Err(CorrectionError::Ambiguous) => {
-                self.last_teach = Some("ambiguous");
+                self.set_teach("ambiguous", "ambiguous");
                 return err_response(
                     "LEARN_AMBIGUOUS",
                     ExitCode::General,
@@ -1262,7 +1510,7 @@ where
                 );
             }
             Err(CorrectionError::Unsupported) => {
-                self.last_teach = Some("unsupported");
+                self.set_teach("unsupported", "unsupported_too_many_edits");
                 return err_response(
                     "LEARN_UNSUPPORTED",
                     ExitCode::General,
@@ -1271,11 +1519,13 @@ where
             }
         };
         if now().saturating_duration_since(candidate.created_at) >= Duration::from_secs(60) {
-            self.last_teach = Some("expired");
+            self.learning_candidate = None;
+            self.learning_expired = true;
+            self.set_teach("expired", "expired");
             return err_response("LEARN_EXPIRED", ExitCode::General, "Correction expired");
         }
         if now() >= deadline {
-            self.last_teach = Some("unavailable");
+            self.set_teach("unavailable", "context_deadline");
             return err_response(
                 "LEARN_UNAVAILABLE",
                 ExitCode::General,
@@ -1287,22 +1537,24 @@ where
             Instant::now() + deadline.saturating_duration_since(now()),
         ) {
             if matches!(error, crate::store::StoreError::InvalidInput) {
-                self.last_teach = Some("unsupported");
+                self.set_teach("unsupported", "unsupported_too_many_edits");
                 return err_response(
                     "LEARN_UNSUPPORTED",
                     ExitCode::General,
                     "Use Dictionary for this correction",
                 );
             }
-            self.last_teach = Some("storage");
+            self.set_teach("storage", "storage");
             return err_response(
                 "LEARN_STORAGE",
                 ExitCode::General,
                 "Correction could not be saved",
             );
         }
+        self.learning_candidate = None;
+        self.teach_candidate_absent_reason = None;
         self.learned_revoked.set(self.policy.active_utterance_id());
-        self.last_teach = Some("saved");
+        self.set_teach("saved", "saved");
         ok_data_response(
             self.policy.state(),
             None,
@@ -1504,6 +1756,8 @@ where
         fallback_chunks: u32,
         total_chunks: u32,
     ) {
+        // §8: live partial text lifetime ends at any terminal outcome.
+        self.clear_live_partials();
         if let Some(uid) = utterance_id {
             self.clear_cold_warmup(uid);
             if self.warned_uid == Some(uid) {
@@ -1633,6 +1887,10 @@ where
                 destination,
                 sensitive,
             } => {
+                self.partial_queue.begin_utterance(utterance_id);
+                self.live_partial_text.clear();
+                self.live_partial_utterance = None;
+                self.live_partial_last_segment = None;
                 self.active_started_at = Some((utterance_id, mode, Instant::now()));
                 self.active_limit = self.config.general.max_utterance_sec;
                 self.attempt_timing = None;
@@ -2121,26 +2379,41 @@ where
             decision.outcome
         };
         self.clear_learning();
-        if outcome == Outcome::PasteDispatched
-            && action_res.is_ok()
-            && self.config.learning.enabled
-            && !staged.sensitive
-            && matches!(staged.mode, Mode::Ptt | Mode::Toggle)
-            && self.session.is_connected()
-        {
+        // T1/T2: record why no candidate can exist, and create an
+        // offer-less candidate when every other gate passes but no primary
+        // offer existed at paste time.
+        let absent_reason: Option<&'static str> =
+            if outcome != Outcome::PasteDispatched || action_res.is_err() {
+                Some("not_paste_dispatched")
+            } else if !self.config.learning.enabled {
+                Some("learning_disabled")
+            } else if staged.sensitive {
+                Some("sensitive")
+            } else if !matches!(staged.mode, Mode::Ptt | Mode::Toggle) {
+                Some("mode")
+            } else if !self.session.is_connected() {
+                Some("window_ineligible")
+            } else {
+                None
+            };
+        self.teach_candidate_absent_reason = absent_reason;
+        if absent_reason.is_none() {
             let snap = self.session.snapshot();
-            if let Some(window) = snap.focused_window {
-                if self.learning_window_eligible(&window) {
-                    {
-                        if let Ok(offer) = self.clipboard.primary_offer() {
-                            self.learning_candidate = Some(LearningCandidate {
-                                text: staged.text.clone(),
-                                window,
-                                offer,
-                                created_at: Instant::now(),
-                            });
-                        }
+            match snap.focused_window {
+                Some(window) if self.learning_window_eligible(&window) => {
+                    let offer = self.clipboard.primary_offer().ok();
+                    if offer.is_none() {
+                        self.teach_candidate_absent_reason = Some("no_primary_offer");
                     }
+                    self.learning_candidate = Some(LearningCandidate {
+                        text: staged.text.clone(),
+                        window,
+                        offer,
+                        created_at: Instant::now(),
+                    });
+                }
+                _ => {
+                    self.teach_candidate_absent_reason = Some("window_ineligible");
                 }
             }
         }
@@ -2241,7 +2514,7 @@ where
                 self.clear_learning();
                 match self.store.undo_learned_phrase() {
                     Ok(true) => {
-                        self.last_teach = Some("undone");
+                        self.set_teach("undone", "undone");
                         ok_data_response(
                             self.policy.state(),
                             None,
@@ -2249,7 +2522,7 @@ where
                         )
                     }
                     Ok(false) => {
-                        self.last_teach = Some("unavailable");
+                        self.set_teach("unavailable", "unavailable_no_candidate");
                         ok_data_response(
                             self.policy.state(),
                             None,
@@ -2257,7 +2530,7 @@ where
                         )
                     }
                     Err(_) => {
-                        self.last_teach = Some("storage");
+                        self.set_teach("storage", "storage");
                         err_response(
                             "LEARNING_UNDO_FAILED",
                             ExitCode::General,
@@ -2760,6 +3033,7 @@ mod learning_integration_tests {
         offer: PrimaryOffer,
         selection: Vec<u8>,
         read_failure: bool,
+        offer_failure: bool,
         ignore_max: bool,
         delay_read: bool,
         change_during_read: bool,
@@ -2768,6 +3042,9 @@ mod learning_integration_tests {
     }
     impl ClipboardAdapter for Clip {
         fn primary_offer(&mut self) -> Result<PrimaryOffer, DeliveryError> {
+            if self.offer_failure {
+                return Err(DeliveryError::ProtocolUnavailable);
+            }
             Ok(self.offer.clone())
         }
         fn read_primary(
@@ -2872,6 +3149,7 @@ mod learning_integration_tests {
             },
             selection: b"a blueberry pie".to_vec(),
             read_failure: false,
+            offer_failure: false,
             ignore_max: false,
             delay_read: false,
             change_during_read: false,
@@ -2888,6 +3166,7 @@ mod learning_integration_tests {
         let mut d = make(SqliteStore::open_in_memory().unwrap());
         for n in [5, 15, 16, 119, 120, 121, 600] {
             d.config.general.max_utterance_sec = n;
+            d.config.live_transcript.max_segment_sec = 15.min(n.max(1));
             assert_eq!(d.config.validate().is_ok(), n <= 120);
             assert_eq!(d.config.apply_legacy_limit(), (n > 120).then_some(n));
             assert_eq!(d.config.general.max_utterance_sec, n.min(120));
@@ -3943,5 +4222,118 @@ mod learning_integration_tests {
             d.expire_learning(created + elapsed);
             assert_eq!(d.learning_candidate.is_some(), alive);
         }
+    }
+
+    #[test]
+    fn failed_learn_attempt_preserves_candidate_for_retry_within_window() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched(&mut d);
+        d.clipboard.offer.generation -= 1;
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.learning_candidate.is_some());
+        assert_eq!(
+            d.passive_health()["teach_last_code"],
+            "selection_stale_generation"
+        );
+        d.clipboard.offer.generation += 1;
+        assert!(ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.learning_candidate.is_none());
+    }
+
+    #[test]
+    fn disabled_learn_attempt_does_not_consume_candidate() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        dispatched(&mut d);
+        d.config.learning.enabled = false;
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.learning_candidate.is_some());
+        assert_eq!(d.passive_health()["teach_last_code"], "disabled");
+        d.config.learning.enabled = true;
+        assert!(ok(d.learn_with_focus(|_, _| true)));
+    }
+
+    #[test]
+    fn partial_text_never_reaches_cleanup_teach_or_history_and_ends_with_utterance() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.config.live_transcript.enabled = true;
+        d.trigger_ptt_press();
+        let uid = d.policy.active_utterance_id().unwrap();
+        assert!(d.submit_partial_text(uid, 0, "zqxcanary segment", false));
+        assert!(d.submit_partial_text(uid, 1, "more words", true));
+        assert!(!d.submit_partial_text(uid, 1, "stale segment", false));
+        assert_eq!(d.live_partial_text(), "zqxcanary segment more words");
+        // Canary lives only in volatile holder + events, never in health,
+        // history, or learned phrases.
+        let health = serde_json::to_string(&d.passive_health()).unwrap();
+        assert!(!health.contains("zqxcanary"), "{health}");
+        assert!(d.store.history_list(10).unwrap().is_empty());
+        assert!(d.store.learned_phrases().unwrap().is_empty());
+        d.abort_from_pipeline(uid, Outcome::Cancelled);
+        assert_eq!(d.live_partial_text(), "");
+        assert!(!d.submit_partial_text(uid, 2, "zqxcanary again", true));
+    }
+
+    #[test]
+    fn partial_submit_disabled_by_default() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.trigger_ptt_press();
+        let uid = d.policy.active_utterance_id().unwrap();
+        assert!(!d.submit_partial_text(uid, 0, "hello", false));
+        assert_eq!(d.live_partial_text(), "");
+    }
+
+    #[test]
+    fn loop_stall_detector_records_content_free_bucket() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        let t0 = Instant::now();
+        d.note_loop_iteration(t0);
+        d.note_loop_iteration(t0 + Duration::from_millis(50));
+        assert_eq!(d.passive_health()["stall_count"], 0);
+        d.note_loop_iteration(t0 + Duration::from_millis(50) + Duration::from_millis(900));
+        assert_eq!(d.passive_health()["stall_count"], 1);
+        assert_eq!(d.passive_health()["last_stall_ms"], 900);
+    }
+
+    #[test]
+    fn learn_without_candidate_reports_creation_absent_reason() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert_eq!(
+            d.passive_health()["teach_last_code"],
+            "unavailable_no_candidate"
+        );
+        assert_eq!(d.passive_health()["teach_candidate"], "none");
+    }
+
+    #[test]
+    fn teach_status_never_contains_selection_or_candidate_text() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.clipboard.selection = b"a zqxcanaryberry pie".to_vec();
+        dispatched_text(&mut d, "a zqxcanary berry pie");
+        d.clipboard.selection = b"a zqxcanaryberry pie".to_vec();
+        assert!(ok(d.learn_with_focus(|_, _| true)));
+        let health = serde_json::to_string(&d.passive_health()).unwrap();
+        assert!(!health.contains("zqxcanary"), "{health}");
+        assert!(!health.contains("blueberry"), "{health}");
+    }
+
+    #[test]
+    fn offer_none_candidate_learns_and_rejects_unrelated_and_secret() {
+        let mut d = make(SqliteStore::open_in_memory().unwrap());
+        d.clipboard.offer_failure = true;
+        dispatched(&mut d);
+        d.clipboard.offer_failure = false;
+        d.clipboard.selection = b"completely unrelated words here".to_vec();
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.learning_candidate.is_some());
+        d.clipboard
+            .offer
+            .mimes
+            .push(crate::delivery::SECRET_CLIPBOARD_MIME.into());
+        d.clipboard.selection = b"a blueberry pie".to_vec();
+        assert!(!ok(d.learn_with_focus(|_, _| true)));
+        assert!(d.learning_candidate.is_some());
+        d.clipboard.offer.mimes.pop();
+        assert!(ok(d.learn_with_focus(|_, _| true)));
     }
 }

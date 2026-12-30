@@ -18,6 +18,7 @@ vad_threshold = 0.5
 transcribe_timeout_base_ms = 3000
 transcribe_timeout_per_audio_sec_ms = 100
 warmup_timeout_ms = 10000
+warm_on_press = true
 
 [cleanup_llm]
 enabled = true
@@ -25,6 +26,7 @@ model_path = "~/.local/share/vold/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
 n_gpu_layers = 0
 n_ctx = 1024
 temperature = 0.05
+skip_stage2_max_tokens = 0
 
 [injection]
 strategy = "clipboard_paste"
@@ -44,6 +46,12 @@ secret_clipboard_mimes = ["x-kde-passwordManagerHint"]
 layer_allow_namespaces = []
 layer_ignore_namespaces = []
 layer_poll_interval_ms = 50
+
+[live_transcript]
+enabled = false
+silence_hangover_ms = 700
+min_segment_ms = 300
+max_segment_sec = 15
 
 [ui]
 reduced_motion = false

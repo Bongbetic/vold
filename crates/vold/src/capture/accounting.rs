@@ -44,7 +44,11 @@ impl CaptureBuffer {
     }
 
     pub fn submission(&self, speech_samples: usize) -> Submission {
-        assert!(speech_samples <= self.samples.len());
+        // T3 panic audit: an over-limit count breaks the accounting
+        // invariant; degrade to NoSpeech instead of panicking the daemon.
+        if speech_samples > self.samples.len() {
+            return Submission::NoSpeech;
+        }
         if (speech_samples as u128) * 1000 < (self.sample_rate as u128) * 150 {
             Submission::NoSpeech
         } else {

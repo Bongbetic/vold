@@ -251,6 +251,15 @@ pub enum EventWire {
         utterance_id: u64,
         rms: f64,
     },
+    /// T6 live transcript segment (display-only, §8). Text is stripped to
+    /// `""` by `Event::redacted`; empty text is only valid as that
+    /// redacted form and is never emitted live by the daemon.
+    PartialTranscript {
+        utterance_id: u64,
+        segment_id: u32,
+        text: String,
+        final_segment: bool,
+    },
     ChunkProgress {
         utterance_id: u64,
         current_chunk: u32,
@@ -448,6 +457,20 @@ impl EventWire {
             Self::AudioLevel { rms, .. } if !rms.is_finite() => {
                 Err("audio level RMS must be finite")
             }
+            Self::PartialTranscript {
+                text, utterance_id, ..
+            } => {
+                if *utterance_id == 0 {
+                    return Err("partial transcript utterance_id must be nonzero");
+                }
+                if text.len() > 8192 {
+                    return Err("partial transcript segment too large");
+                }
+                if text.chars().any(|c| c.is_control() && c != ' ') {
+                    return Err("partial transcript contains control characters");
+                }
+                Ok(())
+            }
             Self::ChunkProgress {
                 current_chunk,
                 total_chunks,
@@ -530,6 +553,11 @@ impl Event {
                 sensitive: true,
                 ..
             } => *app_id = None,
+            EventWire::PartialTranscript { text, .. } => {
+                // §8: redacted form (logging/replay/persistence) never
+                // carries live text.
+                text.clear();
+            }
             _ => {}
         }
         Self::try_from(event)
@@ -604,6 +632,18 @@ impl Serialize for Event {
             EventWire::AudioLevel { utterance_id, rms } => {
                 fields!("audio_level", utterance_id, rms)
             }
+            EventWire::PartialTranscript {
+                utterance_id,
+                segment_id,
+                text,
+                final_segment,
+            } => fields!(
+                "partial_transcript",
+                utterance_id,
+                segment_id,
+                text,
+                final_segment
+            ),
             EventWire::ChunkProgress {
                 utterance_id,
                 current_chunk,

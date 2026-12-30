@@ -657,3 +657,68 @@ fn attach_session_display_is_optional_and_backward_compatible() {
         _ => panic!("expected AttachSession"),
     }
 }
+
+#[test]
+fn partial_transcript_round_trip_and_redaction_strips_text() {
+    use vold_contract::EventWire;
+    let event = Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 42,
+        segment_id: 3,
+        text: "hello live world".into(),
+        final_segment: false,
+    })
+    .unwrap();
+    let encoded = serde_json::to_string(&event).unwrap();
+    assert!(encoded.contains("partial_transcript"), "{encoded}");
+    let decoded: Event = serde_json::from_str(&encoded).unwrap();
+    assert!(event == decoded);
+
+    let redacted = Event::redacted(EventWire::PartialTranscript {
+        utterance_id: 42,
+        segment_id: 3,
+        text: "hello live world".into(),
+        final_segment: false,
+    })
+    .unwrap();
+    let redacted_json = serde_json::to_string(&redacted).unwrap();
+    assert!(
+        !redacted_json.contains("hello live world"),
+        "{redacted_json}"
+    );
+    assert!(redacted_json.contains(r#""text":"""#), "{redacted_json}");
+}
+
+#[test]
+fn oversized_or_control_partial_rejected() {
+    use vold_contract::EventWire;
+    let oversized = "x".repeat(8193);
+    assert!(Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 42,
+        segment_id: 0,
+        text: oversized,
+        final_segment: false,
+    })
+    .is_err());
+    assert!(Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 42,
+        segment_id: 0,
+        text: "bad\ntext".into(),
+        final_segment: false,
+    })
+    .is_err());
+    assert!(Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 0,
+        segment_id: 0,
+        text: "ok".into(),
+        final_segment: false,
+    })
+    .is_err());
+    let at_cap = "x".repeat(8192);
+    assert!(Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 42,
+        segment_id: 0,
+        text: at_cap,
+        final_segment: true,
+    })
+    .is_ok());
+}

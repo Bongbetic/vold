@@ -8,10 +8,12 @@ pub mod capture {
     mod pcm;
     #[cfg(feature = "native-capture")]
     pub mod pipewire_input;
+    pub mod segmenter;
     mod session;
     #[cfg(feature = "native-capture")]
     pub mod silero;
     pub use pcm::{PcmStore, PcmWriteError};
+    pub use segmenter::{Segment, Segmenter, SegmenterConfig, VadProb};
     pub use session::{CaptureEvent, CaptureSession, DeviceEvent};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -288,6 +290,8 @@ pub mod cleanup {
 }
 pub mod pipeline {
     mod daemon;
+    pub mod partial_queue;
+    pub use partial_queue::{EnqueueOutcome, PartialQueue, PartialRequest, PartialText};
     mod fixture;
     mod reference;
     mod result_stream;

@@ -137,3 +137,39 @@ fn doctor_reports_xdotool_availability_alongside_wayland_backend() {
         && c.code.as_deref() == Some("PRIVACY_NO_DIRECT_BACKEND")
         && c.detail == "none (xdotool available)"));
 }
+
+#[test]
+fn doctor_health_summary_is_whitelisted_and_content_free() {
+    let health = serde_json::json!({
+        "learning_enabled": true,
+        "teach_candidate": "available",
+        "teach_candidate_absent_reason": "zqxcanaryreason",
+        "teach_last_code": "zqxcanarycode",
+        "learned_pairs": 3,
+        "learned_applied_last_utterance": true,
+        "live_transcript_enabled": true,
+        "partial_segments_emitted": 2,
+        "partial_dropped": 1,
+        "output": "zqxcanary output should never appear",
+        "asr": "ready",
+        "cleanup": "ready",
+        "phase": "IDLE",
+    });
+    let summary = vold::client::summarize_daemon_health(&health);
+    let all = format!(
+        "{} {} {} {}",
+        summary.teach, summary.pipeline, summary.workers, summary.live
+    );
+    assert!(!all.contains("zqxcanary"), "{all}");
+    assert!(
+        summary.teach.contains("learned_pairs=3"),
+        "{}",
+        summary.teach
+    );
+    assert!(
+        summary.live.contains("segments_emitted=2"),
+        "{}",
+        summary.live
+    );
+    assert!(summary.workers.contains("asr=ready"), "{}", summary.workers);
+}

@@ -288,6 +288,7 @@ pub struct CleanupPipeline {
     progress_handler: Option<Box<dyn FnMut(usize, usize) + Send>>,
     cancellation: CancellationHandle,
     chunk_durations: Vec<Duration>,
+    skip_stage2_max_tokens: usize,
 }
 impl CleanupPipeline {
     pub fn new(
@@ -307,6 +308,7 @@ impl CleanupPipeline {
             progress_handler: None,
             cancellation: CancellationHandle::new(),
             chunk_durations: Vec::new(),
+            skip_stage2_max_tokens: 0,
         }
     }
     /// Completed long-chunk intervals, excluding the global chunk-planning pass.
@@ -315,6 +317,27 @@ impl CleanupPipeline {
     }
     pub fn progress(&self) -> &[(usize, usize)] {
         &self.progress
+    }
+    /// T7.2: skip the Stage-2 LLM for short utterances (whitespace-token
+    /// proxy for the token cap) with no flag/correction uncertainty cues.
+    /// 0 disables. Default ships disabled until the golden gate is
+    /// re-measured on the reference host.
+    pub fn set_skip_stage2_max_tokens(&mut self, max_tokens: usize) {
+        self.skip_stage2_max_tokens = max_tokens;
+    }
+    fn should_skip_stage2(&self, transcript: &str) -> bool {
+        if self.skip_stage2_max_tokens == 0 {
+            return false;
+        }
+        if transcript.split_whitespace().count() > self.skip_stage2_max_tokens {
+            return false;
+        }
+        let mut ctx = SpeechContext::default();
+        if ctx.has_flag(transcript) {
+            return false;
+        }
+        let mut ctx = SpeechContext::default();
+        !ctx.has_correction(transcript)
     }
     pub fn set_progress_handler(&mut self, handler: impl FnMut(usize, usize) + Send + 'static) {
         self.progress_handler = Some(Box::new(handler));
@@ -682,6 +705,11 @@ impl CleanupPipeline {
             let fallback_deadline = deadline
                 .unwrap_or_else(|| bounded_deadline(Instant::now(), Duration::from_secs(6), None));
             return self.fallback(id, transcript, fallback_deadline, why);
+        }
+        if self.should_skip_stage2(transcript) {
+            let fallback_deadline = deadline
+                .unwrap_or_else(|| bounded_deadline(Instant::now(), Duration::from_secs(6), None));
+            return self.fallback(id, transcript, fallback_deadline, None);
         }
         let start = Instant::now();
         let prepared = PreparedText::new(transcript, self.profile, &self.entries)?;
@@ -1143,6 +1171,40 @@ mod deadline_tests {
             Duration::from_secs(6)
         );
     }
+    #[test]
+    fn skip_stage2_short_utterance_uses_rules_without_llm_fallback_reason() {
+        use super::super::Cleanup;
+        let mut pipeline = CleanupPipeline::new(
+            Profile::Default,
+            vec![],
+            "/unused/no-llm.sock",
+            LlmAvailability::Ready,
+            Duration::from_secs(2),
+        );
+        pipeline.set_skip_stage2_max_tokens(12);
+        let deadline = Deadline(Instant::now() + Duration::from_secs(2));
+        let skipped = pipeline
+            .clean_dictation(1, "hello world", deadline)
+            .unwrap();
+        assert_eq!(skipped.fallback_chunks(), 0);
+        assert_eq!(skipped.first_fallback_reason(), None);
+        assert!(skipped.text().to_lowercase().contains("hello world"));
+        // Over the token cap (or with an uncertainty cue) the LLM path runs
+        // and its transport failure is reported as a fallback reason.
+        let long = pipeline
+            .clean_dictation(
+                2,
+                "one two three four five six seven eight nine ten eleven twelve thirteen",
+                deadline,
+            )
+            .unwrap();
+        assert!(long.first_fallback_reason().is_some());
+        let cued = pipeline
+            .clean_dictation(3, "run tool with dash dash quiet", deadline)
+            .unwrap();
+        assert!(cued.first_fallback_reason().is_some());
+    }
+
     #[test]
     fn stage_budgets_and_explicit_caller_cap_remain_bounded() {
         let start = Instant::now();

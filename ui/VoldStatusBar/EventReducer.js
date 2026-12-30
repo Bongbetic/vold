@@ -31,7 +31,10 @@ function createInitialState() {
     icon: "info",
     accent: "#4589ff",
     show_waveform: false,
-    show_progress: false
+    show_progress: false,
+    live_text: "",
+    live_utterance_id: null,
+    live_last_segment: null
   };
 }
 
@@ -67,7 +70,10 @@ function cloneModel(m) {
     icon: m.icon,
     accent: m.accent,
     show_waveform: m.show_waveform,
-    show_progress: m.show_progress
+    show_progress: m.show_progress,
+    live_text: m.live_text || "",
+    live_utterance_id: (m.live_utterance_id === undefined ? null : m.live_utterance_id),
+    live_last_segment: (m.live_last_segment === undefined ? null : m.live_last_segment)
   };
 }
 
@@ -145,6 +151,13 @@ function applyEvent(model, event, connectedOutputs, specArg) {
           next.state !== "LISTENING_CMD_DRAFT" && next.state !== "LISTENING_CMD_CLIP") {
         next.rms = 0.0;
       }
+      // Live text (§8): cleared on sensitive, idle, or utterance change.
+      if (next.sensitive || next.state === "IDLE" ||
+          (next.live_utterance_id !== null && next.live_utterance_id !== next.utterance_id)) {
+        next.live_text = "";
+        next.live_utterance_id = null;
+        next.live_last_segment = null;
+      }
       applyPresentation(next, spec);
       break;
     }
@@ -154,6 +167,23 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         if (isFinite(rms)) {
           next.rms = Math.max(0.0, Math.min(1.0, rms));
         }
+      }
+      break;
+    }
+    case "partial_transcript": {
+      var pUid = Number(event.utterance_id);
+      var pSeg = Number(event.segment_id);
+      var pText = typeof event.text === "string" ? event.text : "";
+      if (!next.sensitive && pText.length > 0 && isFinite(pUid) && isFinite(pSeg) &&
+          (next.utterance_id === null || pUid === next.utterance_id) &&
+          (next.live_utterance_id === null || pUid === next.live_utterance_id) &&
+          (next.live_last_segment === null || pSeg > next.live_last_segment)) {
+        if (next.live_text.length > 0 && next.live_text.charAt(next.live_text.length - 1) !== " ") {
+          next.live_text += " ";
+        }
+        next.live_text += pText;
+        next.live_utterance_id = pUid;
+        next.live_last_segment = pSeg;
       }
       break;
     }
@@ -216,6 +246,9 @@ function applyEvent(model, event, connectedOutputs, specArg) {
         next.state = "IDLE";
         next.mode = null;
         next.utterance_id = null;
+        next.live_text = "";
+        next.live_utterance_id = null;
+        next.live_last_segment = null;
         next.rms = 0.0;
         next.chunk_current = 0;
         next.chunk_total = 1;

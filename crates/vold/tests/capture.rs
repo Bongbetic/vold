@@ -358,6 +358,80 @@ fn silero_detects_locally_synthesized_speech() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// T4 parity: incremental per-frame `probability()` segmentation (the
+/// live tap) must retain exactly the same speech frames as the batch
+/// `speech_samples()` final path on the same audio, same model state.
+#[cfg(feature = "native-capture")]
+#[test]
+fn silero_incremental_segmenter_matches_batch_speech_frames() {
+    use std::process::Command;
+    use vold::capture::segmenter::{Segmenter, SegmenterConfig};
+    use vold::capture::silero::SileroVad;
+    let root = std::env::temp_dir().join(format!("vold-parity-fixture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let wav = root.join("speech.wav");
+    let raw = root.join("speech.raw");
+    assert!(Command::new("flite")
+        .args([
+            "-t",
+            "The quick brown fox jumps over the lazy dog. This is a test of voice capture.",
+            "-o"
+        ])
+        .arg(&wav)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-ar", "16000", "-ac", "1", "-f", "s16le"])
+        .arg(&raw)
+        .status()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(&raw).unwrap();
+    let mut samples: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|x| i16::from_le_bytes(*x))
+        .collect();
+    // Frame-align so incremental and batch see identical 512-sample frames.
+    samples.truncate(samples.len() / 512 * 512);
+    assert!(samples.len() >= 2400);
+
+    let runtime = std::env::var("VOLD_TEST_ORT_LIBRARY").unwrap();
+    let model = std::env::var("VOLD_TEST_SILERO_MODEL").unwrap();
+    let mut batch_vad = SileroVad::open(&runtime, &model).unwrap();
+    let batch_speech = batch_vad.speech_samples(&samples).unwrap();
+    assert!(
+        batch_speech.len() >= 2400,
+        "batch retained {}",
+        batch_speech.len()
+    );
+
+    let tap_vad = SileroVad::open(&runtime, &model).unwrap();
+    let mut segmenter = Segmenter::new(
+        tap_vad,
+        SegmenterConfig {
+            threshold: 0.5,
+            silence_hangover_ms: 1,
+            min_segment_ms: 1,
+            max_segment_sec: 120,
+        },
+    );
+    segmenter.push_samples(&samples).unwrap();
+    segmenter.finish();
+    let mut incremental_speech: Vec<i16> = Vec::new();
+    while let Some(seg) = segmenter.poll_closed_segment() {
+        incremental_speech
+            .extend_from_slice(&samples[seg.start_sample as usize..seg.end_sample as usize]);
+    }
+    assert_eq!(incremental_speech, batch_speech);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn controller_discards_short_speech_cancel_and_disconnect_without_files() {
     use std::os::unix::fs::PermissionsExt;
@@ -1067,4 +1141,83 @@ sys.exit({exit})
         );
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn segmenter_disabled_is_byte_identical_final_path() {
+    use std::time::Duration;
+    use vold::capture::{
+        Capture, CaptureController, CaptureSource, PcmStore, Segmenter, SegmenterConfig,
+        SourceError, SpeechDetector, VadProb,
+    };
+    struct Source {
+        tapped: bool,
+    }
+    impl CaptureSource for Source {
+        fn start(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+            Ok(vec![7i16; 2400])
+        }
+        fn cancel(&mut self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn poll_frames(&mut self, out: &mut Vec<i16>) -> usize {
+            if self.tapped {
+                out.extend_from_slice(&[7i16; 512]);
+                512
+            } else {
+                0
+            }
+        }
+    }
+    struct Vad;
+    impl SpeechDetector for Vad {
+        fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+            Ok(samples.to_vec())
+        }
+    }
+    struct FakeProb;
+    impl VadProb for FakeProb {
+        fn probability(&mut self, _frame: &[f32; 512]) -> Result<f32, String> {
+            Ok(0.9)
+        }
+    }
+    let root = std::env::temp_dir().join(format!("vold-tap-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let run = |tapped: bool, root: &std::path::Path| -> Vec<u8> {
+        std::fs::create_dir_all(root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = PcmStore::open(root).unwrap();
+        store.sweep().unwrap();
+        let mut controller = CaptureController::new(Source { tapped }, Vad, store);
+        controller.start(1).unwrap();
+        if tapped {
+            let mut segmenter = Segmenter::new(
+                FakeProb,
+                SegmenterConfig {
+                    threshold: 0.5,
+                    silence_hangover_ms: 700,
+                    min_segment_ms: 300,
+                    max_segment_sec: 15,
+                },
+            );
+            let _ = controller.poll_closed_segment(&mut segmenter);
+        }
+        let mut lease = controller.finish(1).unwrap();
+        let bytes = std::fs::read(lease.worker_path()).unwrap();
+        lease.cleanup().unwrap();
+        bytes
+    };
+    let off = run(false, &root.join("off"));
+    let on = run(true, &root.join("on"));
+    assert_eq!(off, on);
+    assert!(!off.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = Duration::from_millis(1);
 }

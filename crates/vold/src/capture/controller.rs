@@ -18,6 +18,12 @@ pub trait CaptureSource {
     fn poll_level(&mut self) -> Option<f64> {
         None
     }
+    /// T4 additive tap: newly captured samples since last poll. Default
+    /// no-op so existing sources compile unchanged; the tap is a copy and
+    /// never affects `finish()`.
+    fn poll_frames(&mut self, _out: &mut Vec<i16>) -> usize {
+        0
+    }
 }
 pub trait SpeechDetector {
     fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String>;
@@ -82,6 +88,40 @@ impl<S: CaptureSource, V: SpeechDetector> CaptureController<S, V> {
         } else {
             None
         }
+    }
+    /// T4: copy newly captured frames into `out` (tap copy; `finish()`
+    /// still returns the full utterance). Returns samples copied.
+    pub fn poll_frames(&mut self, out: &mut Vec<i16>) -> usize {
+        if self.active.is_some() {
+            self.source.poll_frames(out)
+        } else {
+            0
+        }
+    }
+    /// T4: feed tapped frames through `segmenter` and pop one closed
+    /// segment, if any. Callers gate this on `live_transcript.enabled`;
+    /// when disabled the tap is never polled.
+    pub fn poll_closed_segment<P: super::segmenter::VadProb>(
+        &mut self,
+        segmenter: &mut super::segmenter::Segmenter<P>,
+    ) -> Option<super::segmenter::Segment> {
+        let mut frames = Vec::new();
+        self.poll_frames(&mut frames);
+        if !frames.is_empty() {
+            let _ = segmenter.push_samples(&frames);
+            frames.fill(0);
+        }
+        segmenter.poll_closed_segment()
+    }
+    /// T5: create a scrub-on-completion lease for a display-only
+    /// segment copy. The final utterance lease is a separate store
+    /// entry; `AsrSession::transcribe` scrubs this one on every outcome.
+    pub fn lease_for_samples(&self, id: u64, samples: &[i16]) -> Result<PcmLease, CaptureError> {
+        let duration =
+            Duration::from_nanos((samples.len() as u64).saturating_mul(1_000_000_000) / 16000);
+        self.store
+            .create(id, samples, duration)
+            .map_err(CaptureError::Storage)
     }
     pub fn cancel(&mut self, id: u64) -> Result<(), CaptureError> {
         if self.active != Some(id) {

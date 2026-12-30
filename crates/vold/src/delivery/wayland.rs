@@ -358,7 +358,7 @@ impl WaylandState {
         for token in self
             .transfers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .drain()
             .map(|(_, token)| token)
         {
@@ -369,7 +369,12 @@ impl WaylandState {
     }
 
     fn cancel_transfers(&self, source_id: u64) {
-        if let Some(token) = self.transfers.lock().unwrap().remove(&source_id) {
+        if let Some(token) = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&source_id)
+        {
             if let Some(token) = token.upgrade() {
                 token.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -405,7 +410,7 @@ impl WaylandState {
             return;
         }
         let token = {
-            let mut transfers = self.transfers.lock().unwrap();
+            let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
             transfers.retain(|_, token| token.strong_count() > 0);
             if let Some(token) = transfers.get(&source_id).and_then(|token| token.upgrade()) {
                 token

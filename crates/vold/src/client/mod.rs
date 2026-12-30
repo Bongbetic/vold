@@ -2,7 +2,10 @@
 pub mod doctor;
 pub mod uds;
 
-pub use doctor::{DoctorConfig, DoctorEnvironment, LocalDoctor, SystemDoctorEnv};
+pub use doctor::{
+    summarize_daemon_health, DaemonHealthSummary, DoctorConfig, DoctorEnvironment, LocalDoctor,
+    SystemDoctorEnv,
+};
 pub use uds::{exit_code_for_response, UdsControlClient};
 use vold_contract::{ControlRequest, ControlResponse, DataControlProtocol, ExitCode};
 

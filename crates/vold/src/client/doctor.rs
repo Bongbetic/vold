@@ -31,6 +31,129 @@ pub trait DoctorEnvironment {
     }
     fn models_ok(&self, home: &Path) -> Result<(), String>;
     fn query_daemon_doctor(&self, ctl_socket: &Path) -> Result<bool, String>;
+    fn daemon_health(&self, _ctl_socket: &Path) -> Option<DaemonHealthSummary> {
+        None
+    }
+}
+
+/// Content-free daemon health sections for doctor (T8). Built only from
+/// whitelisted scalar health fields; never carries transcript/selection.
+#[derive(Clone, Debug, Default)]
+pub struct DaemonHealthSummary {
+    pub teach: String,
+    pub pipeline: String,
+    pub workers: String,
+    pub live: String,
+}
+
+fn teach_next_action(code: &str) -> &'static str {
+    match code {
+        "disabled" => "Learning is off — enable it in Settings, then Learn again",
+        "expired" => "Teach again within 60 seconds of the paste",
+        "ambiguous" | "unsupported_control" | "unsupported_too_many_edits" => {
+            "Use Dictionary for this correction"
+        }
+        "saved" | "undone" => "",
+        _ => "Select the corrected passage again",
+    }
+}
+
+pub fn summarize_daemon_health(health: &serde_json::Value) -> DaemonHealthSummary {
+    const TEACH_CODES: &[&str] = &[
+        "disabled",
+        "unavailable_no_candidate",
+        "unavailable_no_primary_at_paste",
+        "expired",
+        "context_window",
+        "context_focus_verify",
+        "context_deadline",
+        "selection_missing",
+        "selection_stale_generation",
+        "selection_secret_or_nontext",
+        "selection_read_failed",
+        "unsupported_control",
+        "ambiguous",
+        "unsupported_too_many_edits",
+        "storage",
+        "saved",
+        "undone",
+    ];
+    let code = health["teach_last_code"]
+        .as_str()
+        .filter(|c| TEACH_CODES.contains(c))
+        .unwrap_or("none");
+    let candidate = ["none", "available", "expired"]
+        .into_iter()
+        .find(|c| health["teach_candidate"].as_str() == Some(c))
+        .unwrap_or("none");
+    let absent = [
+        "learning_disabled",
+        "sensitive",
+        "mode",
+        "window_ineligible",
+        "no_primary_offer",
+        "not_paste_dispatched",
+    ]
+    .into_iter()
+    .find(|c| health["teach_candidate_absent_reason"].as_str() == Some(c))
+    .unwrap_or("none");
+    let teach = format!(
+        "learning_enabled={} candidate={candidate} absent_reason={absent} last_code={code} next_action={} learned_pairs={} applied_last={}",
+        health["learning_enabled"].as_bool().unwrap_or(false),
+        teach_next_action(code),
+        health["learned_pairs"].as_u64().unwrap_or(0),
+        health["learned_applied_last_utterance"].as_bool().unwrap_or(false),
+    );
+    let pipeline = format!(
+        "last_failure={} retry_ms={} stall_count={} last_stall_ms={} phase={}",
+        health["last_failure"]
+            .as_str()
+            .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or("none"),
+        health["retry_ms"].as_u64().unwrap_or(0),
+        health["stall_count"].as_u64().unwrap_or(0),
+        health["last_stall_ms"].as_u64().unwrap_or(0),
+        [
+            "IDLE",
+            "LISTENING_PTT",
+            "LISTENING_TOGGLE",
+            "LISTENING_CMD_DRAFT",
+            "LISTENING_CMD_CLIP",
+            "TRANSCRIBING",
+            "FORMATTING",
+            "STAGING_DISPATCH",
+            "TYPING_IN_PROGRESS",
+            "COMMAND_COPIED"
+        ]
+        .into_iter()
+        .find(|c| health["phase"].as_str() == Some(c))
+        .unwrap_or("unknown"),
+    );
+    let workers = format!(
+        "asr={} cleanup={} reset_count={} can_undo={}",
+        ["ready", "cold", "warming", "unknown"]
+            .into_iter()
+            .find(|c| health["asr"].as_str() == Some(c))
+            .unwrap_or("unknown"),
+        ["ready", "cold", "warming", "unknown", "disabled", "paused"]
+            .into_iter()
+            .find(|c| health["cleanup"].as_str() == Some(c))
+            .unwrap_or("unknown"),
+        health["reset_count"].as_u64().unwrap_or(0),
+        health["can_undo"].as_bool().unwrap_or(false),
+    );
+    let live = format!(
+        "enabled={} segments_emitted={} dropped={}",
+        health["live_transcript_enabled"].as_bool().unwrap_or(false),
+        health["partial_segments_emitted"].as_u64().unwrap_or(0),
+        health["partial_dropped"].as_u64().unwrap_or(0),
+    );
+    DaemonHealthSummary {
+        teach,
+        pipeline,
+        workers,
+        live,
+    }
 }
 
 pub struct SystemDoctorEnv;
@@ -104,6 +227,18 @@ impl DoctorEnvironment for SystemDoctorEnv {
     fn models_ok(&self, home: &Path) -> Result<(), String> {
         let store = ModelStore::production(home).map_err(|e| e.code().to_string())?;
         store.verify().map_err(|e| e.code().to_string())
+    }
+
+    fn daemon_health(&self, ctl_socket: &Path) -> Option<DaemonHealthSummary> {
+        let client = UdsControlClient::new(ctl_socket.to_path_buf());
+        let req = ControlRequest::try_from(ControlRequestWire::Status {}).ok()?;
+        let resp = client.send(&req).ok()?;
+        match resp.as_wire() {
+            ControlResponseWire::Success {
+                data: Some(data), ..
+            } => data.get("health").map(summarize_daemon_health),
+            _ => None,
+        }
     }
 
     fn query_daemon_doctor(&self, ctl_socket: &Path) -> Result<bool, String> {
@@ -313,6 +448,36 @@ impl<E: DoctorEnvironment> DoctorProbe for LocalDoctor<E> {
                 false
             }
         };
+
+        // 9. Daemon health sections (T8, content-free whitelisted fields).
+        let health = self.env.daemon_health(&self.config.ctl_socket);
+        let (teach_detail, pipeline_detail, workers_detail, live_detail) = match &health {
+            Some(h) => (
+                h.teach.clone(),
+                h.pipeline.clone(),
+                h.workers.clone(),
+                h.live.clone(),
+            ),
+            None => (
+                "daemon offline".into(),
+                "daemon offline".into(),
+                "daemon offline".into(),
+                "daemon offline".into(),
+            ),
+        };
+        for (name, detail) in [
+            ("teach", teach_detail),
+            ("pipeline_timing", pipeline_detail),
+            ("workers", workers_detail),
+            ("live_transcript", live_detail),
+        ] {
+            checks.push(CapabilityCheck {
+                name: name.into(),
+                ok: health.is_some(),
+                code: None,
+                detail,
+            });
+        }
 
         let exit_code = if failed_local {
             ExitCode::General

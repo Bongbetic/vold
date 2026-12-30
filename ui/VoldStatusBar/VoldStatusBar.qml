@@ -279,6 +279,19 @@ Item {
                         maximumLineCount: 2
                     }
 
+                    // Live transcript (T6): transient, provisional, recording-only.
+                    Text {
+                        Layout.fillWidth: true
+                        visible: text.length > 0 && root.model.show_waveform
+                        text: "live · " + (root.model.live_text || "")
+                        opacity: 0.65
+                        color: Spec.TOKENS.textSecondary
+                        font.family: Spec.TOKENS.fontSans
+                        font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 3
+                    }
+
                     Text {
                         Layout.fillWidth: true
                         visible: text.length > 0

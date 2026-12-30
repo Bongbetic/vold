@@ -125,6 +125,7 @@ struct Attempt {
     bytes: Vec<u8>,
     max_bytes: usize,
     latest_level: u16,
+    tapped_bytes: usize,
     eof: bool,
     result: Option<Result<Vec<i16>, SourceError>>,
 }
@@ -428,6 +429,7 @@ impl CaptureSource for PipeWireSource {
             bytes: Vec::new(),
             max_bytes,
             latest_level: 0,
+            tapped_bytes: 0,
             eof: false,
             result: None,
         });
@@ -468,6 +470,29 @@ impl CaptureSource for PipeWireSource {
         attempt.abort(SourceError::Cancelled);
         let _ = self.take_result();
         Ok(())
+    }
+
+    /// T4 tap: copy newly arrived AUDIO samples since the last tap.
+    /// `bytes` keeps the full utterance for `finish()`; the tap is a
+    /// read-only copy and never consumes from it.
+    fn poll_frames(&mut self, out: &mut Vec<i16>) -> usize {
+        self.update();
+        let Some(attempt) = self.attempt.as_mut() else {
+            return 0;
+        };
+        if attempt.result.is_some() || attempt.tapped_bytes > attempt.bytes.len() {
+            return 0;
+        }
+        let new = &attempt.bytes[attempt.tapped_bytes..];
+        let copied = new.len() / 2;
+        out.extend(
+            new.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair)),
+        );
+        attempt.tapped_bytes += copied * 2;
+        copied
     }
 
     fn poll_level(&mut self) -> Option<f64> {
@@ -521,6 +546,7 @@ mod tests {
             bytes: Vec::new(),
             max_bytes: 64,
             latest_level: 0,
+            tapped_bytes: 0,
             eof: false,
             result: None,
         };

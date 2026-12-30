@@ -875,11 +875,21 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         let idle = (daemon.config.general.idle_unload_sec > 0)
                             .then(|| Duration::from_secs(daemon.config.general.idle_unload_sec));
                         let cfg = &daemon.config.asr;
-                        p = p.with_idle_unload(idle).with_asr_timeouts(
-                            warmup,
-                            Duration::from_millis(cfg.transcribe_timeout_base_ms),
-                            Duration::from_millis(cfg.transcribe_timeout_per_audio_sec_ms),
-                        );
+                        p = p
+                            .with_idle_unload(idle)
+                            .with_skip_stage2_max_tokens(
+                                daemon.config.cleanup_llm.skip_stage2_max_tokens,
+                            )
+                            .with_asr_timeouts(
+                                warmup,
+                                Duration::from_millis(cfg.transcribe_timeout_base_ms),
+                                Duration::from_millis(cfg.transcribe_timeout_per_audio_sec_ms),
+                            )
+                            .with_live_transcript(
+                                &daemon.config.live_transcript,
+                                daemon.config.asr.vad_threshold,
+                                daemon.config.general.max_utterance_sec,
+                            );
                         daemon.model_profile = std::env::var_os("HOME")
                             .and_then(|home| {
                                 vold::models::Manifest::load_production(
@@ -1043,6 +1053,9 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                     if let Some(token) = cancel_token.take() {
                         let _ = p.cancel_capture(uid, &token);
                     }
+                    // Reclaim any cancelled segment stage promptly; its
+                    // result is stale for a non-active utterance.
+                    let _ = p.poll_live_partial();
                 }
             }
 
@@ -1056,6 +1069,11 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                                     + Duration::from_millis(daemon.config.asr.warmup_timeout_ms),
                             );
                             p.source_mut().set_limit(daemon.recording_limit());
+                            let _ = p.warm_on_press(
+                                dl,
+                                daemon.config.cleanup_llm.enabled,
+                                daemon.config.asr.warm_on_press,
+                            );
                             match p.start(uid, dl) {
                                 Ok(StartOutcome::Recording) => {
                                     for notice in p.take_notices() {
@@ -1100,6 +1118,23 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         } else {
                             handle_unavailable_capture(&mut daemon, uid, worker_rx.is_some());
                         }
+                    }
+                }
+            }
+
+            // T4/T5/T6 live transcript: drain closed tap segments into
+            // the display-only ASR queue and publish finished partials.
+            // Flag-off: tap is never polled and no partials exist.
+            if is_listening && daemon.config.live_transcript.enabled {
+                if let (Some(uid), Some(p)) = (active_capture_uid, pipeline_slot.as_mut()) {
+                    for (segment, mut samples) in p.poll_closed_live_segments() {
+                        let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        samples.fill(0);
+                        p.submit_live_segment_pcm(uid, segment.id, pcm);
+                    }
+                    daemon.sync_partial_counters(p.live_partial_dropped());
+                    if let Some((puid, segment_id, text)) = p.poll_live_partial() {
+                        daemon.submit_partial_text(puid, segment_id, &text, false);
                     }
                 }
             }
@@ -1825,6 +1860,37 @@ mod dispatch_tests {
         assert!(absent);
         assert!(before.elapsed() >= Duration::from_millis(30));
         assert!(before.elapsed() < Duration::from_secs(1));
+    }
+
+    /// T3.5: a worker that ignores SIGTERM is still force-reaped.
+    /// `trap "" TERM; exec sleep` keeps the SIG_IGN disposition across
+    /// exec, so only the SIGKILL reap path can remove it.
+    #[cfg(feature = "native-capture")]
+    #[test]
+    fn registry_force_reaps_sigterm_ignoring_child() {
+        let registry = vold::supervision::ManagedAsr::new_child_registry();
+        let child = vold::supervision::ManagedAsr::spawn_registered(
+            &registry,
+            std::process::Command::new("sh").args(["-c", "trap \"\" TERM; exec sleep 10"]),
+        )
+        .unwrap();
+        let pid = child.lock().unwrap().id() as libc::pid_t;
+        // Prove the child really ignores SIGTERM before reaping.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGTERM), 0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child survived SIGTERM");
+        vold::supervision::ManagedAsr::close_and_reap(
+            &registry,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "SIGTERM-ignoring child must be force-reaped"
+        );
     }
 
     #[cfg(feature = "native-capture")]

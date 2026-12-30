@@ -260,6 +260,12 @@ impl SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
+    pub fn learned_count(&self) -> Result<u64, StoreError> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM learned_phrases", [], |row| row.get(0))
+            .map_err(db_err)
+    }
+
     pub fn undo_learned_phrase(&mut self) -> Result<bool, StoreError> {
         let tx = self.conn.transaction().map_err(db_err)?;
         let undo = {

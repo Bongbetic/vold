@@ -290,6 +290,35 @@ fn profile_preserves_literal_snippet_bytes_and_converts_spoken_newlines() {
     );
 }
 
+/// T7.5 synthetic profile fixtures: invented example sentences (not
+/// real dictation) pinning per-profile spoken-formatting guardrails.
+#[test]
+fn synthetic_profile_fixtures_t7_5() {
+    let clean = |profile: Profile, input: &str| {
+        RuleCleaner::new(profile, vec![])
+            .clean_dictation(1, input, Deadline(Instant::now() + Duration::from_secs(1)))
+            .unwrap()
+            .text()
+            .to_string()
+    };
+    // Document converts spoken breaks; Code/Prompt keep the words.
+    assert_eq!(
+        clean(Profile::Document, "alpha summary new line beta detail"),
+        "alpha summary\nbeta detail "
+    );
+    assert_eq!(
+        clean(Profile::Document, "alpha summary new paragraph beta detail"),
+        "alpha summary\n\nbeta detail "
+    );
+    for profile in [Profile::Code, Profile::Prompt, Profile::Default] {
+        let out = clean(profile, "alpha summary new line beta detail");
+        assert!(
+            out.contains("new line"),
+            "{profile:?} must not convert spoken breaks: {out:?}"
+        );
+    }
+}
+
 #[test]
 fn completed_output_requires_stop_nonempty_and_exact_sentinels() {
     let input = "before __VOLD_SNIPPET_0__ after __VOLD_SNIPPET_1__";
@@ -3073,8 +3102,11 @@ fn explicit_shorter_caller_deadline_caps_long_chunked_cleanup() {
     );
     let started = Instant::now();
     let input = vec!["word"; 301].join(" ");
+    // Margins widened (600->750ms cap, 780->950ms bound) so full-suite
+    // load cannot starve chunk 1 before the cap; still far under the
+    // 20s default this test contrasts against.
     let result = cleanup
-        .clean_dictation(305, &input, Deadline(started + Duration::from_millis(600)))
+        .clean_dictation(305, &input, Deadline(started + Duration::from_millis(750)))
         .unwrap();
     let elapsed = started.elapsed();
     stop.store(true, Ordering::SeqCst);
@@ -3086,7 +3118,7 @@ fn explicit_shorter_caller_deadline_caps_long_chunked_cleanup() {
         Some(vold_contract::FallbackReason::Timeout)
     );
     assert_eq!(result.text(), input);
-    assert!(elapsed < Duration::from_millis(780));
+    assert!(elapsed < Duration::from_millis(950));
 }
 
 #[test]

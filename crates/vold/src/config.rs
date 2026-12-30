@@ -19,8 +19,29 @@ pub struct VoldConfig {
     pub cleanup_llm: CleanupLlmConfig,
     pub injection: InjectionConfig,
     pub privacy: PrivacyConfig,
+    pub live_transcript: LiveTranscriptConfig,
     pub ui: UiConfig,
     pub profiles: ProfilesConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTranscriptConfig {
+    pub enabled: bool,
+    pub silence_hangover_ms: u64,
+    pub min_segment_ms: u64,
+    pub max_segment_sec: u64,
+}
+
+impl Default for LiveTranscriptConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            silence_hangover_ms: 700,
+            min_segment_ms: 300,
+            max_segment_sec: 15,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +95,11 @@ pub struct AsrConfig {
     pub transcribe_timeout_base_ms: u64,
     pub transcribe_timeout_per_audio_sec_ms: u64,
     pub warmup_timeout_ms: u64,
+    /// T7.1: start ASR warmup on PTT press so it overlaps speaking.
+    /// Default true: measured cold press->ready median 7.5s on the
+    /// reference host, warm ASR VRAM 78MiB (peak unchanged, loads for
+    /// the final either way; OQ-4 decided with those numbers).
+    pub warm_on_press: bool,
 }
 
 impl Default for AsrConfig {
@@ -85,6 +111,7 @@ impl Default for AsrConfig {
             transcribe_timeout_base_ms: 3000,
             transcribe_timeout_per_audio_sec_ms: 100,
             warmup_timeout_ms: 10000,
+            warm_on_press: true,
         }
     }
 }
@@ -97,6 +124,10 @@ pub struct CleanupLlmConfig {
     pub n_gpu_layers: u32,
     pub n_ctx: u32,
     pub temperature: f64,
+    /// T7.2: skip Stage-2 LLM for utterances up to this many tokens when
+    /// no uncertainty markers fire. 0 disables (default until the golden
+    /// gate is re-measured on the reference host; plan start value 12).
+    pub skip_stage2_max_tokens: u64,
 }
 
 impl Default for CleanupLlmConfig {
@@ -107,6 +138,7 @@ impl Default for CleanupLlmConfig {
             n_gpu_layers: 0,
             n_ctx: 1024,
             temperature: 0.05,
+            skip_stage2_max_tokens: 0,
         }
     }
 }
@@ -268,6 +300,7 @@ struct RawVoldConfig {
     cleanup_llm: CleanupLlmConfig,
     injection: InjectionConfig,
     privacy: PrivacyConfig,
+    live_transcript: LiveTranscriptConfig,
     ui: UiConfig,
     profiles: ProfilesConfig,
 }
@@ -283,6 +316,7 @@ impl VoldConfig {
             cleanup_llm: raw.cleanup_llm,
             injection: raw.injection,
             privacy: raw.privacy,
+            live_transcript: raw.live_transcript,
             ui: raw.ui,
             profiles: raw.profiles,
         })
@@ -318,6 +352,24 @@ impl VoldConfig {
         }
         if self.asr.warmup_timeout_ms == 0 {
             return Err("asr.warmup_timeout_ms must be greater than 0".into());
+        }
+        if self.live_transcript.silence_hangover_ms == 0
+            || self.live_transcript.silence_hangover_ms > 5000
+        {
+            return Err("live_transcript.silence_hangover_ms must be between 1 and 5000".into());
+        }
+        if self.live_transcript.min_segment_ms == 0 {
+            return Err("live_transcript.min_segment_ms must be greater than 0".into());
+        }
+        // Plan T4: a segment longer than the utterance ceiling is a
+        // config error at load, not a silent clamp.
+        if self.live_transcript.max_segment_sec == 0 || self.live_transcript.max_segment_sec > 120 {
+            return Err("live_transcript.max_segment_sec must be between 1 and 120".into());
+        }
+        if self.live_transcript.max_segment_sec > self.general.max_utterance_sec {
+            return Err(
+                "live_transcript.max_segment_sec must not exceed general.max_utterance_sec".into(),
+            );
         }
         if !(0.0..=2.0).contains(&self.cleanup_llm.temperature)
             || !self.cleanup_llm.temperature.is_finite()
@@ -392,21 +444,23 @@ impl VoldConfig {
             esc(&self.hardware.cuda_device),
         ));
         s.push_str(&format!(
-            "[asr]\nengine = {}\nlanguage = {}\nvad_threshold = {}\ntranscribe_timeout_base_ms = {}\ntranscribe_timeout_per_audio_sec_ms = {}\nwarmup_timeout_ms = {}\n\n",
+            "[asr]\nengine = {}\nlanguage = {}\nvad_threshold = {}\ntranscribe_timeout_base_ms = {}\ntranscribe_timeout_per_audio_sec_ms = {}\nwarmup_timeout_ms = {}\nwarm_on_press = {}\n\n",
             esc(&self.asr.engine),
             esc(&self.asr.language),
             self.asr.vad_threshold,
             self.asr.transcribe_timeout_base_ms,
             self.asr.transcribe_timeout_per_audio_sec_ms,
             self.asr.warmup_timeout_ms,
+            self.asr.warm_on_press,
         ));
         s.push_str(&format!(
-            "[cleanup_llm]\nenabled = {}\nmodel_path = {}\nn_gpu_layers = {}\nn_ctx = {}\ntemperature = {}\n\n",
+            "[cleanup_llm]\nenabled = {}\nmodel_path = {}\nn_gpu_layers = {}\nn_ctx = {}\ntemperature = {}\nskip_stage2_max_tokens = {}\n\n",
             self.cleanup_llm.enabled,
             esc(&self.cleanup_llm.model_path),
             self.cleanup_llm.n_gpu_layers,
             self.cleanup_llm.n_ctx,
             self.cleanup_llm.temperature,
+            self.cleanup_llm.skip_stage2_max_tokens,
         ));
         s.push_str(&format!(
             "[injection]\nstrategy = {}\npaste_settle_ms = {}\nrestore_delay_ms = {}\ntype_chunk_delay_ms = {}\nmax_clipboard_snapshot_bytes = {}\nrestorable_mimes = {}\nignorable_mimes = {}\nallow_rich_clipboard_overwrite = {}\nterminal_app_ids = {}\n\n",
@@ -428,6 +482,13 @@ impl VoldConfig {
             arr(&self.privacy.layer_allow_namespaces),
             arr(&self.privacy.layer_ignore_namespaces),
             self.privacy.layer_poll_interval_ms,
+        ));
+        s.push_str(&format!(
+            "[live_transcript]\nenabled = {}\nsilence_hangover_ms = {}\nmin_segment_ms = {}\nmax_segment_sec = {}\n\n",
+            self.live_transcript.enabled,
+            self.live_transcript.silence_hangover_ms,
+            self.live_transcript.min_segment_ms,
+            self.live_transcript.max_segment_sec,
         ));
         s.push_str(&format!(
             "[ui]\nreduced_motion = {}\n\n",
@@ -621,5 +682,16 @@ mod tests {
         assert!(bad.save_atomic(&path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_transcript_segment_longer_than_utterance_is_a_load_error() {
+        let mut cfg = VoldConfig::default();
+        cfg.general.max_utterance_sec = 10;
+        cfg.live_transcript.max_segment_sec = 15;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("max_segment_sec"), "{err}");
+        cfg.live_transcript.max_segment_sec = 10;
+        assert!(cfg.validate().is_ok());
     }
 }

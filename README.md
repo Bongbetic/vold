@@ -299,11 +299,15 @@ Learning is off by default. Enable it in **Teach** or set `enabled = true` in th
 1. Dictate into an eligible editor and correct up to eight separate phrases. Leave unchanged words before, between and after the edits. For example, change “Open cash and male folders” to “Open cache and mail folders”.
 2. Select the **whole corrected paste**, excluding other text. Keep the same editor focused.
 3. Within 60 seconds of the paste, press the configured Teach shortcut. The example `Super+Alt+T` in `packaging/void/niri/vold.kdl` is commented out by default. Check for conflicts before enabling it. The shortcut runs `voldctl learn`.
-4. Check the notification or open **Teach** after the attempt. Teach saves only the changed pairs, together or not at all. Use Dictionary for edits at the start or end, or if the editor does not share a fresh PRIMARY selection. Each paste permits one attempt. Start a new dictation before retrying.
+4. Check the notification or open **Teach** after the attempt. Teach saves only the changed pairs, together or not at all. Use Dictionary for edits at the start or end, or if the editor does not share a fresh PRIMARY selection. A failed attempt keeps the correction available for 60 seconds: fix the cause (for example re-select the passage, or enable learning) and retry Teach with the same paste. `voldctl status` and `voldctl doctor` show the last reason code and next action (never any selected text).
 
 See the [recording](docs/releases/v1.3.0/recording.png), [recovery](docs/releases/v1.3.0/recovery.png) and [Teach](docs/releases/v1.3.3/teach.png) screens with example activity.
 
 Learned phrases apply to normal dictation in eligible non-terminal, non-sensitive windows, including when cleanup falls back. Commands, snippets, protected numbers, identifiers and negations are excluded; manual dictionary and snippet overlaps take priority. Learning is limited to 1,024 pairs, each at most eight words and 128 bytes. It is separate from the manual dictionary. Run `voldctl learn --undo` to reverse the most recent successful teaching operation, including restoring an earlier value when it was overwritten. Undo is one step; disabling learning stops application without deleting pairs or changing the dictionary.
+
+### Live transcript (opt-in, off by default)
+
+Set `enabled = true` in a new `[live_transcript]` section of `~/.config/vold/config.toml` to show segment-stable provisional text in the status bar while recording (`silence_hangover_ms`, `min_segment_ms`, and `max_segment_sec` tune segmentation; see `config/reference.toml`). Partial text exists only in daemon memory and on the private events socket for the utterance's lifetime: it is never logged, stored, shown in history/doctor/status, or delivered — the final text after key-release is unchanged and authoritative. It clears instantly on completion, cancel, or a sensitive window. With the flag off (the default) behavior is identical to before.
 
 The private SQLite database is `~/.local/share/vold/vold.db` and uses WAL. For recovery, make a consistent SQLite backup including the WAL state before restoring or moving the database; preserve the original. After a restore, check with a harmless dictation in an eligible window, then check disabling learning or undo as appropriate. Avoid placing private phrase data in logs or shared backups.
 

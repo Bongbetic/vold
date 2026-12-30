@@ -29,6 +29,33 @@ class Faults(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"DATA_CONTROL_UNAVAILABLE", result.stderr)
 
+    def test_wayland_peer_stalls_handshake_bounded(self):
+        # Clipboard/data-control owner accepts then never speaks: the
+        # daemon must fail bounded, not hang.
+        import threading
+        held = []
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.bind(str(self.home / "test-0"))
+            peer.listen()
+            def stall():
+                try:
+                    conn, _ = peer.accept()
+                    held.append(conn)
+                    time.sleep(8)
+                except OSError:
+                    pass
+            thread = threading.Thread(target=stall, daemon=True)
+            thread.start()
+            try:
+                result = subprocess.run([sys.argv[1], "--no-pipeline"], env=self.env,
+                                        capture_output=True, timeout=6)
+            except subprocess.TimeoutExpired:
+                self.fail("daemon hung on stalled Wayland handshake")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"DATA_CONTROL_UNAVAILABLE", result.stderr)
+            for conn in held:
+                conn.close()
+
     def test_external_supervisor(self):
         service = self.home / ".local/service/vold"
         supervise = service / "supervise"

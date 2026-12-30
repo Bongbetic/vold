@@ -167,6 +167,7 @@ pub struct StagePipeline<D, A> {
     raw_asr: Option<(u64, String)>,
     timing: StageTiming,
     chunk_durations: Option<Vec<Duration>>,
+    skip_stage2_max_tokens: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -197,10 +198,28 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             raw_asr: None,
             timing: StageTiming::default(),
             chunk_durations: None,
+            skip_stage2_max_tokens: 0,
         }
+    }
+    pub fn set_skip_stage2_max_tokens(&mut self, max_tokens: usize) {
+        self.skip_stage2_max_tokens = max_tokens;
     }
     pub fn asr_exited(&mut self) -> io::Result<bool> {
         self.asr.exited()
+    }
+    /// T5: transcribe a display-only segment lease on the same serial
+    /// worker. The lease is consumed and scrubbed by the ASR trait
+    /// impl on every outcome; the result never enters cleanup/delivery.
+    pub fn transcribe_lease(
+        &mut self,
+        lease: PcmLease,
+        deadline: Deadline,
+        cancel: &AtomicBool,
+    ) -> AsrOutcome {
+        match self.asr.transcribe(lease, deadline, cancel) {
+            Ok(outcome) => outcome,
+            Err(_) => AsrOutcome::Failed("transcription"),
+        }
     }
     pub fn destination(&self) -> &D {
         &self.destination
@@ -300,6 +319,7 @@ impl<D: FinalDestination, A: StageAsr> StagePipeline<D, A> {
             availability(),
             duration,
         );
+        cleanup.set_skip_stage2_max_tokens(self.skip_stage2_max_tokens);
         if let Some(on_chunk) = self.progress.clone() {
             cleanup.set_progress_handler(move |k, n| on_chunk(k, n));
         }

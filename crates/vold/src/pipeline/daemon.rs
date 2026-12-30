@@ -3,7 +3,9 @@ use super::{MemoryDestination, StageCancellation, StageOutcome, StagePipeline};
 use crate::{
     capture::{Capture, CaptureController, CaptureSource, PcmStore, SpeechDetector},
     cleanup::{Entry, LlmAvailability, Profile},
-    supervision::{AsrControl, CrashWindow, Deadline, ManagedAsr, ManagedLlama, WorkerRecovery},
+    supervision::{
+        AsrControl, AsrOutcome, CrashWindow, Deadline, ManagedAsr, ManagedLlama, WorkerRecovery,
+    },
 };
 use std::{
     io,
@@ -43,6 +45,14 @@ type AsrWarmupResult = (
     StagePipeline<MemoryDestination, ManagedAsr>,
     io::Result<AsrControl>,
     bool,
+);
+
+/// T5 in-flight segment transcription: (stage, utterance, segment, outcome).
+type LivePartialResult = (
+    StagePipeline<MemoryDestination, ManagedAsr>,
+    u64,
+    u32,
+    AsrOutcome,
 );
 
 fn wait_for_retry(at: Instant, deadline: Instant, cancel: &AtomicBool) -> bool {
@@ -136,6 +146,15 @@ pub struct DaemonPipeline<S, V> {
     asr_retry: Option<Instant>,
     last_activity: Instant,
     idle_unload: Option<Duration>,
+    // T5 display-only segment queue/pump (daemon-side; worker stays dumb).
+    live_queue: super::partial_queue::PartialQueue,
+    live_partial_task: Option<mpsc::Receiver<LivePartialResult>>,
+    live_partial_cancel: Arc<AtomicBool>,
+    live_enabled: bool,
+    live_tap: Vec<i16>,
+    live_tap_start: u64,
+    #[cfg(feature = "native-capture")]
+    live_segmenter: Option<crate::capture::segmenter::Segmenter<crate::capture::silero::SileroVad>>,
     #[cfg(feature = "native-capture")]
     _vad_generation: Option<crate::models::VerifiedAssets>,
 }
@@ -247,6 +266,14 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             asr_retry: None,
             last_activity: Instant::now(),
             idle_unload: Some(Duration::from_secs(600)),
+            live_queue: super::partial_queue::PartialQueue::new(false),
+            live_partial_task: None,
+            live_partial_cancel: Arc::new(AtomicBool::new(false)),
+            live_enabled: false,
+            live_tap: Vec::new(),
+            live_tap_start: 0,
+            #[cfg(feature = "native-capture")]
+            live_segmenter: None,
             #[cfg(feature = "native-capture")]
             _vad_generation: None,
         })
@@ -261,6 +288,162 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         self.asr_base = base;
         self.asr_per_second = per_second;
         self
+    }
+    pub fn with_skip_stage2_max_tokens(mut self, max_tokens: u64) -> Self {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.set_skip_stage2_max_tokens(max_tokens as usize);
+        }
+        self
+    }
+    /// T7.1: warm on PTT press so warmup overlaps speaking time.
+    /// No-op unless enabled; `prewarm` already refuses to spawn while the
+    /// ASR breaker is open or an utterance/terminal is active.
+    pub fn warm_on_press(
+        &mut self,
+        deadline: Deadline,
+        enable_llm: bool,
+        enabled: bool,
+    ) -> io::Result<()> {
+        if !enabled {
+            return Ok(());
+        }
+        self.prewarm(deadline, enable_llm)
+    }
+    /// T5: enable the daemon-side segment queue pump. Segment PCM is
+    /// transcribed on the existing serial ASR worker via the stage
+    /// handoff; results are display-only `PartialText` upstream.
+    pub fn with_live_transcript_enabled(mut self, enabled: bool) -> Self {
+        self.live_enabled = enabled;
+        self
+    }
+    pub fn live_partial_dropped(&self) -> u64 {
+        self.live_queue.dropped()
+    }
+    pub fn live_partial_skipped_cold(&self) -> u64 {
+        self.live_queue.skipped_cold()
+    }
+    /// Enqueue one closed segment's PCM (LE s16 bytes) for display-only
+    /// transcription. Cold/busy/stale segments are dropped per queue
+    /// contract; a warm idle worker starts immediately.
+    pub fn submit_live_segment_pcm(
+        &mut self,
+        utterance_id: u64,
+        segment_id: u32,
+        pcm: Vec<u8>,
+    ) -> super::partial_queue::EnqueueOutcome {
+        if !self.live_enabled {
+            return super::partial_queue::EnqueueOutcome::Stale;
+        }
+        // Queue warmth tracks worker readiness, not idleness: segments
+        // buffer (cap 2, drop-oldest) while one is in flight.
+        self.live_queue.set_worker_warm(self.asr_warm);
+        let outcome = self
+            .live_queue
+            .enqueue(super::partial_queue::PartialRequest {
+                utterance_id,
+                segment_id,
+                pcm,
+            });
+        self.pump_live_partial();
+        outcome
+    }
+    fn pump_live_partial(&mut self) {
+        if !self.live_enabled || self.live_partial_task.is_some() || !self.asr_warm {
+            return;
+        }
+        let Some(mut stage) = self.stage.take() else {
+            return;
+        };
+        let Some(mut request) = self.live_queue.take_next() else {
+            self.stage = Some(stage);
+            return;
+        };
+        let mut samples: Vec<i16> = request
+            .pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        request.pcm.fill(0);
+        let lease = self.capture.as_ref().and_then(|capture| {
+            capture
+                .lease_for_samples(request.utterance_id, &samples)
+                .ok()
+        });
+        samples.fill(0);
+        let Some(lease) = lease else {
+            self.stage = Some(stage);
+            return;
+        };
+        let seconds = (request.pcm.len() / 32000) as f64 + 0.032;
+        let deadline =
+            Deadline(Instant::now() + self.asr_base + self.asr_per_second.mul_f64(seconds));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.live_partial_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        self.live_partial_task = Some(rx);
+        let (uid, segment_id) = (request.utterance_id, request.segment_id);
+        std::thread::spawn(move || {
+            let outcome = stage.transcribe_lease(lease, deadline, &cancel);
+            let _ = tx.send((stage, uid, segment_id, outcome));
+        });
+    }
+    fn reclaim_live_partial(&mut self, finishing: bool) -> Option<(u64, u32, String)> {
+        let receiver = self.live_partial_task.as_ref()?;
+        match receiver.try_recv() {
+            Ok((mut stage, uid, segment_id, outcome)) => {
+                self.live_partial_task = None;
+                if let Some((profile, entries)) = self.pending_context.take() {
+                    stage.set_context(profile, entries);
+                }
+                self.stage = Some(stage);
+                if !finishing
+                    && matches!(
+                        outcome,
+                        AsrOutcome::Crashed | AsrOutcome::Timeout | AsrOutcome::CudaUnavailable
+                    )
+                {
+                    self.crash();
+                }
+                self.pump_live_partial();
+                match outcome {
+                    AsrOutcome::Text { text, .. } => Some((uid, segment_id, text)),
+                    _ => None,
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // Stage was lost with the panicking thread; its session
+                // drop terminates the worker. Account like a lost warmup.
+                self.live_partial_task = None;
+                if !finishing {
+                    self.crash();
+                }
+                None
+            }
+        }
+    }
+    /// Poll for a finished segment result and reclaim the stage.
+    /// Returns `(utterance_id, segment_id, display_text)` on success.
+    pub fn poll_live_partial(&mut self) -> Option<(u64, u32, String)> {
+        self.reclaim_live_partial(false)
+    }
+    /// D5 preemption: cancel the in-flight segment and drop queued
+    /// partials so the final request never waits behind them. Runs on
+    /// the finishing thread, not the event loop.
+    fn reclaim_live_partial_blocking(&mut self) {
+        self.live_partial_cancel.store(true, Ordering::Release);
+        self.live_queue.invalidate(None);
+        while self.live_partial_task.is_some() {
+            let _ = self.reclaim_live_partial(true);
+            if self.live_partial_task.is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.live_tap.clear();
+        self.live_tap.shrink_to(0);
+        self.live_tap_start = 0;
     }
     pub fn set_progress_handler(&mut self, handler: impl Fn(usize, usize) + Send + Sync + 'static) {
         self.progress = Some(Arc::new(handler));
@@ -602,6 +785,13 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             };
         }
         self.active = Some(id);
+        self.live_queue.begin_utterance(id);
+        self.live_tap.clear();
+        self.live_tap_start = 0;
+        #[cfg(feature = "native-capture")]
+        if let Some(segmenter) = self.live_segmenter.as_mut() {
+            segmenter.reset();
+        }
         Ok(StartOutcome::Recording)
     }
     fn settle_warmup_fault(&mut self) -> io::Result<()> {
@@ -635,6 +825,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         cancel: &StageCancellation,
     ) -> io::Result<super::CancellationResult> {
         let outcome = cancel.cancel()?;
+        self.live_partial_cancel.store(true, Ordering::Release);
+        self.live_queue.invalidate(None);
         if self.active == Some(id) {
             self.active = None;
             self.clear_notice(id);
@@ -673,6 +865,8 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 "no active capture",
             ));
         }
+        // D5: the final request preempts display-only partials.
+        self.reclaim_live_partial_blocking();
         self.last_activity = Instant::now();
         let mut lease = match self.capture.as_mut().expect("capture owner").finish(id) {
             Ok(lease) => lease,
@@ -794,7 +988,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
     pub fn tick(&mut self, now: Instant, deadline: Deadline) -> io::Result<()> {
         self.poll_workers();
         self.settle_warmup_fault()?;
-        if self.stage.is_none() && self.asr_task.is_none() {
+        if self.stage.is_none() && self.asr_task.is_none() && self.live_partial_task.is_none() {
             return Err(io::Error::other("ASR warmup owner lost"));
         }
         self.schedule_llama(deadline);
@@ -803,6 +997,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         }
         if self.active.is_none()
             && self.asr_task.is_none()
+            && self.live_partial_task.is_none()
             && (self.asr_warm || self.llama.is_some())
             && self
                 .idle_unload
@@ -858,6 +1053,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         }
         self.asr_cancel.store(true, Ordering::Release);
         self.llama_cancel.store(true, Ordering::Release);
+        self.reclaim_live_partial_blocking();
         if let Some(receiver) = self.asr_task.take() {
             let (stage, _, _) = receiver
                 .recv()
@@ -888,6 +1084,24 @@ impl<S, V> Drop for DaemonPipeline<S, V> {
     fn drop(&mut self) {
         self.asr_cancel.store(true, Ordering::Release);
         self.llama_cancel.store(true, Ordering::Release);
+        // Inline reclaim (bounded impl methods are unavailable in Drop):
+        // cancel the segment, then take the stage back if it returns.
+        self.live_partial_cancel.store(true, Ordering::Release);
+        self.live_queue.invalidate(None);
+        if let Some(receiver) = self.live_partial_task.take() {
+            loop {
+                match receiver.try_recv() {
+                    Ok((stage, _, _, _)) => {
+                        self.stage = Some(stage);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         if let Some(receiver) = self.asr_task.take() {
             if let Ok((stage, _, _)) = receiver.recv() {
                 self.stage = Some(stage);
@@ -982,6 +1196,23 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
         let model = format!("/proc/self/fd/{}", model.as_raw_fd());
         let vad = crate::capture::silero::SileroVad::open(&core, &model)
             .map_err(|_| io::Error::other("VAD initialization failed"))?;
+        // T4 tap VAD: a second instance so incremental probabilities
+        // never disturb the final batch `speech_samples` state (which
+        // resets first anyway). Display-only; failure degrades to no
+        // live transcript, never to a failed final path.
+        let live_segmenter = crate::capture::silero::SileroVad::open(&core, &model)
+            .ok()
+            .map(|tap_vad| {
+                crate::capture::segmenter::Segmenter::new(
+                    tap_vad,
+                    crate::capture::segmenter::SegmenterConfig {
+                        threshold: 0.5,
+                        silence_hangover_ms: 700,
+                        min_segment_ms: 300,
+                        max_segment_sec: 15,
+                    },
+                )
+            });
         let mut daemon = Self::open_with_store(
             home,
             runtime,
@@ -996,6 +1227,7 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
             authority,
             registry,
         )?;
+        daemon.live_segmenter = live_segmenter;
         daemon._vad_generation = Some(generation);
         Ok(daemon)
     }
@@ -1110,6 +1342,66 @@ impl
             authority,
             registry,
         )
+    }
+    /// T4/T5 production wiring: install live-transcript config on the
+    /// tap segmenter and enable the segment queue pump.
+    pub fn with_live_transcript(
+        mut self,
+        live: &crate::config::LiveTranscriptConfig,
+        vad_threshold: f64,
+        max_utterance_sec: u64,
+    ) -> Self {
+        self.live_enabled = live.enabled;
+        if let Some(segmenter) = self.live_segmenter.as_mut() {
+            segmenter.set_config(
+                crate::capture::segmenter::SegmenterConfig::from_live_transcript(
+                    live,
+                    vad_threshold,
+                    max_utterance_sec,
+                ),
+            );
+        }
+        self
+    }
+    /// T4 tap poll: copy newly captured frames, feed the segmenter,
+    /// and return every segment closed since the last poll with its
+    /// PCM slice (a copy; the tap window is scrubbed as it drains).
+    pub fn poll_closed_live_segments(
+        &mut self,
+    ) -> Vec<(crate::capture::segmenter::Segment, Vec<i16>)> {
+        if !self.live_enabled {
+            return Vec::new();
+        }
+        let Some(segmenter) = self.live_segmenter.as_mut() else {
+            return Vec::new();
+        };
+        let mut fresh: Vec<i16> = Vec::new();
+        if let Some(capture) = self.capture.as_mut() {
+            capture.poll_frames(&mut fresh);
+        }
+        if !fresh.is_empty() {
+            let _ = segmenter.push_samples(&fresh);
+            self.live_tap.extend_from_slice(&fresh);
+            fresh.fill(0);
+        }
+        let mut closed = Vec::new();
+        while let Some(segment) = segmenter.poll_closed_segment() {
+            let start = segment.start_sample.saturating_sub(self.live_tap_start) as usize;
+            let end = segment.end_sample.saturating_sub(self.live_tap_start) as usize;
+            if start <= end && end <= self.live_tap.len() {
+                closed.push((segment, self.live_tap[start..end].to_vec()));
+            }
+        }
+        if let Some((last, _)) = closed.last() {
+            let drain = (last.end_sample.saturating_sub(self.live_tap_start)) as usize;
+            let drain = drain.min(self.live_tap.len());
+            for sample in &mut self.live_tap[..drain] {
+                *sample = 0;
+            }
+            self.live_tap.drain(..drain);
+            self.live_tap_start = last.end_sample;
+        }
+        closed
     }
 }
 
@@ -1272,6 +1564,121 @@ while True:
         ));
         assert_eq!(daemon.take_completion(), Some((200, "hello ".into())));
         assert_eq!(daemon.take_completion(), None);
+        daemon.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// T5 pump: a closed segment is transcribed on the serial worker
+    /// during recording, cold submits are skipped, and the final
+    /// request preempts any partial without losing delivery.
+    #[test]
+    fn live_segment_pump_transcribes_during_recording_and_final_preempts() {
+        use super::super::partial_queue::EnqueueOutcome;
+        use crate::capture::{CaptureSource, SourceError, SpeechDetector};
+        use std::os::unix::fs::PermissionsExt;
+        struct Source;
+        impl CaptureSource for Source {
+            fn start(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<Vec<i16>, SourceError> {
+                Ok(vec![1; 2400])
+            }
+            fn cancel(&mut self) -> Result<(), SourceError> {
+                Ok(())
+            }
+        }
+        struct Vad;
+        impl SpeechDetector for Vad {
+            fn speech(&mut self, samples: &[i16]) -> Result<Vec<i16>, String> {
+                Ok(samples.to_vec())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("vold-live-pump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = root.join("asr");
+        std::fs::write(
+            &script,
+            r##"#!/usr/sbin/python3
+import json,os,socket
+p=os.environ['XDG_RUNTIME_DIR']+'/vold/asr.sock'
+s=socket.socket(socket.AF_UNIX);s.bind(p);os.chmod(p,0o600);s.listen(1)
+c,_=s.accept();f=c.makefile('rwb',buffering=0)
+while True:
+ line=f.readline()
+ if not line: break
+ q=json.loads(line)
+ if q['op']=='warmup': f.write(b'{"op":"warmup","status":"ready"}\n')
+ elif q['op']=='transcribe': f.write(json.dumps({'status':'ok','utterance_id':q['utterance_id'],'text':'hello','latency_ms':1}).encode()+b'\n')
+ elif q['op']=='cancel': f.write(json.dumps({'status':'cancelled','utterance_id':q['utterance_id']}).encode()+b'\n')
+ else: break
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = || Deadline(Instant::now() + Duration::from_secs(3));
+        let mut daemon = DaemonPipeline::open(
+            &root,
+            &runtime,
+            &script,
+            Source,
+            Vad,
+            Profile::Default,
+            vec![],
+            deadline(),
+        )
+        .unwrap()
+        .with_live_transcript_enabled(true);
+        daemon.llama_test_launches = Some(0);
+        assert_eq!(
+            daemon.start(7, deadline()).unwrap(),
+            StartOutcome::Recording
+        );
+        // Cold worker: display-only segments are skipped, never warmed.
+        let pcm: Vec<u8> = vec![1i16; 1600]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert_eq!(
+            daemon.submit_live_segment_pcm(7, 0, pcm.clone()),
+            EnqueueOutcome::SkippedCold
+        );
+        // Wait for warmup to land.
+        let until = Instant::now() + Duration::from_secs(10);
+        while daemon.worker_health(Instant::now()).0 != "ready" {
+            daemon.poll().unwrap();
+            assert!(Instant::now() < until, "asr never became ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            daemon.submit_live_segment_pcm(7, 0, pcm),
+            EnqueueOutcome::Queued
+        );
+        let mut got = None;
+        let until = Instant::now() + Duration::from_secs(10);
+        while got.is_none() {
+            daemon.poll().unwrap();
+            got = daemon.poll_live_partial();
+            assert!(Instant::now() < until, "partial never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, Some((7, 0, "hello".to_string())));
+        // Final preempts a fresh partial; delivery still succeeds.
+        let pcm: Vec<u8> = vec![1i16; 1600]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        daemon.submit_live_segment_pcm(7, 1, pcm);
+        let result = daemon
+            .finish_dictation(7, &StageCancellation::default())
+            .unwrap();
+        assert!(matches!(result, StageOutcome::Delivered { .. }));
+        assert_eq!(daemon.take_completion(), Some((7, "hello ".into())));
         daemon.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
