@@ -1760,6 +1760,25 @@ Rectangle {
                                 }
                             }
                         }
+                        Rectangle {
+                            Layout.fillWidth: true; implicitHeight: ltCol.implicitHeight + 28; color: "#262626"; border.color: "#393939"; border.width: 1
+                            ColumnLayout {
+                                id: ltCol; anchors.fill: parent; anchors.margins: 14; spacing: 8
+                                Text { text: "LIVE TRANSCRIPT"; color: "#8d8d8d"; font.pixelSize: 10 }
+                                CheckBox {
+                                    Layout.fillWidth: true
+                                    text: "Show live transcription while recording"
+                                    checked: root.cfg && root.cfg.live_transcript ? Boolean(root.cfg.live_transcript.enabled) : false
+                                    onToggled: root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.enabled = checked; })
+                                    contentItem: Text { text: parent.text; color: "#f4f4f4"; font.pixelSize: 12; leftPadding: parent.indicator.width + 6; verticalAlignment: Text.AlignVCenter; wrapMode: Text.WordWrap }
+                                }
+                                Text { text: "Provisional segment text in the status bar while you speak. Display only: never saved, logged, or delivered. Save settings, then restart the service, to apply."; color: "#8d8d8d"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                Text { text: "Silence hangover (ms)"; color: "#c6c6c6"; font.pixelSize: 11 }
+                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.silence_hangover_ms) : "700"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.silence_hangover_ms = n; }); } }
+                                Text { text: "Max segment (seconds)"; color: "#c6c6c6"; font.pixelSize: 11 }
+                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.max_segment_sec) : "15"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.max_segment_sec = n; }); } }
+                            }
+                        }
                     }
 
                     // --- TAB 7: PRIVACY & LAUNCHER ---
