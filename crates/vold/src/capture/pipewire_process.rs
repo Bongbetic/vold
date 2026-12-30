@@ -27,6 +27,7 @@ const DISCONNECTED: u8 = 5;
 const CANCELLED: u8 = 6;
 const INVALID: u8 = 7;
 const LEVEL: u8 = 8;
+const CHUNK: u8 = 9;
 
 pub(super) fn monotonic_nanos() -> io::Result<u64> {
     let mut value = libc::timespec {
@@ -81,6 +82,17 @@ pub fn capture_helper_main() -> io::Result<()> {
                 output.write_all(&stamp.to_le_bytes())?;
             }
             Notice::Warning => output.write_all(&[WARNING])?,
+            Notice::Chunk(mut samples) => {
+                let mut bytes = Vec::with_capacity(samples.len() * 2 + 5);
+                bytes.push(CHUNK);
+                bytes.extend_from_slice(&((samples.len() * 2) as u32).to_le_bytes());
+                for sample in &samples {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                samples.fill(0);
+                output.write_all(&bytes)?;
+                bytes.fill(0);
+            }
             Notice::Level(value) => {
                 let le = value.to_le_bytes();
                 output.write_all(&[LEVEL, le[0], le[1]])?;
@@ -91,12 +103,12 @@ pub fn capture_helper_main() -> io::Result<()> {
     let result = recorder.join().unwrap_or(Err(CaptureFailure::Disconnected));
     match result {
         Ok(mut samples) => {
-            let mut bytes = Vec::with_capacity(samples.len() * 2 + 9);
+            // Audio already streamed as CHUNKs; AUDIO declares the total
+            // byte count the parent validates against its buffer at EOF.
+            // (Parents also accept a legacy AUDIO payload with no chunks.)
+            let mut bytes = Vec::with_capacity(9);
             bytes.push(AUDIO);
             bytes.extend_from_slice(&((samples.len() as u64) * 2).to_le_bytes());
-            for sample in &samples {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
             samples.fill(0);
             let result = output.write_all(&bytes).and_then(|()| output.flush());
             bytes.fill(0);
@@ -122,6 +134,7 @@ struct Attempt {
     ready: bool,
     header: Vec<u8>,
     expected_bytes: Option<usize>,
+    chunk_remaining: usize,
     bytes: Vec<u8>,
     max_bytes: usize,
     latest_level: u16,
@@ -141,6 +154,16 @@ impl Attempt {
 
     fn accept(&mut self, mut data: &[u8], warning: &mut bool) -> Result<(), SourceError> {
         while !data.is_empty() {
+            if self.chunk_remaining > 0 {
+                let take = data.len().min(self.chunk_remaining);
+                if self.bytes.len() + take > self.max_bytes {
+                    return Err(SourceError::InvalidBuffer);
+                }
+                self.bytes.extend_from_slice(&data[..take]);
+                self.chunk_remaining -= take;
+                data = &data[take..];
+                continue;
+            }
             if let Some(expected) = self.expected_bytes {
                 if data.len() > expected - self.bytes.len() {
                     return Err(SourceError::InvalidBuffer);
@@ -156,6 +179,7 @@ impl Attempt {
                     WARNING if self.ready => *warning = true,
                     LEVEL if self.ready => self.header.push(code),
                     AUDIO if self.ready => self.header.push(code),
+                    CHUNK if self.ready => self.header.push(code),
                     UNAVAILABLE => return Err(SourceError::Unavailable),
                     DISCONNECTED => return Err(SourceError::Disconnected),
                     CANCELLED => return Err(SourceError::Cancelled),
@@ -163,7 +187,11 @@ impl Attempt {
                 }
                 continue;
             }
-            let expected_hdr = if self.header[0] == LEVEL { 3 } else { 9 };
+            let expected_hdr = match self.header[0] {
+                LEVEL => 3,
+                CHUNK => 5,
+                _ => 9,
+            };
             let size = data.len().min(expected_hdr - self.header.len());
             self.header.extend_from_slice(&data[..size]);
             data = &data[size..];
@@ -172,6 +200,14 @@ impl Attempt {
                     LEVEL => {
                         let val = u16::from_le_bytes([self.header[1], self.header[2]]);
                         self.latest_level = val.min(10_000);
+                    }
+                    CHUNK => {
+                        let len =
+                            u32::from_le_bytes(self.header[1..5].try_into().unwrap()) as usize;
+                        if !len.is_multiple_of(2) || self.bytes.len() + len > self.max_bytes {
+                            return Err(SourceError::InvalidBuffer);
+                        }
+                        self.chunk_remaining = len;
                     }
                     READY => {
                         let value = u64::from_le_bytes(self.header[1..].try_into().unwrap());
@@ -426,6 +462,7 @@ impl CaptureSource for PipeWireSource {
             ready: false,
             header: Vec::with_capacity(9),
             expected_bytes: None,
+            chunk_remaining: 0,
             bytes: Vec::new(),
             max_bytes,
             latest_level: 0,
@@ -543,6 +580,7 @@ mod tests {
             ready: false,
             header: Vec::with_capacity(9),
             expected_bytes: None,
+            chunk_remaining: 0,
             bytes: Vec::new(),
             max_bytes: 64,
             latest_level: 0,

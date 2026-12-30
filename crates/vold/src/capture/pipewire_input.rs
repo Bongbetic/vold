@@ -14,11 +14,14 @@ pub enum Control {
     Release,
     Cancel,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     Started(u64),
     Warning,
     Level(u16),
+    /// Newly recorded samples, streamed live so the parent tap can
+    /// segment during recording instead of only at utterance end.
+    Chunk(Vec<i16>),
 }
 
 /// Compute normalized scalar RMS (`0..=10000` => `0.0000..=1.0000`) with gentle speech gain.
@@ -98,26 +101,28 @@ impl State {
         }
         ClockEvent::Continue
     }
-    fn on_frames(&mut self, now: Instant, frames: &[[u8; 2]]) {
+    fn on_frames(&mut self, now: Instant, frames: &[[u8; 2]]) -> usize {
         if self.failed.is_some() {
-            return;
+            return 0;
         }
         if !self.streaming
             && now.saturating_duration_since(self.started) >= Duration::from_millis(500)
         {
             self.failed = Some(CaptureFailure::Unavailable);
-            return;
+            return 0;
         }
         if !frames.is_empty() {
             self.streaming = true;
         }
         let remaining = self.limit.saturating_sub(self.samples.len());
+        let appended = remaining.min(frames.len());
         self.samples.extend(
             frames
                 .iter()
                 .take(remaining)
                 .map(|frame| i16::from_le_bytes(*frame)),
         );
+        appended
     }
     fn on_loss(&mut self) {
         self.failed = Some(if self.streaming {
@@ -240,11 +245,15 @@ fn record_since(
             let (frames, _) = bytes[offset..end].as_chunks::<2>();
             let was_streaming = s.streaming;
             let now = Instant::now();
-            s.on_frames(now, frames);
+            let appended = s.on_frames(now, frames);
             if !was_streaming && s.streaming {
                 if let Ok(stamp) = process::monotonic_nanos() {
                     let _ = readiness.send(Notice::Started(stamp));
                 }
+            }
+            if appended > 0 {
+                let chunk = s.samples[s.samples.len() - appended..].to_vec();
+                let _ = readiness.send(Notice::Chunk(chunk));
             }
             if s.streaming && !frames.is_empty() {
                 let due = last_level_sent.is_none_or(|prev| {

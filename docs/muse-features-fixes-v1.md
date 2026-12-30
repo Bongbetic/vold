@@ -415,7 +415,7 @@ models under `~/.local/share/vold/models`. No bong-* skills used.
   status/doctor). A separate `rg` sweep over retained soak logs was not
   possible because the soak deletes per-cycle dirs by design;
   socket/file perms unchanged (0600 sockets, existing tests).
-- **Release readiness:** notes drafted (`docs/releases/v1.3.5.md`),
+- **Post-1.3.5 live-tap bug (fixed in 1.3.6):** owners saw no live text\n  during recording (only final text at key-release). Root cause: the\n  PipeWire capture helper sent audio as one AUDIO blob at utterance end,\n  so `poll_frames` returned nothing during recording and the segmenter\n  starved (`partial_segments_emitted` stayed 0). Fix: helper streams\n  CHUNK notices per buffer; parent appends chunk payloads and treats\n  AUDIO as a total-length declaration (legacy AUDIO payloads still\n  accepted). Regression test `pipewire_tap_streams_chunks_before_finish`.\n  Dashboard gained a Live Transcript toggle card (Pipeline settings,\n  same config round-trip; save + restart applies) in the same release.\n- **Release readiness:** notes drafted (`docs/releases/v1.3.5.md`),
   xbps template bumped to 1.3.5 in-tree. Still NOT done: tag-driven xbps
   release itself, live reference-host microphone journeys (T9.3/T9.4 live
   variants), DMS sized check, golden paced run. Do not tag until the

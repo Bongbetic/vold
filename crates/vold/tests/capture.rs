@@ -1014,6 +1014,67 @@ fn helper_rejects_late_readiness_and_incomplete_audio() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// T4 tap regression: audio streamed as CHUNKs during recording must be
+/// visible via `poll_frames` BEFORE `finish()` (previously the helper only
+/// sent one AUDIO blob at the end, so the live segmenter always starved
+/// and no live transcript could ever appear in production).
+#[cfg(feature = "native-capture")]
+#[test]
+fn pipewire_tap_streams_chunks_before_finish() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    use vold::capture::{pipewire_input::PipeWireSource, CaptureSource};
+
+    let root = std::env::temp_dir().join(format!("vold-helper-tap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let helper = root.join("helper");
+    std::fs::write(
+        &helper,
+        "#!/usr/bin/env python3\n\
+import sys, time\n\
+trigger = int(sys.argv[2])\n\
+out = sys.stdout.buffer\n\
+out.write(bytes([1]) + (trigger + 1000000).to_bytes(8, 'little'))\n\
+chunk = b''.join((1000 + i).to_bytes(2, 'little', signed=True) for i in range(1600))\n\
+out.write(bytes([9]) + len(chunk).to_bytes(4, 'little') + chunk)\n\
+out.flush()\n\
+time.sleep(0.4)\n\
+cmd = sys.stdin.buffer.read(1)\n\
+out.write(bytes([3]) + len(chunk).to_bytes(8, 'little'))\n\
+out.flush()\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut source = PipeWireSource::with_helper(120, helper);
+    source.start().unwrap();
+    let started = Instant::now();
+    while !source.has_started() {
+        assert!(started.elapsed() < Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut tapped: Vec<i16> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while tapped.len() < 1600 {
+        source.poll_frames(&mut tapped);
+        assert!(
+            Instant::now() < deadline,
+            "tap received only {} samples before finish",
+            tapped.len()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!source.is_finished(), "samples arrived only after finish");
+    let finished = source.finish().unwrap();
+    assert_eq!(finished.len(), 1600);
+    assert_eq!(tapped, finished);
+    assert_eq!(finished[0], 1000);
+    assert_eq!(finished[1599], 2599);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(feature = "native-capture")]
 #[test]
 fn automatic_cap_retires_a_stalled_helper_without_another_trigger() {
