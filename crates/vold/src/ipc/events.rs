@@ -149,8 +149,15 @@ impl EventBroadcaster {
 impl EventSink for EventBroadcaster {
     fn publish(&mut self, event: &Event) -> Result<(), IpcError> {
         // Defense-in-depth redaction (`R4`, §8.3): sensitive events never expose app_id.
-        let safe =
-            Event::redacted(event.as_wire().clone()).map_err(|_| IpcError::MalformedMessage)?;
+        // Partial transcripts are the exception: their text exists only for
+        // these live socket subscribers (display-only, §8); redacted forms
+        // are for logging/replay/persistence, which never see live text.
+        let safe = match event.as_wire() {
+            EventWire::PartialTranscript { .. } => event.clone(),
+            _ => {
+                Event::redacted(event.as_wire().clone()).map_err(|_| IpcError::MalformedMessage)?
+            }
+        };
 
         let bytes = encode_event(&safe)?;
         let snapshot = to_snapshot_event(safe.as_wire());

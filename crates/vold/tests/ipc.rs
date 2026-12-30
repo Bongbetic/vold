@@ -229,6 +229,53 @@ fn events_broadcaster_sends_snapshot_redacts_sensitive_and_clears_open_notices()
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Live partial text exists only for socket subscribers: the broadcaster
+/// must NOT apply the logging redaction (which clears text) to it, while
+/// sensitive state events still lose app_id. Regression: live transcript
+/// published empty text because publish() redacted every event.
+#[test]
+fn events_broadcaster_delivers_partial_text_but_redacts_sensitive_state() {
+    let dir = temp_dir("events-partial");
+    let sock = dir.join("events.sock");
+    let mut broadcaster = EventBroadcaster::bind(&sock).unwrap();
+    let mut sub = EventSubscriber::connect(&sock, Duration::from_millis(500)).unwrap();
+    assert_eq!(broadcaster.accept_subscribers().unwrap(), 1);
+    let _snapshot = sub.next_event().unwrap().unwrap();
+
+    let partial = Event::try_from(EventWire::PartialTranscript {
+        utterance_id: 7,
+        segment_id: 0,
+        text: "hello live world".into(),
+        final_segment: false,
+    })
+    .unwrap();
+    broadcaster.publish(&partial).unwrap();
+    let got = sub.next_event().unwrap().unwrap();
+    match got.as_wire() {
+        EventWire::PartialTranscript { text, .. } => assert_eq!(text, "hello live world"),
+        _other => panic!("expected partial_transcript"),
+    }
+
+    let sensitive_state = Event::redacted(EventWire::StateChanged {
+        state: State::ListeningPtt,
+        mode: Some(Mode::Ptt),
+        utterance_id: Some(7),
+        profile: Some("default".into()),
+        app_id: Some("org.keepassxc.KeePassXC".into()),
+        sensitive: true,
+        output: "eDP-1".into(),
+    })
+    .unwrap();
+    broadcaster.publish(&sensitive_state).unwrap();
+    let got = sub.next_event().unwrap().unwrap();
+    match got.as_wire() {
+        EventWire::StateChanged { app_id, .. } => assert!(app_id.is_none()),
+        _other => panic!("expected state_changed"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_ac3_partial_control_frame_keeps_poll_responsive() {
     use std::io::Write;

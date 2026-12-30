@@ -67,6 +67,8 @@ ShellRoot {
                 !(e.sensitive && e.app_id !== null) && !(e.state === "IDLE" && (e.mode !== null || e.utterance_id !== null || e.profile !== null || e.app_id !== null));
         } else if (e.event === "audio_level") {
             fields = ["event", "utterance_id", "rms"]; valid = id(e.utterance_id) && typeof e.rms === "number" && isFinite(e.rms);
+                } else if (e.event === "partial_transcript") {
+            fields = ["event", "utterance_id", "segment_id", "text", "final_segment"]; valid = id(e.utterance_id) && u32(e.segment_id) && str(e.text) && e.text.length <= 8192 && typeof e.final_segment === "boolean";
         } else if (e.event === "chunk_progress") {
             fields = ["event", "utterance_id", "current_chunk", "total_chunks"]; valid = id(e.utterance_id) && u32(e.current_chunk) && u32(e.total_chunks) && e.current_chunk > 0 && e.current_chunk <= e.total_chunks;
         } else if (e.event === "transient_notice") {
