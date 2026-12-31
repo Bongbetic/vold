@@ -283,16 +283,26 @@ Item {
 
                     // Live transcript (T6): transient, provisional, recording-only.
                     // Shown at full strength in the modal card with the
-                    // Listening/Warming-up copy above it.
-                    Text {
+                    // Listening/Warming-up copy above it. Shows the newest
+                    // three lines: maximumLineCount would keep the oldest.
+                    Item {
+                        id: liveClip
                         Layout.fillWidth: true
                         visible: (root.model.live_text || "").length > 0
-                        text: "live · " + (root.model.live_text || "")
-                        color: Spec.TOKENS.textPrimary
-                        font.family: Spec.TOKENS.fontSans
-                        font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
-                        wrapMode: Text.WordWrap
-                        maximumLineCount: 3
+                        clip: true
+                        implicitWidth: liveText.implicitWidth
+                        implicitHeight: liveText.lineCount > 0 ? Math.ceil(liveText.contentHeight / liveText.lineCount * Math.min(3, liveText.lineCount)) : 0
+
+                        Text {
+                            id: liveText
+                            width: liveClip.width
+                            anchors.bottom: parent.bottom
+                            text: "live · " + (root.model.live_text || "")
+                            color: Spec.TOKENS.textPrimary
+                            font.family: Spec.TOKENS.fontSans
+                            font.pixelSize: Math.round(Spec.TOKENS.fontSizePx * root.textScale)
+                            wrapMode: Text.WordWrap
+                        }
                     }
 
                     Text {

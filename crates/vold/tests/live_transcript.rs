@@ -159,7 +159,8 @@ fn live_transcript_real_audio_segments_transcribe_in_order_and_final_delivers() 
     // T4 tap with the real Silero model.
     let vad = SileroVad::open(&ort, &silero_model).unwrap();
     let mut segmenter = Segmenter::new(vad, segmenter_config());
-    let segments = drain_segments(&mut segmenter, &pcm, 4096);
+    // 341 samples = one PipeWire poll (1024-frame quantum at 48 kHz).
+    let segments = drain_segments(&mut segmenter, &pcm, 341);
     assert!(
         segments.len() >= 2,
         "expected >=2 closed segments, got {}: {segments:?}",
@@ -289,9 +290,10 @@ fn live_transcript_real_audio_segments_transcribe_in_order_and_final_delivers() 
         long.truncate(total_samples / 512 * 512);
         let vad = SileroVad::open(&ort, &silero_model).unwrap();
         let mut seg2 = Segmenter::new(vad, segmenter_config());
-        let segs = drain_segments(&mut seg2, &long, 8192);
+        let segs = drain_segments(&mut seg2, &long, 341);
         assert!(!segs.is_empty(), "{label}: no segments");
-        let max_len = 15 * 16000 + 700 * 16 + 512;
+        let cfg = segmenter_config();
+        let max_len = cfg.max_segment_sec * 16000 + cfg.silence_hangover_ms * 16 + 512;
         for (i, s) in segs.iter().enumerate() {
             assert_eq!(s.id, i as u32, "{label}: ids monotonic");
             assert!(

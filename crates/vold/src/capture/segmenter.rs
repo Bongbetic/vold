@@ -63,11 +63,19 @@ struct OpenSegment {
     last_speech_end: u64,
 }
 
+/// Samples per VAD frame (Silero v5 at 16 kHz).
+const FRAME: usize = 512;
+
 pub struct Segmenter<V: VadProb> {
     vad: V,
     config: SegmenterConfig,
     next_id: u32,
+    /// Samples pushed since `reset()`, including the unframed `pending` tail.
+    /// Frame positions are `total_samples - pending.len()`, so offsets stay
+    /// absolute even after `cancel()` drops pending samples.
     total_samples: u64,
+    /// Unframed tail (< FRAME samples), kept until a full frame or `finish()`.
+    pending: Vec<i16>,
     open: Option<OpenSegment>,
     closed: VecDeque<Segment>,
 }
@@ -79,6 +87,7 @@ impl<V: VadProb> Segmenter<V> {
             config,
             next_id: 0,
             total_samples: 0,
+            pending: Vec::with_capacity(FRAME),
             open: None,
             closed: VecDeque::new(),
         }
@@ -92,16 +101,25 @@ impl<V: VadProb> Segmenter<V> {
         self.vad.reset();
         self.next_id = 0;
         self.total_samples = 0;
+        self.clear_pending();
         self.open = None;
         self.closed.clear();
     }
 
-    /// Drop any open/closed segment state (cancel mid-utterance).
+    /// Drop the unframed tail and any open/closed segment state (cancel
+    /// mid-utterance). Offsets keep counting the dropped samples.
     pub fn cancel(&mut self) {
+        self.clear_pending();
         self.open = None;
         self.closed.clear();
     }
 
+    fn clear_pending(&mut self) {
+        self.pending.fill(0);
+        self.pending.clear();
+    }
+
+    /// Samples pushed since `reset()`, including any unframed tail.
     pub fn total_samples(&self) -> u64 {
         self.total_samples
     }
@@ -120,40 +138,63 @@ impl<V: VadProb> Segmenter<V> {
         }
     }
 
-    /// Feed newly captured samples (any length; framed at 512 internally,
-    /// final partial frame zero-padded for the model only).
+    /// Feed newly captured samples (any length). The VAD only ever sees full
+    /// 512-sample frames: a short tail waits in `pending` for the next push,
+    /// so poll sizes do not change framing. A VAD error skips that frame but
+    /// input keeps being consumed, so offsets stay aligned with the caller's
+    /// stream; the first error is returned after the whole input is consumed.
     pub fn push_samples(&mut self, samples: &[i16]) -> Result<(), String> {
-        for chunk in samples.chunks(512) {
-            let frame_start = self.total_samples;
-            let frame_end = frame_start + chunk.len() as u64;
-            let mut frame = [0.0f32; 512];
-            for (out, input) in frame.iter_mut().zip(chunk.iter()) {
-                *out = f32::from(*input) / 32768.0;
+        let mut first_err = None;
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let take = (FRAME - self.pending.len()).min(rest.len());
+            self.pending.extend_from_slice(&rest[..take]);
+            self.total_samples += take as u64;
+            rest = &rest[take..];
+            if self.pending.len() == FRAME {
+                if let Err(e) = self.process_pending() {
+                    first_err.get_or_insert(e);
+                }
             }
-            let prob = self.vad.probability(&frame)?;
-            self.total_samples = frame_end;
-            if prob >= self.config.threshold {
-                match &mut self.open {
-                    Some(open) => open.last_speech_end = frame_end,
-                    None => {
-                        self.open = Some(OpenSegment {
-                            start: frame_start,
-                            last_speech_end: frame_end,
-                        });
-                    }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Frame and classify `pending` (1..=FRAME real samples; a short frame is
+    /// zero-padded for the model only). The frame is consumed even when the
+    /// VAD fails, so later positions stay correct.
+    fn process_pending(&mut self) -> Result<(), String> {
+        let frame_end = self.total_samples;
+        let frame_start = frame_end - self.pending.len() as u64;
+        let mut frame = [0.0f32; FRAME];
+        for (out, input) in frame.iter_mut().zip(self.pending.iter()) {
+            *out = f32::from(*input) / 32768.0;
+        }
+        self.clear_pending();
+        let prob = self.vad.probability(&frame);
+        frame.fill(0.0);
+        let prob = prob?;
+        if prob >= self.config.threshold {
+            match &mut self.open {
+                Some(open) => open.last_speech_end = frame_end,
+                None => {
+                    self.open = Some(OpenSegment {
+                        start: frame_start,
+                        last_speech_end: frame_end,
+                    });
                 }
-                if let Some(open) = &self.open {
-                    if frame_end.saturating_sub(open.start) >= self.config.max_samples() {
-                        let end = frame_end;
-                        self.close(end);
-                    }
-                }
-            } else if let Some(open) = &self.open {
-                let silence = frame_end.saturating_sub(open.last_speech_end);
-                if silence >= self.config.hangover_samples() {
-                    let end = open.last_speech_end;
+            }
+            if let Some(open) = &self.open {
+                if frame_end.saturating_sub(open.start) >= self.config.max_samples() {
+                    let end = frame_end;
                     self.close(end);
                 }
+            }
+        } else if let Some(open) = &self.open {
+            let silence = frame_end.saturating_sub(open.last_speech_end);
+            if silence >= self.config.hangover_samples() {
+                let end = open.last_speech_end;
+                self.close(end);
             }
         }
         Ok(())
@@ -163,8 +204,13 @@ impl<V: VadProb> Segmenter<V> {
         self.closed.pop_front()
     }
 
-    /// End of utterance: close any open segment at its last speech sample.
+    /// End of utterance: frame any unframed tail as one final zero-padded
+    /// frame (a VAD error skips it), then close the open segment at its last
+    /// speech sample.
     pub fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let _ = self.process_pending();
+        }
         if let Some(open) = &self.open {
             let end = open.last_speech_end;
             self.close(end);
@@ -187,6 +233,8 @@ impl VadProb for super::silero::SileroVad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     struct FakeVad {
         probs: Vec<f32>,
@@ -316,5 +364,152 @@ mod tests {
         seg.push_samples(&frames(3)).unwrap();
         seg.finish();
         assert_eq!(seg.poll_closed_segment(), None);
+    }
+
+    /// Speech only when the whole 512-sample frame is non-zero, so a
+    /// zero-padded short frame reads as silence. Calls are counted through
+    /// a shared cell that `reset()` does not clear.
+    struct ContentVad {
+        calls: Rc<Cell<usize>>,
+    }
+    impl VadProb for ContentVad {
+        fn probability(&mut self, frame: &[f32; 512]) -> Result<f32, String> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(if frame.iter().all(|s| *s != 0.0) {
+                0.9
+            } else {
+                0.1
+            })
+        }
+    }
+
+    /// Speech (amplitude 100) and silence alternate in 4000-sample blocks,
+    /// giving three speech segments.
+    fn alternating_signal() -> Vec<i16> {
+        (0..6)
+            .flat_map(|block| vec![if block % 2 == 0 { 100i16 } else { 0 }; 4000])
+            .collect()
+    }
+
+    #[test]
+    fn segmenter_framing_is_independent_of_push_sizes() {
+        let signal = alternating_signal();
+        let run = |piece: usize| {
+            let calls = Rc::new(Cell::new(0));
+            let mut seg = Segmenter::new(
+                ContentVad {
+                    calls: calls.clone(),
+                },
+                config(),
+            );
+            for part in signal.chunks(piece) {
+                seg.push_samples(part).unwrap();
+            }
+            seg.finish();
+            let mut out = Vec::new();
+            while let Some(s) = seg.poll_closed_segment() {
+                out.push(s);
+            }
+            (out, calls.get())
+        };
+        let expected = vec![
+            Segment {
+                id: 0,
+                start_sample: 0,
+                end_sample: 3584,
+            },
+            Segment {
+                id: 1,
+                start_sample: 8192,
+                end_sample: 11776,
+            },
+            Segment {
+                id: 2,
+                start_sample: 16384,
+                end_sample: 19968,
+            },
+        ];
+        let (big, big_calls) = run(signal.len());
+        assert_eq!(big, expected);
+        assert_eq!(big_calls, 47); // 46 full frames + one padded final frame
+        for piece in [160, 320, 341] {
+            assert_eq!(run(piece), (expected.clone(), 47), "push size {piece}");
+        }
+    }
+
+    #[test]
+    fn segmenter_reset_and_cancel_drop_pending_samples() {
+        let calls = Rc::new(Cell::new(0));
+        let mut seg = Segmenter::new(
+            ContentVad {
+                calls: calls.clone(),
+            },
+            config(),
+        );
+        seg.push_samples(&[100i16; 300]).unwrap();
+        seg.reset();
+        seg.push_samples(&[100i16; 212]).unwrap();
+        assert_eq!(calls.get(), 0, "reset must drop the 300 pending samples");
+
+        let mut seg = Segmenter::new(
+            ContentVad {
+                calls: calls.clone(),
+            },
+            config(),
+        );
+        seg.push_samples(&[100i16; 300]).unwrap();
+        seg.cancel();
+        seg.push_samples(&[100i16; 212]).unwrap();
+        assert_eq!(calls.get(), 0, "cancel must drop the pending samples");
+    }
+
+    #[test]
+    fn segmenter_finish_closes_sub_frame_remainder_as_final_padded_frame() {
+        let mut cfg = config();
+        cfg.min_segment_ms = 10; // 160 samples; the 300-sample tail is long enough
+        let mut seg = Segmenter::new(FakeVad::new(vec![0.9]), cfg);
+        seg.push_samples(&[100i16; 300]).unwrap();
+        assert_eq!(seg.vad.index, 0, "a sub-frame tail is held until finish()");
+        seg.finish();
+        assert_eq!(seg.vad.index, 1, "finish() frames the remainder once");
+        assert_eq!(
+            seg.poll_closed_segment(),
+            Some(Segment {
+                id: 0,
+                start_sample: 0,
+                end_sample: 300
+            })
+        );
+    }
+
+    /// Fails the first frame only, then reports speech.
+    struct FlakyVad {
+        failed: bool,
+    }
+    impl VadProb for FlakyVad {
+        fn probability(&mut self, _frame: &[f32; 512]) -> Result<f32, String> {
+            if self.failed {
+                return Ok(0.9);
+            }
+            self.failed = true;
+            Err("vad unavailable".into())
+        }
+    }
+
+    #[test]
+    fn segmenter_vad_error_keeps_offsets_and_later_pushes_aligned() {
+        let mut seg = Segmenter::new(FlakyVad { failed: false }, config());
+        assert!(seg.push_samples(&[100i16; 512]).is_err());
+        // The failed frame still occupies [0, 512), so speech starts at 512.
+        seg.push_samples(&[100i16; 512]).unwrap();
+        seg.finish();
+        assert_eq!(
+            seg.poll_closed_segment(),
+            Some(Segment {
+                id: 0,
+                start_sample: 512,
+                end_sample: 1024
+            })
+        );
     }
 }

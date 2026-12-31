@@ -441,9 +441,21 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        self.scrub_live_tap();
+    }
+    /// Zero and drop the live tap and the live segmenter's pending tail.
+    /// Call only once the utterance is over (finish, shutdown, cancel or
+    /// fault). The event loop drains the tap only for the active capture,
+    /// and every caller holds `&mut self`, so no drain interleaves.
+    fn scrub_live_tap(&mut self) {
+        self.live_tap.fill(0);
         self.live_tap.clear();
         self.live_tap.shrink_to(0);
         self.live_tap_start = 0;
+        #[cfg(feature = "native-capture")]
+        if let Some(segmenter) = self.live_segmenter.as_mut() {
+            segmenter.cancel();
+        }
     }
     pub fn set_progress_handler(&mut self, handler: impl Fn(usize, usize) + Send + Sync + 'static) {
         self.progress = Some(Arc::new(handler));
@@ -786,8 +798,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         }
         self.active = Some(id);
         self.live_queue.begin_utterance(id);
-        self.live_tap.clear();
-        self.live_tap_start = 0;
+        self.scrub_live_tap();
         #[cfg(feature = "native-capture")]
         if let Some(segmenter) = self.live_segmenter.as_mut() {
             segmenter.reset();
@@ -802,6 +813,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
             self.active = None;
             self.asr_fault = None;
             self.clear_notice(id);
+            self.scrub_live_tap();
             self.terminal = Some((
                 id,
                 match fault {
@@ -830,6 +842,7 @@ impl<S: CaptureSource, V: SpeechDetector> DaemonPipeline<S, V> {
         if self.active == Some(id) {
             self.active = None;
             self.clear_notice(id);
+            self.scrub_live_tap();
             self.capture
                 .as_mut()
                 .expect("capture owner")
