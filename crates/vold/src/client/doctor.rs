@@ -143,10 +143,11 @@ pub fn summarize_daemon_health(health: &serde_json::Value) -> DaemonHealthSummar
         health["can_undo"].as_bool().unwrap_or(false),
     );
     let live = format!(
-        "enabled={} segments_emitted={} dropped={}",
+        "enabled={} segments_emitted={} dropped={} skipped_cold={}",
         health["live_transcript_enabled"].as_bool().unwrap_or(false),
         health["partial_segments_emitted"].as_u64().unwrap_or(0),
         health["partial_dropped"].as_u64().unwrap_or(0),
+        health["partial_skipped_cold"].as_u64().unwrap_or(0),
     );
     DaemonHealthSummary {
         teach,

@@ -150,6 +150,7 @@ fn doctor_health_summary_is_whitelisted_and_content_free() {
         "live_transcript_enabled": true,
         "partial_segments_emitted": 2,
         "partial_dropped": 1,
+        "partial_skipped_cold": 3,
         "output": "zqxcanary output should never appear",
         "asr": "ready",
         "cleanup": "ready",
@@ -171,5 +172,6 @@ fn doctor_health_summary_is_whitelisted_and_content_free() {
         "{}",
         summary.live
     );
+    assert!(summary.live.contains("skipped_cold=3"), "{}", summary.live);
     assert!(summary.workers.contains("asr=ready"), "{}", summary.workers);
 }

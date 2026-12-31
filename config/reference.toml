@@ -49,9 +49,9 @@ layer_poll_interval_ms = 50
 
 [live_transcript]
 enabled = false
-silence_hangover_ms = 700
+silence_hangover_ms = 350
 min_segment_ms = 300
-max_segment_sec = 15
+max_segment_sec = 5
 
 [ui]
 reduced_motion = false

@@ -1207,9 +1207,9 @@ impl<S: CaptureSource> DaemonPipeline<S, crate::capture::silero::SileroVad> {
                     tap_vad,
                     crate::capture::segmenter::SegmenterConfig {
                         threshold: 0.5,
-                        silence_hangover_ms: 700,
+                        silence_hangover_ms: 350,
                         min_segment_ms: 300,
-                        max_segment_sec: 15,
+                        max_segment_sec: 5,
                     },
                 )
             });

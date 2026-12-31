@@ -741,6 +741,7 @@ pub struct DesktopDaemon<C, T, E> {
     learned_applied_last_utterance: std::cell::Cell<bool>,
     partial_segments_emitted: u64,
     partial_dropped: u64,
+    partial_skipped_cold: u64,
     partial_queue: crate::pipeline::PartialQueue,
     live_partial_utterance: Option<u64>,
     live_partial_last_segment: Option<u32>,
@@ -811,6 +812,7 @@ where
             learned_applied_last_utterance: std::cell::Cell::new(false),
             partial_segments_emitted: 0,
             partial_dropped: 0,
+            partial_skipped_cold: 0,
             partial_queue: crate::pipeline::PartialQueue::new(false),
             live_partial_utterance: None,
             live_partial_last_segment: None,
@@ -890,6 +892,7 @@ where
             "live_transcript_enabled": self.config.live_transcript.enabled,
             "partial_segments_emitted": self.partial_segments_emitted,
             "partial_dropped": self.partial_dropped,
+            "partial_skipped_cold": self.partial_skipped_cold,
             "stall_count": self.stall_count,
             "last_stall_ms": self.last_stall_ms,
             "protocol": match self.clipboard.protocol() {
@@ -1191,9 +1194,10 @@ where
         self.partial_queue.invalidate(None);
     }
 
-    /// Sync drop counter from the pipeline-owned segment queue (T5).
-    pub fn sync_partial_counters(&mut self, dropped: u64) {
+    /// Sync drop/skip counters from the pipeline-owned segment queue (T5).
+    pub fn sync_partial_counters(&mut self, dropped: u64, skipped_cold: u64) {
         self.partial_dropped = dropped;
+        self.partial_skipped_cold = skipped_cold;
     }
 
     pub fn enqueue_partial(
@@ -1202,6 +1206,7 @@ where
     ) -> crate::pipeline::EnqueueOutcome {
         let outcome = self.partial_queue.enqueue(request);
         self.partial_dropped = self.partial_queue.dropped();
+        self.partial_skipped_cold = self.partial_queue.skipped_cold();
         outcome
     }
 

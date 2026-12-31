@@ -252,6 +252,40 @@ mod tests {
     }
 
     #[test]
+    fn segmenter_with_default_live_config_closes_at_phrase_pause_and_force_close() {
+        // Production defaults (350ms hangover, 5s force-close) must close a
+        // segment during ordinary dictation: a ~400ms phrase pause suffices,
+        // and continuous speech force-closes at 5s instead of running to
+        // key-release (the old 700ms/15s defaults made live text invisible).
+        let live = crate::config::LiveTranscriptConfig::default();
+        let cfg = SegmenterConfig::from_live_transcript(&live, 0.5, 120);
+
+        // 10 speech frames, then silence: hangover is 5600 samples, so the
+        // 11th silent frame (5632 samples of silence) closes [0, 5120).
+        let mut probs = vec![0.9; 10];
+        probs.extend(vec![0.1; 11]);
+        let mut seg = Segmenter::new(FakeVad::new(probs), cfg);
+        seg.push_samples(&frames(20)).unwrap();
+        assert_eq!(seg.poll_closed_segment(), None);
+        seg.push_samples(&frames(1)).unwrap();
+        assert_eq!(
+            seg.poll_closed_segment(),
+            Some(Segment {
+                id: 0,
+                start_sample: 0,
+                end_sample: 5120
+            })
+        );
+
+        // Continuous speech force-closes at max_segment_sec=5s (80000 samples).
+        let mut seg = Segmenter::new(FakeVad::new(vec![0.9; 200]), cfg);
+        seg.push_samples(&frames(200)).unwrap();
+        let first = seg.poll_closed_segment().expect("force-closed segment");
+        assert_eq!(first.start_sample, 0);
+        assert!(first.end_sample >= 80000, "{first:?}");
+    }
+
+    #[test]
     fn segmenter_offsets_are_monotonic_and_within_utterance_incl_cancel() {
         let mut seg = Segmenter::new(
             FakeVad::new(vec![0.9, 0.1, 0.1, 0.9, 0.9, 0.1, 0.1]),

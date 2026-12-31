@@ -37,9 +37,9 @@ impl Default for LiveTranscriptConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            silence_hangover_ms: 700,
+            silence_hangover_ms: 350,
             min_segment_ms: 300,
-            max_segment_sec: 15,
+            max_segment_sec: 5,
         }
     }
 }
@@ -682,6 +682,19 @@ mod tests {
         assert!(bad.save_atomic(&path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_transcript_defaults_close_segments_within_normal_dictation() {
+        // Live text must appear during ordinary dictation: natural phrase
+        // pauses (~350ms) close a segment, and continuous speech is
+        // force-closed every 5s instead of the previous 700ms/15s, which
+        // made live text invisible for typical utterances.
+        let live = LiveTranscriptConfig::default();
+        assert_eq!(live.silence_hangover_ms, 350);
+        assert_eq!(live.min_segment_ms, 300);
+        assert_eq!(live.max_segment_sec, 5);
+        assert!(!live.enabled);
     }
 
     #[test]

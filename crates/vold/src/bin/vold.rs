@@ -1132,7 +1132,10 @@ fn run_daemon(args: &[std::ffi::OsString]) -> Result<(), String> {
                         samples.fill(0);
                         p.submit_live_segment_pcm(uid, segment.id, pcm);
                     }
-                    daemon.sync_partial_counters(p.live_partial_dropped());
+                    daemon.sync_partial_counters(
+                        p.live_partial_dropped(),
+                        p.live_partial_skipped_cold(),
+                    );
                     if let Some((puid, segment_id, text)) = p.poll_live_partial() {
                         daemon.submit_partial_text(puid, segment_id, &text, false);
                     }
