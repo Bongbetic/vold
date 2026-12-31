@@ -920,7 +920,7 @@ Rectangle {
                         spacing: 2
                         Text {
                             text: "V.O.L.D."
-                            Accessible.name: "V.O.L.D. v1.3.7"
+                            Accessible.name: "V.O.L.D. v1.3.8"
                             color: "#f4f4f4"
                             font.family: Spec.TOKENS.fontSans
                             font.pixelSize: 14
@@ -930,7 +930,7 @@ Rectangle {
                         }
                         Text {
                             Accessible.name: "Void Oriented Linux Dictation"
-                            text: "v1.3.7"
+                            text: "v1.3.8"
                             color: "#8d8d8d"
                             font.family: Spec.TOKENS.fontMono
                             font.pixelSize: 10
@@ -1776,9 +1776,9 @@ Rectangle {
                                 }
                                 Text { text: "Provisional segment text in the status bar while you speak. Display only: never saved, logged, or delivered. Save settings, then restart the service, to apply."; color: "#8d8d8d"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                 Text { text: "Silence hangover (ms)"; color: "#c6c6c6"; font.pixelSize: 11 }
-                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.silence_hangover_ms) : "700"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.silence_hangover_ms = n; }); } }
+                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.silence_hangover_ms) : "350"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.silence_hangover_ms = n; }); } }
                                 Text { text: "Max segment (seconds)"; color: "#c6c6c6"; font.pixelSize: 11 }
-                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.max_segment_sec) : "15"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.max_segment_sec = n; }); } }
+                                CarbonInput { Layout.fillWidth: true; text: root.cfg && root.cfg.live_transcript ? String(root.cfg.live_transcript.max_segment_sec) : "5"; onTextEdited: { var n = parseInt(text); if (isFinite(n)) root.updateCfg(c => { if (!c.live_transcript) c.live_transcript = {}; c.live_transcript.max_segment_sec = n; }); } }
                             }
                         }
                     }

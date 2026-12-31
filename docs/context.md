@@ -9,6 +9,7 @@ Keep this file under ~100 lines. Read before starting work; update when architec
 - [v1.3.6](releases/v1.3.6.md) adds the dashboard Live Transcript toggle (Pipeline settings: enable, silence hangover, max segment) via the existing config round-trip, and fixes the live tap: the PipeWire helper now streams CHUNKs during recording (it previously sent one AUDIO blob at the end, starving the segmenter so live text could never appear). Otherwise as 1.3.5.
 
 - [v1.3.7](releases/v1.3.7.md) fixes the live display path: the events broadcaster no longer applies logging redaction to partial transcripts sent to live subscribers, and all QML event validators accept `partial_transcript` (they previously rejected it and dropped the socket). Live text now renders in the Listening modal card.
+- [v1.3.8](releases/v1.3.8.md) tunes live segment timing (owner-approved 2026-12-31 after "still isn't working" with the Listening card showing no live line): defaults `silence_hangover_ms` 700→350 and `max_segment_sec` 15→5 so segments close at natural pauses or every 5s of continuous speech; `partial_skipped_cold` is now exposed in health/doctor. Overlay rendering was verified by driving `shell.qml` with synthetic events (screenshot).
 
 - [v1.3.4](releases/v1.3.4.md) uses the exact unpadded Parakeet tensor width. The pinned FP16 length branch also controls internal masks. Recheck its rounding and mask coverage when changing exports. Recording limits are 5–120 seconds. Recent outcomes include per-attempt content-free timing and reason codes.
 
