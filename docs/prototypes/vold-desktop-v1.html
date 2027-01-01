@@ -1,0 +1,1702 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:"
+    />
+    <title>V.O.L.D. · Desktop preview</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.45 var(--sans);
+        -webkit-font-smoothing: antialiased;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 28px;
+        letter-spacing: -0.65px;
+        font-weight: 450;
+      }
+      h2 {
+        font-size: 19px;
+        font-weight: 500;
+        letter-spacing: -0.2px;
+      }
+      h3 {
+        font-size: 16px;
+        font-weight: 500;
+      }
+      svg {
+        display: block;
+        flex-shrink: 0;
+      }
+      button,
+      select {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        background: none;
+        border: 0;
+        border-radius: 0;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        text-align: left;
+        padding: 0 12px;
+        min-height: 36px;
+      }
+      button:hover,
+      select:hover {
+        background: var(--hover);
+      }
+      button:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      a {
+        color: var(--link);
+      }
+      .primary,
+      .secondary {
+        min-height: 40px;
+        padding: 0 17px;
+        font-weight: 500;
+      }
+      .primary {
+        background: var(--primary);
+        color: white;
+      }
+      .primary:hover {
+        background: #0353e9;
+      }
+      .secondary {
+        border: 1px solid #6f6f6f;
+      }
+      .small,
+      small {
+        font-size: 13px;
+      }
+      .mono,
+      kbd {
+        font: 13px/1.4 var(--mono);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .dim {
+        color: var(--dim);
+      }
+      .green {
+        color: var(--ok);
+      }
+      .amber {
+        color: var(--warn);
+      }
+      .red {
+        color: var(--bad);
+      }
+      .blue {
+        color: var(--link);
+      }
+      .cyan {
+        color: var(--busy);
+      }
+      .purple {
+        color: var(--purple);
+      }
+      .row,
+      .spread,
+      .buttons,
+      .item,
+      .brand,
+      .nav,
+      .status,
+      .pill,
+      .caption {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .spread {
+        justify-content: space-between;
+      }
+      .buttons {
+        flex-wrap: wrap;
+      }
+      .item {
+        gap: 14px;
+      }
+      .status {
+        gap: 7px;
+        font-size: 13px;
+      }
+      .status svg {
+        width: 16px;
+        height: 16px;
+      }
+      .kicker {
+        font: 500 11px/1.5 var(--mono);
+        letter-spacing: 1.3px;
+        text-transform: uppercase;
+        color: var(--dim);
+      }
+      #app {
+        display: grid;
+        grid-template-columns: 206px minmax(0, 1fr);
+        min-height: calc(100dvh - 48px);
+        max-width: 1510px;
+        margin: auto;
+      }
+      aside {
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding-bottom: 18px;
+      }
+      .brand {
+        height: 84px;
+        padding: 0 24px;
+        gap: 12px;
+      }
+      .brand img {
+        width: 34px;
+      }
+      .brand b {
+        font-size: 20px;
+        letter-spacing: 1px;
+        font-weight: 600;
+      }
+      .nav {
+        width: 100%;
+        min-height: 44px;
+        justify-content: flex-start;
+        gap: 14px;
+        padding: 9px 15px 9px 23px;
+        color: var(--muted);
+        border-left: 3px solid transparent;
+      }
+      .nav[aria-current="page"] {
+        background: var(--field);
+        border-left-color: var(--accent);
+        color: var(--text);
+        font-weight: 500;
+      }
+      .nav[aria-current="page"] svg {
+        color: var(--link);
+      }
+      aside .kicker {
+        padding: 0 26px;
+        margin: 20px 0 8px;
+      }
+      .div {
+        border-top: 1px solid var(--border);
+        margin: 17px 22px 0;
+      }
+      .foot {
+        margin-top: auto;
+        padding: 24px 26px 0;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--dim);
+        font-size: 12px;
+      }
+      .foot img {
+        width: 90px;
+      }
+      main {
+        padding: 26px clamp(22px, 3vw, 52px) 32px;
+        min-width: 0;
+      }
+      header {
+        min-height: 45px;
+        margin-bottom: 22px;
+      }
+      .private {
+        font-size: 13px;
+        color: var(--muted);
+        gap: 7px;
+      }
+      .private svg {
+        color: var(--ok);
+      }
+      .hero {
+        padding: 23px 26px;
+        background: var(--surface);
+        border-left: 3px solid var(--accent);
+        position: relative;
+      }
+      .hero h2 {
+        font-size: 29px;
+        font-weight: 400;
+        line-height: 1.25;
+        letter-spacing: -0.7px;
+      }
+      .record {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: var(--accent);
+        margin: 0 4px;
+      }
+      .timer {
+        font: 400 26px/1.3 var(--mono);
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -1px;
+      }
+      .wave {
+        height: 106px;
+        position: relative;
+        margin: 5px 0 8px;
+      }
+      @keyframes meter {
+        0%,
+        100% {
+          transform: scaleY(1);
+        }
+        36% {
+          transform: scaleY(0.49);
+        }
+        76% {
+          transform: scaleY(0.86);
+        }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .wave path + path {
+          transform-origin: center;
+          animation: meter 1.32s ease-in-out infinite;
+          animation-delay: var(--phase);
+        }
+      }
+      .wave svg {
+        width: 100%;
+        height: 100%;
+      }
+      .tick {
+        font: 11px var(--mono);
+        color: var(--dim);
+      }
+      .capture {
+        padding-top: 14px;
+        border-top: 1px solid var(--border);
+      }
+      .capture .row {
+        flex-wrap: wrap;
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--border);
+        margin: 16px 0;
+      }
+      kbd {
+        display: inline-block;
+        background: var(--field);
+        padding: 4px 8px;
+        border-bottom: 1px solid #6f6f6f;
+        white-space: nowrap;
+      }
+      .twocol {
+        display: grid;
+        grid-template-columns: minmax(0, 1.36fr) minmax(0, 1fr);
+        gap: clamp(24px, 3vw, 52px);
+        margin-top: 28px;
+      }
+      .sectiontitle {
+        min-height: 44px;
+        margin-bottom: 4px;
+      }
+      .link {
+        color: var(--link);
+        padding: 0 4px;
+        gap: 6px;
+        font-size: 13px;
+      }
+      .sub {
+        font-size: 13px;
+        color: var(--dim);
+        font-weight: 400;
+      }
+      .line {
+        min-height: 51px;
+        padding: 10px 0;
+        border-top: 1px solid var(--border);
+        gap: 12px;
+      }
+      .line:last-child {
+        border-bottom: 1px solid var(--border);
+      }
+      .line > .item {
+        min-width: 0;
+      }
+      .line .mono {
+        font-size: 12px;
+      }
+      .line strong,
+      .line b {
+        font-weight: 500;
+      }
+      .recent .line {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        column-gap: 16px;
+      }
+      .recent .mono {
+        text-align: right;
+        min-width: 55px;
+      }
+      .recent .item {
+        gap: 10px;
+      }
+      .health .line {
+        min-height: 51px;
+      }
+      .health .row {
+        gap: 10px;
+      }
+      .label {
+        padding: 3px 8px;
+        font: 12px var(--mono);
+        background: var(--field);
+      }
+      .note {
+        font-size: 13px;
+        color: var(--dim);
+        margin-top: 12px;
+        gap: 6px;
+      }
+      .note svg {
+        width: 15px;
+      }
+      .recover {
+        min-height: 222px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 12px;
+      }
+      .recover p {
+        font-size: 15px;
+        color: var(--muted);
+        max-width: 63ch;
+      }
+      .recover .buttons {
+        margin-top: 6px;
+      }
+      .recover .row {
+        flex-wrap: wrap;
+      }
+      .warn {
+        border-color: var(--warn);
+      }
+      .bad {
+        border-color: var(--error);
+      }
+      .ok {
+        border-color: var(--ok);
+      }
+      .busy {
+        border-color: var(--busy);
+      }
+      .setting {
+        padding: 18px 22px;
+        background: var(--surface);
+      }
+      .setting p {
+        margin-top: 4px;
+      }
+      .switch {
+        min-width: 46px;
+        width: 46px;
+        background: #525252;
+        min-height: 25px;
+        border-radius: 28px;
+        padding: 4px;
+        justify-content: start;
+      }
+      .switch[aria-checked="true"] {
+        background: #198038;
+        justify-content: end;
+      }
+      .switch:after {
+        content: "";
+        width: 17px;
+        height: 17px;
+        border-radius: 50%;
+        background: var(--text);
+      }
+      .steps {
+        display: grid;
+        grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
+        gap: 32px;
+        margin-top: 26px;
+      }
+      .step {
+        display: flex;
+        gap: 15px;
+        align-items: flex-start;
+        padding: 14px 0;
+        border-top: 1px solid var(--border);
+      }
+      .step b {
+        font-weight: 500;
+        font-size: 15px;
+      }
+      .step p {
+        color: var(--muted);
+        margin-top: 4px;
+      }
+      .step .mono {
+        font-size: 13px;
+        color: var(--link);
+        padding-top: 2px;
+      }
+      .step .keys {
+        margin-top: 10px;
+      }
+      .example {
+        padding: 15px 18px;
+        background: var(--surface);
+        margin: 0 0 16px 32px;
+      }
+      .example div + div {
+        margin-top: 9px;
+      }
+      .example mark {
+        background: #0043ce;
+        color: var(--text);
+        padding: 1px 2px;
+      }
+      .example s {
+        color: var(--bad);
+      }
+      .example strong {
+        font-weight: 600;
+      }
+      .example .row {
+        align-items: baseline;
+      }
+      .example .mono {
+        width: 63px;
+        font-size: 11px;
+        flex-shrink: 0;
+      }
+      .result {
+        background: var(--surface);
+        border-left: 3px solid var(--warn);
+        padding: 18px 20px;
+      }
+      .result h3 {
+        margin: 10px 0 6px;
+        font-size: 20px;
+      }
+      .result p {
+        color: var(--muted);
+      }
+      .result.ok {
+        border-color: var(--ok);
+      }
+      .result button {
+        margin-top: 16px;
+      }
+      details {
+        border-top: 1px solid var(--border);
+        margin-top: 20px;
+        padding: 12px 0;
+      }
+      summary {
+        color: var(--link);
+        cursor: pointer;
+      }
+      details p {
+        margin-top: 8px;
+        color: var(--muted);
+      }
+      #preview {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        min-height: 48px;
+        background: var(--surface);
+        border-top: 1px solid #525252;
+        padding: 5px 22px;
+        z-index: 3;
+        flex-wrap: wrap;
+      }
+      #preview .kicker {
+        color: var(--link);
+      }
+      select {
+        background: var(--field);
+        min-height: 32px;
+        padding: 3px 28px 3px 10px;
+      }
+      #preview .right {
+        margin-left: auto;
+      }
+      body {
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+      }
+      #app {
+        width: 100%;
+        min-height: 0;
+        flex: 1;
+        overflow: auto;
+      }
+      #preview {
+        flex-shrink: 0;
+      }
+      aside {
+        min-height: 100%;
+      }
+      main {
+        padding-bottom: 24px;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      #mobile {
+        display: none;
+      }
+      dialog {
+        padding: 26px;
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid #525252;
+        width: min(440px, 92vw);
+      }
+      dialog::backdrop {
+        background: rgb(0 0 0/0.65);
+      }
+      dialog p {
+        margin: 12px 0 24px;
+        color: var(--muted);
+      }
+      .bodycopy {
+        max-width: 62ch;
+        margin-top: 10px;
+        color: var(--muted);
+      }
+      .shell {
+        padding: 20px 24px;
+        background: var(--surface);
+      }
+      .overlay {
+        background: var(--surface);
+        max-width: 420px;
+        padding: 8px 16px;
+        gap: 12px;
+        border: 1px solid var(--border);
+        border-left: 3px solid var(--accent);
+        min-height: 36px;
+        font-size: 12px;
+        line-height: 1.3;
+      }
+      .overlay .mono {
+        font-size: 12px;
+        margin-left: auto;
+      }
+      .overlay.blue {
+        color: var(--text);
+      }
+      .overlay .copy {
+        font-weight: 500;
+        overflow-wrap: anywhere;
+      }
+      .overlay .meta {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .desk {
+        margin-top: 20px;
+        display: grid;
+        gap: 12px;
+        justify-items: center;
+        padding: 26px 16px;
+        background: repeating-linear-gradient(
+          135deg,
+          #202020,
+          #202020 1px,
+          #1c1c1c 1px,
+          #1c1c1c 12px
+        );
+      }
+      @media (max-width: 1000px) {
+        #app {
+          grid-template-columns: 178px minmax(0, 1fr);
+        }
+        .nav {
+          padding-left: 16px;
+          gap: 10px;
+        }
+        main {
+          padding: 22px;
+        }
+        .recent .line {
+          column-gap: 8px;
+        }
+        .recent .mono {
+          min-width: 44px;
+        }
+        .twocol,
+        .steps {
+          gap: 20px;
+        }
+        .line .item {
+          gap: 7px;
+        }
+        .capture {
+          flex-wrap: wrap;
+        }
+        .brand {
+          padding: 0 18px;
+        }
+        .foot {
+          padding-left: 18px;
+        }
+        .hero {
+          padding: 20px;
+        }
+        .steps {
+          grid-template-columns: 1.1fr 1fr;
+        }
+        .example {
+          margin-left: 0;
+        }
+        .private {
+          font-size: 12px;
+        }
+      }
+      @media (max-width: 900px) {
+        .twocol,
+        .steps {
+          grid-template-columns: 1fr;
+        }
+        .private span {
+          display: none;
+        }
+        .brand {
+          height: 72px;
+        }
+        .wave {
+          height: 86px;
+        }
+        .twocol {
+          margin-top: 20px;
+        }
+        .capture {
+          gap: 12px;
+        }
+      }
+      @media (max-width: 730px) {
+        #app {
+          display: block;
+        }
+        aside {
+          display: none;
+        }
+        #mobile {
+          display: flex;
+          background: var(--surface);
+          padding: 14px 16px;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .brand {
+          height: auto;
+          padding: 0;
+        }
+        .brand b {
+          font-size: 16px;
+        }
+        .brand img {
+          width: 24px;
+        }
+        main {
+          padding: 18px 16px 24px;
+        }
+        h1 {
+          font-size: 24px;
+        }
+        header {
+          margin-bottom: 12px;
+        }
+        .hero h2 {
+          font-size: 23px;
+        }
+        .hero {
+          padding: 17px;
+        }
+        .timer {
+          font-size: 20px;
+        }
+        .line {
+          flex-wrap: wrap;
+        }
+        .recent .line {
+          grid-template-columns: minmax(0, 1fr) auto;
+        }
+        .recent .mode {
+          display: none;
+        }
+        #preview {
+          padding: 8px 12px;
+          gap: 8px;
+        }
+        #preview .right {
+          display: none;
+        }
+        .setting {
+          padding: 14px;
+        }
+        .setting .status span {
+          display: none;
+        }
+        .sectiontitle {
+          flex-wrap: wrap;
+        }
+        .note {
+          align-items: flex-start;
+        }
+        .steps {
+          gap: 14px;
+        }
+        .item {
+          gap: 8px;
+        }
+        .wave {
+          height: 80px;
+        }
+        .overlay .meta {
+          display: none;
+        }
+        .bodycopy {
+          overflow-wrap: anywhere;
+        }
+        .capture .row {
+          gap: 6px;
+        }
+        .desk {
+          padding: 16px 6px;
+        }
+        .primary,
+        .secondary {
+          padding: 0 12px;
+        }
+        .private {
+          flex-shrink: 0;
+        }
+        .spread {
+          flex-wrap: wrap;
+        }
+        .line .row {
+          flex-wrap: wrap;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="preview"></div>
+    <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
+    <script>
+      const paths = {
+        home: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        teach:
+          "M4 5h13v8H9l-5 4z M13 21l2.8-.5L22 14l-2.5-2.5-6 6.5z M18 13l2.5 2.5",
+        diag: "M2 12h5l3-8 4 16 3-8h5",
+        settings:
+          "M4 6h9m4 0h3M4 12h3m4 0h9M4 18h9m4 0h3M13 4h4v4h-4zM7 10h4v4H7zM13 16h4v4h-4z",
+        mic: "M9 5a3 3 0 0 1 6 0v6a3 3 0 1 1-6 0z M5 10v1a7 7 0 1 0 14 0v-1M12 18v4M9 22h6",
+        arrow: "M3 12h17m-6-6 6 6-6 6",
+        stop: "M5 5h14v14H5z",
+        x: "M5 5l14 14M19 5 5 19",
+        book: "M5 4h14v16H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M3 17h16M8 4v13",
+        snip: "M8 3h12v14H8zM4 7v14h12M11 8h6m-6 4h4",
+        check: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M8 12l3 3 5-6",
+        shield: "M12 2 4 5v6q0 6 8 11 8-5 8-11V5z M8.5 11.5l2.5 2.5 4.5-5",
+        warn: "M12 3 2 20h20zM12 9v5m0 3v.2",
+        fail: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M9 9l6 6m0-6-6 6",
+        engine:
+          "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+        audio: "M3 9v6m4-9v12m5-15v18m5-15v12m4-9v6",
+        screen: "M3 4h18v13H3zM8 21h8m-4-4v4",
+        text: "M4 5h16M4 10h11M4 15h16M4 20h8",
+        refresh:
+          "M4 9a8.5 8.5 0 0 1 14-3l2 3m0-6v6h-6 M20 15a8.5 8.5 0 0 1-14 3l-2-3m0 6v-6h6",
+        lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3",
+        key: "M2 6h20v13H2z M5 10h1m2 0h1m2 0h1m2 0h1m2 0h1M7 15h10",
+        time: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2",
+        undo: "M4 10h10a6 6 0 0 1 0 12h-4M9 5l-5 5 5 5",
+        info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 11v5m0-9v.3",
+      };
+      const i = (k, c = "", size = 18) =>
+        '<svg class="' +
+        c +
+        '" aria-hidden="true" width="' +
+        size +
+        '" height="' +
+        size +
+        '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+        paths[k] +
+        '"/></svg>';
+      const pages = {
+        home: "Overview",
+        teach: "Teach",
+        diag: "Diagnostics",
+        screen: "Desktop panel",
+        settings: "Settings",
+      };
+      const scenarios = {
+        listen: "Listening",
+        ready: "Ready",
+        process: "Transcribing",
+        crash: "Model restarting",
+        paused: "Repeated crashes",
+        offline: "Daemon offline",
+        silence: "No speech detected",
+        empty: "No transcript",
+        cold: "Cold start",
+        saved: "Teach saved",
+        selection: "Selection unavailable",
+        ambiguous: "Edit not matched",
+        context: "Window changed",
+        expired: "Teach expired",
+        failed: "Reset failed",
+      };
+      let page = "home",
+        state = "listen",
+        learn = true,
+        lesson = "selection",
+        undo = false,
+        pending,
+        latest = "",
+        action = "",
+        timer,
+        elapsed = 8,
+        queue = [],
+        countdown = 4,
+        checking = false;
+      const $ = (id) => document.getElementById(id);
+      const options = (d, v) =>
+        Object.entries(d)
+          .map(
+            ([k, x]) =>
+              '<option value="' +
+              k +
+              '" ' +
+              (v === k ? "selected" : "") +
+              ">" +
+              x +
+              "</option>",
+          )
+          .join("");
+      const go = (k) => {
+        page = k;
+        render();
+        $("app").scrollTop = 0;
+      };
+      const button = (label, fn, icon, style = "secondary") =>
+        '<button class="' +
+        style +
+        '" onclick="' +
+        fn +
+        '">' +
+        (icon ? i(icon) : "") +
+        label +
+        "</button>";
+      const link = (label, dest) =>
+        '<button class="link" onclick="go(\'' +
+        dest +
+        "')\">" +
+        label +
+        i("arrow", "", 16) +
+        "</button>";
+      const keys = "<kbd>Super</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd>";
+      function choose(k) {
+        clearTimeout(timer);
+        latest = "";
+        queue = [];
+        checking = false;
+        countdown = 4;
+        elapsed = 8;
+        action = "";
+        if (
+          ["saved", "selection", "expired", "ambiguous", "context"].includes(k)
+        ) {
+          page = "teach";
+          state = "ready";
+          learn = true;
+          lesson = k;
+          undo = k === "saved";
+        } else {
+          state = k;
+          page = k === "failed" ? "diag" : "home";
+        }
+        render();
+        $("app").scrollTop = 0;
+        if (k === "crash")
+          timer = setInterval(() => {
+            if (--countdown > 0) {
+              if ($("countdown")) $("countdown").textContent = countdown;
+              return;
+            }
+            clearInterval(timer);
+            state = "ready";
+            latest =
+              "Speech engine recovered. The previous recording was discarded. Please dictate again.";
+            if ($("confirm").open && ["doctor", "restart"].includes(pending))
+              $("confirm").close();
+            queue.unshift(["Engine crashed", "Toggle", "5.1 s", "red", "fail"]);
+            render();
+          }, 1000);
+      }
+      function render() {
+        const brand =
+          '<div class="brand"><img alt="" src="../../assets/vold-symbol.svg"><b>V.O.L.D.</b></div>';
+        const nav = (k) =>
+          '<button class="nav" ' +
+          (page === k ? 'aria-current="page"' : "") +
+          " onclick=\"go('" +
+          k +
+          "')\">" +
+          i(k) +
+          pages[k] +
+          "</button>";
+        $("app").innerHTML =
+          "<aside>" +
+          brand +
+          '<nav aria-label="Dashboard">' +
+          ["home", "teach", "diag"].map(nav).join("") +
+          '<div class="div"></div><div class="kicker">Workspace</div>' +
+          nav("screen") +
+          nav("settings") +
+          '</nav><div class="foot">by <img src="../../assets/wordmark-dark.png" alt="Bongbetic"></div></aside><div class="spread" id="mobile">' +
+          brand +
+          '<select aria-label="Page" onchange="go(this.value)">' +
+          options(pages, page) +
+          '</select></div><main><header class="spread"><h1>' +
+          pages[page] +
+          '</h1><span class="row private">' +
+          i("shield") +
+          '<span>On-device only</span></span></header><div id="content" aria-live="polite"></div></main>';
+        $("content").innerHTML = { home, teach, diag, screen: panel, settings }[
+          page
+        ]();
+        $("preview").innerHTML =
+          '<span class="kicker">Preview</span><select aria-label="Simulate a state" onchange="choose(this.value)">' +
+          options(
+            scenarios,
+            page === "teach" && scenarios[lesson] ? lesson : state,
+          ) +
+          '</select><span class="sub right">Simulated data · No microphone or clipboard access</span>' +
+          button("Reset", "resetDemo()", "refresh", "link");
+      }
+      function resetDemo() {
+        lesson = "selection";
+        learn = true;
+        undo = false;
+        choose("listen");
+      }
+      function timeText() {
+        return [Math.floor(elapsed / 60), elapsed % 60]
+          .map((n) => String(n).padStart(2, "0"))
+          .join(":");
+      }
+      setInterval(() => {
+        if (["listen", "cold"].includes(state)) {
+          elapsed++;
+          if (elapsed >= 120) {
+            finishInput();
+            return;
+          }
+          if ($("timer")) $("timer").textContent = timeText();
+        }
+      }, 1000);
+      function wave() {
+        let h = "",
+          bars = 145;
+        for (let j = 0; j < bars; j++) {
+          let a = 0;
+          for (const [p, width, b] of [
+            [9, 5, 25],
+            [24, 7, 50],
+            [39, 6, 29],
+            [57, 5, 52],
+            [70, 4, 26],
+            [83, 6, 45],
+            [98, 3, 17],
+            [111, 7, 49],
+            [127, 4, 24],
+            [138, 3, 20],
+          ])
+            a += b * Math.exp(-(((j - p) / width) ** 2));
+          let r =
+            2 +
+            a * (0.2 + 0.8 * Math.abs(Math.sin(2.8 * j + Math.sin(j * 1.55))));
+          h +=
+            '<path style="--phase:-' +
+            ((j * 0.078) % 1.32).toFixed(3) +
+            's" d="M' +
+            (j * 5 + 2) +
+            " " +
+            (54 - r) +
+            "v" +
+            r * 2 +
+            '" stroke="' +
+            (j % 27 < 7 ? "var(--busy)" : "var(--accent)") +
+            '" stroke-width="2.55" stroke-linecap="round"/>';
+        }
+        return (
+          '<div class="wave" role="img" aria-label="Example audio level waveform"><svg viewBox="0 0 725 108" preserveAspectRatio="none"><path d="M0 54H725" stroke="var(--border)"/>' +
+          h +
+          "</svg></div>"
+        );
+      }
+      const faults = ["crash", "paused", "offline", "failed"],
+        unhealthy = () => faults.includes(state);
+      const stamp = (label, tone = "green", icon = "check") =>
+        '<span class="status">' + i(icon, tone, 16) + label + "</span>";
+      function hero() {
+        if (checking)
+          return '<section class="hero recover busy"><h2>Checking service…</h2><p>Waiting for the speech engine to respond.</p></section>';
+        if (["listen", "cold"].includes(state))
+          return (
+            '<section class="hero"><div class="spread"><div class="row"><span class="record"></span><h2>Listening</h2></div><span class="timer" id="timer">' +
+            timeText() +
+            "</span></div>" +
+            wave() +
+            '<div class="spread capture"><span class="row muted">' +
+            i("mic") +
+            (state === "cold"
+              ? "Warming up… Audio capture is active."
+              : "Default microphone") +
+            '</span><div class="buttons">' +
+            button("Cancel", "cancelInput()", "x", "link") +
+            button("Stop & send", "finishInput()", "stop", "primary") +
+            "</div></div></section>"
+          );
+        let [tone, icon, color, title, detail, cta] = {
+          ready: [
+            "ok",
+            "check",
+            "green",
+            "Ready to dictate",
+            latest || "Focus your editor, then use your dictation shortcut.",
+            button("Try dictation", "choose('listen')", "mic", "primary"),
+          ],
+          process: [
+            "busy",
+            "audio",
+            "cyan",
+            "Transcribing",
+            "Recording finished. Waiting for the speech engine.",
+            button("Cancel", "cancelInput()", "x"),
+          ],
+          crash: [
+            "warn",
+            "refresh",
+            "amber",
+            "Restarting speech engine",
+            'The last recording was discarded. Nothing was sent. Retry in <span id="countdown">' +
+              countdown +
+              "</span> s.",
+            link("See recovery details", "diag"),
+          ],
+          paused: [
+            "bad",
+            "warn",
+            "red",
+            "Speech engine paused",
+            "Five crashes in one minute. Automatic restarts have stopped. The last recording was discarded.",
+            button(
+              "Run Doctor & reset",
+              "confirmAction('doctor')",
+              "refresh",
+              "primary",
+            ) + link("View diagnostics", "diag"),
+          ],
+          failed: [
+            "bad",
+            "fail",
+            "red",
+            "Reset failed",
+            "The speech engine did not become ready. Nothing was sent.",
+            link("View diagnostics", "diag"),
+          ],
+          offline: [
+            "bad",
+            "fail",
+            "red",
+            "Service offline",
+            "Waiting for the local service to reconnect. Dictation is unavailable.",
+            button(
+              "Restart service",
+              "confirmAction('restart')",
+              "refresh",
+              "primary",
+            ),
+          ],
+          empty: [
+            "warn",
+            "warn",
+            "amber",
+            "No transcript returned",
+            "The microphone captured speech, but the engine returned no text. Nothing was sent. Try a new recording.",
+            button("New recording", "choose('listen')", "mic", "primary") +
+              link("View diagnostics", "diag"),
+          ],
+          silence: [
+            "warn",
+            "mic",
+            "amber",
+            "No speech detected",
+            "No words were sent. Check your input device and try speaking closer to the microphone.",
+            button("New recording", "choose('listen')", "mic", "primary") +
+              link("Check input", "diag"),
+          ],
+        }[state];
+        return (
+          '<section class="hero recover ' +
+          tone +
+          '"><div class="row">' +
+          i(icon, color, 28) +
+          "<h2>" +
+          title +
+          "</h2></div><p>" +
+          detail +
+          '</p><div class="buttons">' +
+          cta +
+          "</div></section>"
+        );
+      }
+      function finishInput() {
+        const total = elapsed;
+        clearTimeout(timer);
+        state = "process";
+        render();
+        timer = setTimeout(() => {
+          if (state !== "process") return;
+          state = "ready";
+          latest = "Text sent. Start a new dictation in your editor.";
+          queue.unshift([
+            "Text sent",
+            "Toggle",
+            (total + 1.1).toFixed(1) + " s",
+            "green",
+            "check",
+          ]);
+          render();
+        }, 1100);
+      }
+      function cancelInput() {
+        clearTimeout(timer);
+        state = "ready";
+        latest = "Recording cancelled. Nothing was sent.";
+        queue.unshift(["Cancelled", "Toggle", "—", "dim", "x"]);
+        render();
+      }
+      function health(full = false) {
+        let bad = unhealthy(),
+          off = state === "offline" || checking,
+          cold = state === "cold";
+        let list = [
+          [
+            "screen",
+            "Desktop session",
+            off ? "Unknown" : "Connected",
+            off ? "" : "Niri · Wayland",
+          ],
+          [
+            "mic",
+            "Microphone",
+            off
+              ? "Unknown"
+              : state === "listen" || cold
+                ? "Capturing"
+                : "Available",
+            off ? "" : "PipeWire",
+          ],
+          [
+            "audio",
+            "Speech engine",
+            off
+              ? "Unknown"
+              : state === "crash"
+                ? "Restarting"
+                : bad
+                  ? "Paused"
+                  : cold
+                    ? "Warming up"
+                    : "Ready",
+            off ? "" : "Parakeet · CUDA",
+          ],
+          [
+            "text",
+            "Text cleanup",
+            off ? "Unknown" : "Ready",
+            off ? "" : "Qwen · Local",
+          ],
+        ];
+        if (full)
+          list.push(
+            [
+              "engine",
+              "GPU memory",
+              off ? "Unknown" : "2.6 / 4.0 GiB",
+              off ? "" : "RTX 2050",
+            ],
+            [
+              "lock",
+              "Model files",
+              off ? "Unknown" : "Verified",
+              off ? "" : "Last completed check",
+            ],
+          );
+        return (
+          '<div class="health">' +
+          list
+            .map(
+              ([ic, n, v, d]) =>
+                '<div class="spread line"><span class="row">' +
+                i(ic, "muted") +
+                "<span>" +
+                n +
+                (full && d ? '<br><small class="dim">' + d + "</small>" : "") +
+                "</span></span>" +
+                (["Unknown", "Restarting", "Warming up"].includes(v)
+                  ? stamp(v, "amber", off ? "info" : "refresh")
+                  : v === "Paused"
+                    ? stamp(v, "red", "fail")
+                    : v === "Capturing"
+                      ? stamp(v, "blue", "audio")
+                      : stamp(v)) +
+                "</div>",
+            )
+            .join("") +
+          "</div>"
+        );
+      }
+      function home() {
+        let outcomes = [
+          ...queue,
+          ["Text sent", "Toggle", "4.2 s", "green", "check"],
+          ["Text sent", "Push to talk", "2.1 s", "green", "check"],
+          ["Engine timed out", "Push to talk", "6.4 s", "amber", "time"],
+          ["Text sent", "Toggle", "3.8 s", "green", "check"],
+        ];
+        if (state === "offline") outcomes = [];
+        else if (unhealthy() || ["empty", "silence"].includes(state))
+          outcomes.unshift([
+            state === "empty"
+              ? "Empty transcript"
+              : state === "silence"
+                ? "No speech"
+                : "Engine crashed",
+            "Toggle",
+            "5.1 s",
+            "red",
+            "fail",
+          ]);
+        return (
+          hero() +
+          '<div class="twocol"><section><div class="spread sectiontitle"><h2>Recent activity</h2><span class="sub">Total time</span></div><div class="recent">' +
+          (outcomes.length
+            ? outcomes
+                .slice(0, 4)
+                .map(
+                  ([text, mode, sec, tone, icon]) =>
+                    '<div class="line"><span class="item">' +
+                    i(icon, tone) +
+                    text +
+                    '</span><span class="mode sub">' +
+                    mode +
+                    '</span><span class="mono muted">' +
+                    sec +
+                    "</span></div>",
+                )
+                .join("")
+            : '<p class="muted">Activity will appear when the service reconnects.</p>') +
+          '</div><p class="row note">' +
+          i("lock") +
+          'This session only. No transcript text.</p></section><section><div class="spread sectiontitle"><h2>System health</h2>' +
+          link("Details", "diag") +
+          "</div>" +
+          health() +
+          "</section></div>"
+        );
+      }
+      function teach() {
+        const [title, detail] = {
+          ambiguous: [
+            "Couldn’t isolate one change",
+            "Try one replacement between two unchanged words. For a first or last word, use Dictionary.",
+          ],
+          context: [
+            "Window could not be verified",
+            "Dictate again and stay in the same editor until you press the shortcut. No correction was saved.",
+          ],
+          saved: [
+            "Correction saved",
+            "The next matching dictation will use your correction. Only the changed phrase pair was saved.",
+          ],
+          selection: [
+            "No new selection received",
+            "Selecting text doesn’t always share it with V.O.L.D. Try a new dictation in a different editor, or add the phrase manually in Dictionary.",
+          ],
+          expired: [
+            "Time limit reached",
+            "More than 60 seconds passed after the paste. Dictate again and teach within one minute.",
+          ],
+          undone: [
+            "Correction undone",
+            "The last saved change was reversed. Other corrections are unchanged.",
+          ],
+          none: [
+            "No attempts yet",
+            "After you use the shortcut, the result will appear here.",
+          ],
+        }[lesson];
+        const good = ["saved", "undone"].includes(lesson);
+        return (
+          '<section class="spread setting"><div><h3>Learn from corrections</h3><p class="muted">Only when you use the Teach shortcut in your editor.</p></div><div class="status"><span>' +
+          (learn ? "On" : "Off") +
+          '</span><button class="switch" role="switch" aria-label="Learn from corrections" aria-checked="' +
+          learn +
+          '" onclick="confirmAction(\'learning\')"></button></div></section><div class="steps"><section><div class="sectiontitle spread"><h2>Teach a phrase</h2></div>' +
+          step(
+            "01",
+            "Correct one phrase",
+            "Keep a unique, unchanged word on each side of the edit.",
+          ) +
+          '<div class="example"><div class="kicker">Example</div><div class="row"><span class="mono dim">Before</span><span>Open the <s>cash</s> folder.</span></div><div class="row"><span class="mono dim">Select</span><span><mark>Open the <strong>cache</strong> folder.</mark></span></div></div>' +
+          step(
+            "02",
+            "Select the whole corrected passage",
+            "Select just the text V.O.L.D. pasted, including your edit. Stay in the same window.",
+          ) +
+          step(
+            "03",
+            "Press the shortcut within 60 seconds",
+            'The timer starts when the text is pasted.<div class="keys">' +
+              keys +
+              ' <span class="sub">Example binding</span></div>',
+          ) +
+          '</section><section><div class="sectiontitle spread"><h2>Last attempt</h2></div><div class="result ' +
+          (good ? "ok" : "") +
+          '">' +
+          (learn
+            ? good
+              ? stamp("Confirmed", "green")
+              : lesson === "none"
+                ? stamp("Waiting", "dim", "info")
+                : stamp("Not saved", "amber", "warn")
+            : stamp("Learning off", "dim", "info")) +
+          "<h3>" +
+          (learn ? title : "Corrections paused") +
+          "</h3><p>" +
+          (learn
+            ? detail
+            : "Stored corrections are kept. They won’t apply while learning is off.") +
+          "</p>" +
+          (undo && learn
+            ? button("Undo last correction", "confirmAction('undo')", "undo")
+            : "") +
+          '</div><details><summary>Which edits can I teach?</summary><p>Use one replacement of 1–8 words on each side. First or last words, ambiguous edits, numbers, identifiers and negations are excluded. Use Dictionary for a manual mapping.</p></details><p class="row note">' +
+          i("lock") +
+          "Your selection is never shown here.</p></section></div>"
+        );
+      }
+      function step(n, t, d) {
+        return (
+          '<div class="step"><span class="mono">' +
+          n +
+          "</span><div><b>" +
+          t +
+          '</b><div class="muted" style="margin-top:4px">' +
+          d +
+          "</div></div></div>"
+        );
+      }
+      function diag() {
+        if (checking) return hero();
+        let issue = unhealthy(),
+          off = state === "offline",
+          busy = state === "listen" || state === "cold" || state === "process";
+        return (
+          '<div class="spread setting"><div><h3>' +
+          (off
+            ? "Service offline"
+            : state === "failed"
+              ? "Could not verify recovery"
+              : issue
+                ? "Speech engine needs attention"
+                : "Connected to local service") +
+          '</h3><p class="muted">' +
+          (action || "Viewing status does not reset workers.") +
+          "</p></div>" +
+          stamp(
+            off ? "Offline" : issue ? "Degraded" : "Connected",
+            issue ? "amber" : "green",
+            issue ? "warn" : "check",
+          ) +
+          '</div><div class="steps"><section><div class="sectiontitle spread"><h2>Components</h2></div>' +
+          health(true) +
+          '</section><section><div class="sectiontitle spread"><h2>Recovery</h2></div><div class="result ' +
+          (issue ? "" : "ok") +
+          '"><div class="kicker">' +
+          (off
+            ? "Connection lost"
+            : state === "failed"
+              ? "Reset failed"
+              : state === "paused"
+                ? "5 crashes in 60 seconds"
+                : state === "crash"
+                  ? "Automatic retry"
+                  : "Automatic recovery") +
+          "</div><h3>" +
+          (off
+            ? "Reconnecting"
+            : state === "crash"
+              ? "Worker restarting"
+              : issue
+                ? "Automatic retries paused"
+                : "Monitoring") +
+          "</h3><p>" +
+          (off
+            ? "Checking for a new local service. Previous readings are unavailable."
+            : state === "crash"
+              ? "The engine will retry automatically. Discarded audio cannot be replayed."
+              : issue
+                ? "Run Doctor to check this device and reset crash protection. Wait for the engine to report ready before dictating."
+                : busy
+                  ? "Finish or cancel the active recording before resetting the service."
+                  : "If dictation fails repeatedly, run Doctor to check the system and reset both workers’ crash protection.") +
+          "</p>" +
+          (busy || state === "crash"
+            ? link("Return to overview", "home")
+            : off
+              ? button(
+                  "Restart service",
+                  "confirmAction('restart')",
+                  "refresh",
+                  "primary",
+                )
+              : button(
+                  "Run Doctor & reset",
+                  "confirmAction('doctor')",
+                  "refresh",
+                  issue ? "primary" : "secondary",
+                )) +
+          "</div>" +
+          (!busy && !off && state !== "crash"
+            ? "<details><summary>Service controls</summary><p>Restart only when no recording is active.</p><br>" +
+              button("Restart service", "confirmAction('restart')", "refresh") +
+              "</details>"
+            : "") +
+          "</section></div>"
+        );
+      }
+      function confirmAction(k) {
+        const [title, msg, yes] = {
+          doctor: [
+            "Run Doctor and reset?",
+            "Checks local components and resets crash protection for both workers. Discarded recordings won’t be replayed.",
+            "Run Doctor & reset",
+          ],
+          restart: [
+            "Restart local service?",
+            "Pending corrections will expire. The dashboard will wait for the new service to connect.",
+            "Restart service",
+          ],
+          undo: [
+            "Undo the last correction?",
+            "Reverses only the most recent saved change. Your manual dictionary stays intact.",
+            "Undo correction",
+          ],
+          learning: [
+            learn ? "Turn learning off?" : "Turn learning on?",
+            learn
+              ? "Saved pairs stay on this device and stop applying."
+              : "Teach will store just the changed phrase pair when you use the shortcut. No background reading.",
+            learn ? "Turn off" : "Turn on",
+          ],
+        }[k];
+        const d = $("confirm");
+        pending = k;
+        d.innerHTML =
+          '<h2 id="confirm-title">' +
+          title +
+          "</h2><p>" +
+          msg +
+          '</p><div class="buttons">' +
+          button(
+            "Cancel",
+            "document.getElementById('confirm').close()",
+            null,
+            "secondary",
+          ) +
+          button(yes, "applyAction()", null, "primary") +
+          "</div>";
+        d.showModal();
+      }
+      function applyAction() {
+        $("confirm").close();
+        if (pending === "undo") {
+          lesson = "undone";
+          undo = false;
+        } else if (pending === "learning") {
+          learn = !learn;
+          if (learn) lesson = "none";
+        } else {
+          clearTimeout(timer);
+          let fail = state === "failed" && pending === "doctor";
+          checking = true;
+          action = "Checking the local service…";
+          state = "offline";
+          page = "diag";
+          timer = setTimeout(() => {
+            checking = false;
+            state = fail ? "failed" : "ready";
+            action = fail
+              ? "Speech engine health check failed."
+              : "Service and speech engine responded.";
+            render();
+          }, 1200);
+        }
+        render();
+      }
+      function panel() {
+        return (
+          '<section class="shell"><div class="spread"><h2>Quick controls</h2>' +
+          stamp(
+            unhealthy()
+              ? "Unavailable"
+              : ["listen", "cold"].includes(state)
+                ? "Listening"
+                : state === "process"
+                  ? "Processing"
+                  : "Connected",
+            unhealthy() ? "amber" : "green",
+            unhealthy() ? "warn" : "check",
+          ) +
+          '</div><p class="bodycopy">Use the bar to see whether the engine is ready without leaving your editor.</p><hr><div class="buttons">' +
+          (["listen", "cold"].includes(state)
+            ? button(
+                "Stop & send",
+                "go('home');finishInput()",
+                "stop",
+                "primary",
+              ) + button("Cancel", "go('home');cancelInput()", "x")
+            : link("Overview", "home")) +
+          link("Diagnostics", "diag") +
+          '</div></section><div class="sectiontitle spread" style="margin-top:20px"><h2>Overlay examples</h2><span class="sub">Click-through · No focus change</span></div><div class="desk">' +
+          [
+            ["mic", "Listening", "blue", "default", "accent"],
+            ["refresh", "Processing...", "cyan", "default", "busy"],
+            ["check", "Text sent.", "green", "default", "ok"],
+            ["fail", "Speech engine crashed. Restarting.", "red", "", "error"],
+          ]
+            .map(
+              ([ic, copy, tone, meta, border]) =>
+                '<div class="overlay row" style="border-left-color:var(--' +
+                border +
+                ')">' +
+                i(ic, tone, 16) +
+                '<span class="copy">' +
+                copy +
+                '</span><span class="mono meta muted">' +
+                meta +
+                "</span></div>",
+            )
+            .join("") +
+          '</div><p class="note">These messages appear one at a time. Recovery controls stay in the panel.</p>'
+        );
+      }
+      function settings() {
+        return (
+          '<p class="muted">Existing settings stay available. This preview shows their navigation only.</p><div style="margin-top:24px">' +
+          [
+            [
+              "key",
+              "Hotkeys & input",
+              "Push to talk, input device and time limits",
+            ],
+            [
+              "book",
+              "Dictionary",
+              "Manual phrase mappings take priority over Teach",
+            ],
+            ["snip", "Snippets", "Literal text and multiline shortcuts"],
+            ["text", "Profiles & format", "Punctuation and application rules"],
+            [
+              "settings",
+              "Audio, LLM & paste",
+              "Voice detection, cleanup and delivery",
+            ],
+            [
+              "lock",
+              "Privacy & launcher",
+              "History, private windows and motion",
+            ],
+          ]
+            .map(
+              ([ic, n, d]) =>
+                "<details><summary>" +
+                n +
+                '</summary><p class="row">' +
+                i(ic) +
+                d +
+                "</p></details>",
+            )
+            .join("") +
+          "</div>"
+        );
+      }
+      choose(
+        Object.hasOwn(scenarios, location.hash.slice(1))
+          ? location.hash.slice(1)
+          : "listen",
+      );
+    </script>
+  </body>
+</html>

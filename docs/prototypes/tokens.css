@@ -1,0 +1,22 @@
+:root {
+  color-scheme: dark;
+  --bg: #161616;
+  --surface: #262626;
+  --border: #393939;
+  --hover: #333333;
+  --field: #393939;
+  --text: #f4f4f4;
+  --muted: #c6c6c6;
+  --dim: #a8a8a8;
+  --accent: #4589ff;
+  --link: #78a9ff;
+  --primary: #0f62fe;
+  --ok: #42be65;
+  --warn: #f1c21b;
+  --bad: #ff8389;
+  --error: #fa4d56;
+  --busy: #33b1ff;
+  --purple: #be95ff;
+  --sans: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", monospace;
+}
